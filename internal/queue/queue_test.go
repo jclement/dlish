@@ -359,6 +359,11 @@ func TestGapBetweenDownloadsOfASite(t *testing.T) {
 	if job := w.job(second); job.State != model.JobQueued {
 		t.Errorf("the second download of the site is %s", job.State)
 	}
+	w.until("both runs to end, which begins their gaps", func() bool {
+		w.queue.mu.Lock()
+		defer w.queue.mu.Unlock()
+		return len(w.queue.siteFree) == 2
+	})
 	w.queue.mu.Lock()
 	clear(w.queue.siteFree)
 	w.queue.mu.Unlock()
