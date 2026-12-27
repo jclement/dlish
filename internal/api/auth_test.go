@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -152,19 +153,19 @@ func TestLoginLimit(t *testing.T) {
 
 	limit, now := newLoginLimit(), time.Now()
 	for i := range loginTries {
-		if _, _, allowed := limit.attempt("[2001:db8::1]:1", now); !allowed {
+		if _, allowed := limit.attempt("[2001:db8::1]:1", now); !allowed {
 			t.Errorf("try %d was refused", i)
 		}
 	}
-	if _, _, allowed := limit.attempt("[2001:db8::ffff]:2", now); allowed {
+	if _, allowed := limit.attempt("[2001:db8::ffff]:2", now); allowed {
 		t.Error("another address of the same network got more tries")
 	}
-	if forget, _, allowed := limit.attempt("192.0.2.1:1", now); !allowed {
+	if _, allowed := limit.attempt("192.0.2.1:1", now); !allowed {
 		t.Error("another network was refused")
 	} else {
-		forget()
+		limit.forget("192.0.2.1:1")
 	}
-	if _, _, allowed := limit.attempt("[2001:db8::1]:1", now.Add(loginWindow)); !allowed || len(limit.tries) != 1 {
+	if _, allowed := limit.attempt("[2001:db8::1]:1", now.Add(loginWindow)); !allowed || len(limit.tries) != 1 {
 		t.Errorf("after a while: allowed %v, %d addresses kept", allowed, len(limit.tries))
 	}
 }
@@ -192,15 +193,6 @@ func TestManyGuessersDoNotLockTheOwnerOut(t *testing.T) {
 		w.server.logins.attempt(fmt.Sprintf("[2001:db8:%x::1]:1", i), time.Now())
 	}
 	w.browser().want(http.StatusOK, "POST", "/session", Credentials{"sam", testPassword}, nil)
-
-	for range loginWaiting {
-		w.server.logins.waiting <- struct{}{}
-	}
-	began := time.Now()
-	w.browser().want(http.StatusTooManyRequests, "POST", "/session", Credentials{"sam", testPassword}, nil)
-	if took := time.Since(began); took > loginDelay {
-		t.Errorf("the one too many was held for %s", took)
-	}
 }
 
 // A web page can point its own name at this machine and so appear to be dlish's own origin. It cannot
@@ -234,5 +226,73 @@ func TestFirstAccountNeedsALocalName(t *testing.T) {
 	}
 	if answer := setup("evil.test"); answer.Code != http.StatusConflict {
 		t.Errorf("with an account, evil.test answered %d", answer.Code)
+	}
+}
+
+// While many addresses fail, tries wait. One that is dropped or turned away there was never looked at,
+// so it must not wipe out the earlier ones, and one address must leave room for others.
+func TestWaitingTriesDoNotResetTheLimit(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.signedIn()
+	fill := func(remote string, tries int) {
+		for range tries {
+			w.server.logins.attempt(remote, time.Now())
+		}
+	}
+	for i := range 10 {
+		fill(fmt.Sprintf("198.51.100.%d:1", i), 10)
+	}
+	send := func(ctx context.Context, remote, password string) int {
+		body := strings.NewReader(`{"username": "sam", "password": "` + password + `"}`)
+		r, answer := httptest.NewRequestWithContext(ctx, "POST", prefix+"/session", body), httptest.NewRecorder()
+		r.RemoteAddr = remote
+		r.Header.Set("Content-Type", "application/json")
+		w.server.Handler().ServeHTTP(answer, r)
+		return answer.Code
+	}
+	kept := func(remote string) int {
+		w.server.logins.mu.Lock()
+		defer w.server.logins.mu.Unlock()
+		return len(w.server.logins.tries[addressKey(remote)])
+	}
+
+	const dropper, crowd, owner = "192.0.2.1:1", "192.0.2.2:1", "192.0.2.3:1"
+	fill(dropper, 8)
+	dropped, cancel := context.WithCancel(t.Context())
+	cancel()
+	send(dropped, dropper, "wrong password")
+	if got := kept(dropper); got != 9 {
+		t.Errorf("%d tries are left after a dropped one, want 9", got)
+	}
+
+	var waiting sync.WaitGroup
+	codes := make(chan int, 8)
+	for range cap(codes) {
+		waiting.Go(func() { codes <- send(t.Context(), crowd, "wrong password") })
+	}
+	waiting.Wait()
+	close(codes)
+	turnedAway := 0
+	for code := range codes {
+		if code == http.StatusTooManyRequests {
+			turnedAway++
+		}
+	}
+	if turnedAway != 6 || kept(crowd) != 2 {
+		t.Errorf("of 8 tries at once %d were turned away and %d counted", turnedAway, kept(crowd))
+	}
+
+	fill(owner, 5)
+	for i := range 32 {
+		waiting.Go(func() { send(t.Context(), fmt.Sprintf("203.0.113.%d:1", i/2), "wrong password") })
+	}
+	time.Sleep(300 * time.Millisecond) // all of them wait two seconds
+	if code := send(t.Context(), owner, testPassword); code != http.StatusTooManyRequests || kept(owner) != 5 {
+		t.Errorf("with every place taken: %d, %d tries kept, want 429 and 5", code, kept(owner))
+	}
+	waiting.Wait()
+	if code := send(t.Context(), owner, testPassword); code != http.StatusOK || kept(owner) != 0 {
+		t.Errorf("the right password: %d, %d tries kept", code, kept(owner))
 	}
 }

@@ -111,14 +111,13 @@ func (s *Server) postSession(w http.ResponseWriter, r *http.Request) (any, error
 	if err != nil {
 		return nil, err
 	}
-	forget, crowded, allowed := s.logins.attempt(r.RemoteAddr, time.Now())
+	crowded, allowed := s.logins.attempt(r.RemoteAddr, time.Now())
 	if !allowed {
 		return nil, &failure{http.StatusTooManyRequests, Error{Code: codeRateLimited,
 			Message: "That was too many wrong passwords. Wait five minutes, then try again."}}
 	}
 	if crowded {
-		if err := s.logins.wait(r.Context()); err != nil {
-			forget() // the password was never looked at
+		if err := s.logins.wait(r.Context(), r.RemoteAddr); err != nil {
 			return nil, err
 		}
 	}
@@ -128,7 +127,7 @@ func (s *Server) postSession(w http.ResponseWriter, r *http.Request) (any, error
 	if err := s.Store.CheckLogin(r.Context(), strings.TrimSpace(given.Username), given.Password); err != nil {
 		return nil, err
 	}
-	forget()
+	s.logins.forget(r.RemoteAddr)
 	return s.startSession(w, r)
 }
 
@@ -184,28 +183,30 @@ const (
 	// loginWaiting bounds how many are held back at once, and with loginDelay how fast all addresses
 	// together can guess: 16 a second.
 	loginWaiting = 32
+	// loginWaitingEach leaves room for the owner when one address sends many tries at once.
+	loginWaitingEach = 2
 )
 
 // loginLimit counts recent wrong passwords by address.
 type loginLimit struct {
 	mu      sync.Mutex
 	tries   map[netip.Prefix][]time.Time
-	waiting chan struct{}
+	waiting map[netip.Prefix]int
 }
 
 func newLoginLimit() *loginLimit {
-	return &loginLimit{tries: map[netip.Prefix][]time.Time{}, waiting: make(chan struct{}, loginWaiting)}
+	return &loginLimit{tries: map[netip.Prefix][]time.Time{}, waiting: map[netip.Prefix]int{}}
 }
 
-// wait holds back one try while many are being made.
-func (l *loginLimit) wait(ctx context.Context) error {
-	select {
-	case l.waiting <- struct{}{}:
-	default:
+// wait holds back one try while many are being made. A try that finds no place is not counted. One whose
+// client hangs up still is, or an address could hold a place for ever.
+func (l *loginLimit) wait(ctx context.Context, remote string) error {
+	key := addressKey(remote)
+	if !l.takePlace(key) {
 		return &failure{http.StatusTooManyRequests, Error{Code: codeRateLimited,
 			Message: "Too many people are trying to sign in right now. Try again in a few seconds."}}
 	}
-	defer func() { <-l.waiting }()
+	defer l.leavePlace(key)
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -214,9 +215,43 @@ func (l *loginLimit) wait(ctx context.Context) error {
 	}
 }
 
+// takePlace reserves a place to wait. If there is none it takes back the address's latest try, and only
+// that one: the earlier ones were wrong passwords.
+func (l *loginLimit) takePlace(key netip.Prefix) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	total := 0
+	for _, count := range l.waiting {
+		total += count
+	}
+	if total >= loginWaiting || l.waiting[key] >= loginWaitingEach {
+		if times := l.tries[key]; len(times) > 0 {
+			l.tries[key] = times[:len(times)-1]
+		}
+		return false
+	}
+	l.waiting[key]++
+	return true
+}
+
+func (l *loginLimit) leavePlace(key netip.Prefix) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.waiting[key]--; l.waiting[key] == 0 {
+		delete(l.waiting, key)
+	}
+}
+
+// forget drops all tries of an address. Only a right password earns that.
+func (l *loginLimit) forget(remote string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.tries, addressKey(remote))
+}
+
 // attempt counts a try before the password is checked, so that parallel guesses cannot slip through.
-// Call forget if it was right. crowded means to wait first.
-func (l *loginLimit) attempt(remote string, now time.Time) (forget func(), crowded, allowed bool) {
+// crowded means to wait first.
+func (l *loginLimit) attempt(remote string, now time.Time) (crowded, allowed bool) {
 	key := addressKey(remote)
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -231,14 +266,10 @@ func (l *loginLimit) attempt(remote string, now time.Time) (forget func(), crowd
 		total += len(times)
 	}
 	if len(l.tries[key]) >= loginTries {
-		return nil, false, false
+		return false, false
 	}
 	l.tries[key] = append(l.tries[key], now)
-	return func() {
-		l.mu.Lock()
-		defer l.mu.Unlock()
-		delete(l.tries, key)
-	}, total >= loginTriesOverall, true
+	return total >= loginTriesOverall, true
 }
 
 // addressKey groups IPv6 by network, as one home has billions of addresses. Forwarding headers are

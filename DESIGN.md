@@ -79,7 +79,8 @@ egress proxy and are served only if their bytes are JPEG, PNG, WebP or GIF.
 
 The login limit counts by the connection's address, so behind a reverse proxy all visitors share one
 allowance. Wrong passwords from many addresses only slow signing in, by two seconds for each try with
-at most 32 waiting, so that a few strangers cannot keep the owner out.
+at most 32 waiting and 2 from one address, so that a few strangers cannot keep the owner out. Only a
+right password clears an address's earlier tries.
 
 The first account can be made only under an address or a name that public DNS does not serve. A web
 page can point its own name at a machine in the visitor's home (DNS rebinding) and would then count as
