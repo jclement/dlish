@@ -61,6 +61,11 @@ func (m *meter) begin(audioOnly bool) {
 func (m *meter) stage(name string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.enter(name)
+}
+
+// enter needs mu.
+func (m *meter) enter(name string) {
 	m.started = true
 	m.progress.Stage, m.progress.BytesPerSecond, m.progress.ETA = name, 0, 0
 	if name == StageFile {
@@ -69,12 +74,14 @@ func (m *meter) stage(name string) {
 }
 
 func (m *meter) update(update model.Progress) {
-	if update.Stage != StageDownload {
-		m.stage(update.Stage)
-		return
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if update.Stage != StageDownload {
+		if m.file != "" { // yt-dlp also converts small things, such as subtitles, before it downloads
+			m.enter(update.Stage)
+		}
+		return
+	}
 	if m.file != "" && update.File != m.file {
 		m.base += (1 - m.base) * m.share
 		m.doneBytes += m.current

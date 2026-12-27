@@ -77,6 +77,10 @@ func TestProgressNeverGoesBackwards(t *testing.T) {
 		t.Error("progress before anything started")
 	}
 	m.begin(false)
+	m.update(model.Progress{Stage: StageMerge})
+	if got, _ := m.read(); got.Stage != StageDownload {
+		t.Errorf("before the download it says %s", got.Stage)
+	}
 	last := -1.0
 	for _, update := range []model.Progress{
 		down("video", 0, 1000), down("video", 500, 1000), down("video", 400, 2000), down("video", 2000, 2000),
