@@ -133,9 +133,9 @@ func (f *filer) apply(ctx context.Context, job int64, req Request) (Result, erro
 // confirmAll looks at every destination before staging may go, and moves again what a power cut took
 // back. It fails if the video is not in the library.
 //
-// A sidecar can be gone or changed with no copy left in staging, because a person edited it. That is
-// no reason to fail the job for ever, so it is left out of the result if it is gone, and allThere is
-// false: staging then stays, at the cost of a small folder.
+// A sidecar can have been changed by a person or a media server, or deleted with no copy left in
+// staging. That is no reason to fail the job for ever, so what is there counts, a deleted one is left
+// out of the result, and allThere is false: staging then stays, at the cost of a small folder.
 func (f *filer) confirmAll(entry *journalEntry) (allThere bool, err error) {
 	allThere = true
 	present := entry.Moves[:0:0]
@@ -150,9 +150,11 @@ func (f *filer) confirmAll(entry *journalEntry) (allThere bool, err error) {
 			// Someone else's file may stay as it is, but an empty one can be our own claim on the name.
 			inPlace = isGone || info.Size() > 0 || move.Size == 0
 		}
-		if !inPlace && move.Kind != FileMedia && isGone {
+		isRewritten := err == nil && info.Mode().IsRegular() && info.Size() > 0
+		if !inPlace && move.Kind != FileMedia && (isGone || isRewritten) {
 			allThere = false
 			if err == nil {
+				move.Size = info.Size()
 				present = append(present, move)
 			}
 			continue

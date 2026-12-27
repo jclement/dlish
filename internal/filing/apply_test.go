@@ -724,3 +724,47 @@ func TestDestinationIsFlushedFirst(t *testing.T) {
 		})
 	}
 }
+
+// A power cut can bring a staged sidecar back after Jellyfin rewrote the one in the library. The job must
+// then neither fail for ever nor touch the rewritten file. The video itself gets no such trust.
+func TestRewrittenSidecarWithItsStagedCopy(t *testing.T) {
+	for name, staged := range map[string]string{"staged copy as it was": "", "both rewritten": "rewritten by a person"} {
+		t.Run(name, func(t *testing.T) {
+			req, journal, entry := finishedButNotCleaned(t)
+			at := slices.IndexFunc(entry.Moves, func(m Move) bool { return !m.KeepExisting && m.Kind != FileMedia })
+			move := entry.Moves[at]
+			library, copied := filepath.Join(req.Library.Path, move.To), filepath.Join(req.Library.Path, entry.Staging, move.From)
+			content := staged
+			if content == "" {
+				was, err := os.ReadFile(library)
+				must(t, err)
+				content = string(was)
+			}
+			writeFile(t, copied, content)
+			must(t, os.WriteFile(library, []byte("rewritten by a person"), 0o644))
+			result, err := Apply(t.Context(), jobID, req, journal)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(result.Files) != len(entry.Moves) || result.Files[at].Size != int64(len("rewritten by a person")) {
+				t.Errorf("result %+v", result.Files)
+			}
+			if got := readTree(t, req.Library)[move.To]; got != "rewritten by a person" {
+				t.Errorf("the library has %q", got)
+			}
+		})
+	}
+	t.Run("the video", func(t *testing.T) {
+		req, journal, entry := finishedButNotCleaned(t)
+		move := entry.Moves[len(entry.Moves)-1]
+		staged := filepath.Join(req.Library.Path, entry.Staging, move.From)
+		writeFile(t, staged, "the video")
+		must(t, os.WriteFile(filepath.Join(req.Library.Path, move.To), []byte("something else"), 0o644))
+		if _, err := Apply(t.Context(), jobID, req, journal); err == nil {
+			t.Error("it reported success")
+		}
+		if _, err := os.Stat(staged); err != nil {
+			t.Error(err)
+		}
+	})
+}
