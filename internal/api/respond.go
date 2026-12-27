@@ -19,6 +19,7 @@ import (
 const (
 	codeValidation   = "VALIDATION_ERROR"
 	codeUnauthorized = "UNAUTHORIZED"
+	codeForbidden    = "FORBIDDEN"
 	codeNotFound     = "NOT_FOUND"
 	codeConflict     = "CONFLICT"
 	codeRateLimited  = "RATE_LIMITED"

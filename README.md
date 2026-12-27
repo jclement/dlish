@@ -28,6 +28,10 @@ docker compose up -d
 Open `http://<server>:8425` and create your account straight away: until you do, anyone who can reach
 the page can. The two folders must be writable by the user in `compose.yaml`.
 
+Make this first account by the server's address, `localhost`, or a local name such as `nas` or
+`nas.local`, even if you give dlish a public name. Under a public name dlish refuses to make it, which
+keeps web pages from claiming your new install. Afterwards every name works.
+
 Locked out? `docker compose exec dlish dlish reset-password`
 
 ### Jellyfin

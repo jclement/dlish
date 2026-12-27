@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -67,6 +68,10 @@ func (s *Server) postSetup(w http.ResponseWriter, r *http.Request) (any, error) 
 	} else if exists {
 		return nil, conflict("An account already exists. Sign in instead.")
 	}
+	if !isLocalName(r.Host) {
+		return nil, &failure{http.StatusForbidden, Error{Code: codeForbidden, Message: "For safety, the first account cannot be made through a public name. " +
+			"Open dlish once by its address, such as http://192.168.1.10:8425, and make the account there. After that, this name works too."}}
+	}
 	name := strings.TrimSpace(given.Username)
 	if name == "" || len(name) > maxCredential {
 		return nil, invalid("Choose a name to sign in with.")
@@ -78,6 +83,27 @@ func (s *Server) postSetup(w http.ResponseWriter, r *http.Request) (any, error) 
 		return nil, err
 	}
 	return s.startSession(w, r)
+}
+
+// localSuffixes are the endings that public DNS does not serve.
+var localSuffixes = []string{".local", ".lan", ".internal", ".home.arpa"}
+
+// isLocalName reports whether a Host header is an address or a name that only a local network knows.
+// Until there is an account, a web page open in any browser at home could otherwise make it: the page
+// points its own name at this machine (DNS rebinding) and then counts as the same origin.
+func isLocalName(host string) bool {
+	if name, _, err := net.SplitHostPort(host); err == nil {
+		host = name
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if _, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
+		return true
+	}
+	if host == "" || strings.HasPrefix(host, ".") {
+		return false
+	}
+	isLocal := func(suffix string) bool { return strings.HasSuffix(host, suffix) }
+	return !strings.Contains(host, ".") || slices.ContainsFunc(localSuffixes, isLocal)
 }
 
 func (s *Server) postSession(w http.ResponseWriter, r *http.Request) (any, error) {

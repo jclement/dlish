@@ -2,7 +2,7 @@
 
 Types are in [`internal/api/types.go`](../internal/api/types.go). Everything is under `/api/v1`.
 Success is `{"data": …}`; failure is `{"error": Error}` with codes `VALIDATION_ERROR`,
-`UNAUTHORIZED`, `NOT_FOUND`, `CONFLICT`, `RATE_LIMITED`, `LOOKUP_FAILED` or `INTERNAL_ERROR`.
+`UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `CONFLICT`, `RATE_LIMITED`, `LOOKUP_FAILED` or `INTERNAL_ERROR`.
 
 Sign-in is a session cookie: `HttpOnly`, `SameSite=Strict`, and `Secure` when the request arrived
 by HTTPS. Requests that change something must be
@@ -14,8 +14,8 @@ same-origin and carry `Content-Type: application/json`, also when they have no b
 |---|---|---|
 | `GET /health` *open* | → `Health` | |
 | `GET /session` *open* | → `Session` | |
-| `POST /setup` *open* | `Credentials` → `Session` | Only while there is no account |
-| `POST /session` *open* | `Credentials` → `Session` | Rate limited |
+| `POST /setup` *open* | `Credentials` → `Session` | Only while there is no account. `FORBIDDEN` unless dlish was opened by an address or a local name |
+| `POST /session` *open* | `Credentials` → `Session` | Rate limited; slow while many addresses fail |
 | `DELETE /session` | | Sign out |
 | `GET /status` | → `Status` | |
 | `GET /events` | server-sent `Event`s | Sends `resync` on connect |

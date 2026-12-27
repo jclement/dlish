@@ -202,3 +202,37 @@ func TestManyGuessersDoNotLockTheOwnerOut(t *testing.T) {
 		t.Errorf("the one too many was held for %s", took)
 	}
 }
+
+// A web page can point its own name at this machine and so appear to be dlish's own origin. It cannot
+// do that with an address or a name that public DNS does not serve.
+func TestFirstAccountNeedsALocalName(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	setup := func(host string) *httptest.ResponseRecorder {
+		body := strings.NewReader(`{"username": "sam", "password": "` + testPassword + `"}`)
+		r, answer := httptest.NewRequest("POST", prefix+"/setup", body), httptest.NewRecorder()
+		r.Host = host
+		r.Header.Set("Content-Type", "application/json")
+		w.server.Handler().ServeHTTP(answer, r)
+		return answer
+	}
+	for _, host := range []string{"evil.test", "evil.test:8425", "dlish.example.com", "192.168.1.5.evil.test",
+		"evil.local.test", "notlocalhost.test", "lan.evil.test", "", ".", ".local", "evil.test."} {
+		answer := setup(host)
+		if answer.Code != http.StatusForbidden || !strings.Contains(answer.Body.String(), "by its address") {
+			t.Fatalf("%q answered %d: %s", host, answer.Code, answer.Body)
+		}
+	}
+	for _, host := range []string{"192.168.1.5:8425", "192.168.1.5", "[fd00::5]:8425", "[::1]", "localhost:8425", "LOCALHOST", "nas:8425",
+		"nas.local", "nas.LAN:80", "dlish.internal", "nas.home.arpa.", "nas.local."} {
+		if !isLocalName(host) {
+			t.Errorf("%q was refused", host)
+		}
+	}
+	if answer := setup("nas.local:8425"); answer.Code != http.StatusOK {
+		t.Errorf("nas.local answered %d: %s", answer.Code, answer.Body)
+	}
+	if answer := setup("evil.test"); answer.Code != http.StatusConflict {
+		t.Errorf("with an account, evil.test answered %d", answer.Code)
+	}
+}
