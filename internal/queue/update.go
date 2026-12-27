@@ -177,18 +177,20 @@ func (q *Queue) neverChecked() bool {
 
 // RollBack returns to the version before the current one because a person asked.
 func (q *Queue) RollBack(ctx context.Context) error {
-	return q.goBack(ctx, "You went back from it.")
+	return q.goBack(ctx, q.Versions.Status().Current, "You went back from it.")
 }
 
-func (q *Queue) rollBack(ctx context.Context, reason string) {
-	if err := q.goBack(ctx, reason); err != nil {
+func (q *Queue) rollBack(ctx context.Context, bad, reason string) {
+	err := q.goBack(ctx, bad, reason)
+	if errors.Is(err, updater.ErrNotCurrent) {
+		slog.Info("keeping a newer yt-dlp than the one that failed", "failed", bad)
+	} else if err != nil {
 		slog.Error("rolling yt-dlp back", "error", err)
 	}
 }
 
-func (q *Queue) goBack(ctx context.Context, reason string) error {
-	bad := q.Versions.Status().Current
-	bin, err := q.Versions.Rollback(reason)
+func (q *Queue) goBack(ctx context.Context, bad, reason string) error {
+	bin, err := q.Versions.Rollback(bad, reason)
 	if err != nil {
 		return err
 	}

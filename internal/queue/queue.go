@@ -49,7 +49,7 @@ type Versions interface {
 	Use() (updater.Binary, func())
 	UsePrevious() (updater.Binary, func(), bool)
 	Update(ctx context.Context) (updater.Binary, bool, error)
-	Rollback(reason string) (updater.Binary, error)
+	Rollback(bad, reason string) (updater.Binary, error)
 	Status() updater.Status
 }
 

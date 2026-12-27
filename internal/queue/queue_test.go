@@ -58,9 +58,12 @@ func (v *versions) Update(context.Context) (updater.Binary, bool, error) {
 	return v.bins[len(v.bins)-1], true, nil
 }
 
-func (v *versions) Rollback(reason string) (updater.Binary, error) {
+func (v *versions) Rollback(bad, reason string) (updater.Binary, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if v.bins[len(v.bins)-1].Version != bad {
+		return v.bins[len(v.bins)-1], updater.ErrNotCurrent
+	}
 	if len(v.bins) < 2 {
 		return v.bins[0], updater.ErrNothingOlder
 	}
@@ -679,5 +682,37 @@ func TestSameNameOnTwoSites(t *testing.T) {
 	w.untilJob(second, model.JobDone)
 	if files := w.tree(); second.ID == first.ID || len(files) != 6 {
 		t.Errorf("items %d and %d, files %q", first.ID, second.ID, files)
+	}
+}
+
+// The deciding vote against a version may come in after that version was replaced.
+func TestLateVoteSparesTheNewVersion(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.queue.schedule.soon = 0
+	w.versions.bins = append(w.versions.bins, updater.Binary{Version: "2026.02.02", Path: w.fake.Bin("2026.02.02")})
+	w.start()
+	for _, name := range []string{"z1", "z2"} {
+		link := w.fake.Video("odd.test", name, nil)
+		commands := `[ "$V" = 2026.01.01 ] || fail "Unable to extract player"`
+		if name == "z2" {
+			commands += "\n: > \"$D/voting\"\n" + waitFor("go")
+		}
+		w.fake.OnDownload(name, commands)
+		item := w.add(link)
+		if name == "z1" {
+			w.untilJob(item, model.JobDone)
+			continue
+		}
+		w.until("the second opinion", func() bool { _, err := os.Stat(filepath.Join(w.fake.Dir, "voting")); return err == nil })
+		w.versions.mu.Lock()
+		w.versions.bins = append(w.versions.bins, updater.Binary{Version: "2026.03.03", Path: w.fake.Bin("2026.03.03")})
+		w.versions.mu.Unlock()
+		w.fake.Touch("go")
+		w.untilJob(item, model.JobDone)
+	}
+	w.must(w.stop())
+	if status := w.versions.Status(); status.Current != "2026.03.03" || len(status.Rejected) > 0 {
+		t.Errorf("using %s, rejected %v", status.Current, status.Rejected)
 	}
 }

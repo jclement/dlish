@@ -40,6 +40,8 @@ var (
 	// ErrInconclusive means the new version failed its trial, but so did the current one. The
 	// network is the likely cause, so nothing changed and the version may be tried again.
 	ErrInconclusive = errors.New("the current yt-dlp fails the same test, so the network is probably at fault")
+	// ErrNotCurrent means an update replaced the version that was to be rolled back.
+	ErrNotCurrent = errors.New("yt-dlp has been updated in the meantime")
 	// ErrPinned means the user chose this version, so dlish does not move away from it.
 	ErrPinned = errors.New("yt-dlp is pinned to this version")
 	// ErrNothingOlder means the floor is already in use.
@@ -337,9 +339,10 @@ func (u *Updater) Unpin() error {
 	return u.change(func(next *state) { next.Pinned = false })
 }
 
-// Rollback goes back to the newest older version, or the floor, and never installs the current one
-// by itself again. The caller decides when that is needed; reason is shown to the user.
-func (u *Updater) Rollback(reason string) (Binary, error) {
+// Rollback goes back from bad to the newest older version, or the floor, and never installs bad by
+// itself again. If bad is not current any more it does nothing and returns ErrNotCurrent. The caller
+// decides when a roll back is needed; reason is shown to the user.
+func (u *Updater) Rollback(bad, reason string) (Binary, error) {
 	var refused error
 	err := u.change(func(next *state) {
 		switch {
@@ -349,8 +352,10 @@ func (u *Updater) Rollback(reason string) (Binary, error) {
 		case next.Current == "":
 			refused = ErrNothingOlder
 			return
+		case next.Current != bad:
+			refused = ErrNotCurrent
+			return
 		}
-		bad := next.Current
 		next.Rejected[bad] = reason
 		next.Current = next.older(bad)
 	})

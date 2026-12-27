@@ -87,8 +87,9 @@ func (t *trial) failed(ctx context.Context, version, site string, itemID int64, 
 	t.save(ctx)
 }
 
-// succeeded notes a success, and returns the reason to roll back if this settles it.
-func (t *trial) succeeded(ctx context.Context, version, site string, itemID int64, secondOpinion bool) (rollBack string) {
+// succeeded notes a success. If this settles it, it returns the version to roll back from, and why.
+// By now that may no longer be the one in use.
+func (t *trial) succeeded(ctx context.Context, version, site string, itemID int64, secondOpinion bool) (bad, reason string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if !secondOpinion {
@@ -96,18 +97,19 @@ func (t *trial) succeeded(ctx context.Context, version, site string, itemID int6
 			delete(t.state.Votes, site)
 			t.save(ctx)
 		}
-		return ""
+		return "", ""
 	}
 	if !t.state.Failed[itemID] {
-		return "" // the current version changed while this ran
+		return "", "" // the current version changed while this ran
 	}
 	delete(t.state.Failed, itemID)
 	t.state.Votes[site]++
 	if t.state.Votes[site] >= votesToRollBack {
-		rollBack = fmt.Sprintf("It failed on %d videos from %s that the version before it, %s, could download.",
+		bad = t.state.Version
+		reason = fmt.Sprintf("It failed on %d videos from %s that the version before it, %s, could download.",
 			t.state.Votes[site], site, version)
 		t.state = trialState{}
 	}
 	t.save(ctx)
-	return rollBack
+	return bad, reason
 }

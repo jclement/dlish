@@ -74,7 +74,8 @@ func asFailure(err error) *failure {
 		}
 	}
 	for _, reason := range []error{store.ErrInUse, store.ErrStale, store.ErrDefaultLibrary, store.ErrJobOpen, store.ErrFiling,
-		store.ErrAccountExists, filing.ErrFiled, updater.ErrPinned, updater.ErrNothingOlder, updater.ErrBusy} {
+		store.ErrAccountExists, filing.ErrFiled, updater.ErrPinned, updater.ErrNothingOlder,
+		updater.ErrNotCurrent, updater.ErrBusy} {
 		if errors.Is(err, reason) {
 			return asFailure(conflict(queue.Sentence(reason)))
 		}

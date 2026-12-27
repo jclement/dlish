@@ -230,11 +230,11 @@ func TestRollback(t *testing.T) {
 		mustUpdate(t, u, version)
 	}
 	for _, want := range []string{"2026.12.02", floorVersion} {
-		if got, err := u.Rollback("too many failures"); err != nil || got.Version != want {
+		if got, err := u.Rollback(u.Status().Current, "too many failures"); err != nil || got.Version != want {
 			t.Fatalf("rollback gave %s, %v; want %s", got.Version, err, want)
 		}
 	}
-	if _, err := u.Rollback("again"); !errors.Is(err, ErrNothingOlder) {
+	if _, err := u.Rollback(u.Status().Current, "again"); !errors.Is(err, ErrNothingOlder) {
 		t.Errorf("rollback from the floor: %v", err)
 	}
 	if _, switched, err := u.Update(t.Context()); switched || err != nil {
@@ -287,7 +287,7 @@ func TestPin(t *testing.T) {
 	if got, switched, err := u.Update(t.Context()); switched || err != nil || got.Version != "2026.12.02" {
 		t.Errorf("a pinned version moved to %s, %v", got.Version, err)
 	}
-	if _, err := u.Rollback("x"); !errors.Is(err, ErrPinned) {
+	if _, err := u.Rollback(u.Status().Current, "x"); !errors.Is(err, ErrPinned) {
 		t.Errorf("rollback of a pinned version: %v", err)
 	}
 	for _, bad := range []string{"2026.11.30", "../../etc", "", "2026.12.09"} {

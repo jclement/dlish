@@ -338,8 +338,8 @@ func (q *Queue) succeeded(ctx context.Context, r *run) {
 	if r.version == "" {
 		return // filing only
 	}
-	if rollBack := q.trial.succeeded(ctx, r.version, r.job.Site, r.item.ID, r.secondOpinion); rollBack != "" {
-		q.rollBack(ctx, rollBack)
+	if bad, reason := q.trial.succeeded(ctx, r.version, r.job.Site, r.item.ID, r.secondOpinion); bad != "" {
+		q.rollBack(ctx, bad, reason)
 	}
 }
 

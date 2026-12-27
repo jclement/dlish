@@ -32,7 +32,7 @@ func TestLiveUpdate(t *testing.T) {
 		t.Fatalf("update: %+v, %v, %v", got, switched, err)
 	}
 	t.Logf("from %s to %s", u.Status().Floor, got.Version)
-	if back, err := u.Rollback("test"); err != nil || back.Version != u.Status().Floor {
+	if back, err := u.Rollback(u.Status().Current, "test"); err != nil || back.Version != u.Status().Floor {
 		t.Errorf("rollback: %+v, %v", back, err)
 	}
 }
