@@ -4,7 +4,7 @@
 // source: model.go
 /*
 Package model holds the types every other package shares. It has no logic beyond small
-validity helpers and imports nothing from dlish, so any package may depend on it.
+helpers and imports nothing from dlish, so any package may depend on it.
 */
 
 /**

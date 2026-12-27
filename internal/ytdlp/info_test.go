@@ -192,3 +192,30 @@ func TestScrubInfo(t *testing.T) {
 		}
 	}
 }
+
+// yt-dlp's ID of a plain link is only the last part of its address.
+func TestPlainLinksHaveTheirOwnIDs(t *testing.T) {
+	id := func(page string) string {
+		found := info{"id": "video", "extractor_key": "Generic", "webpage_url": page}
+		asked, err := ParseURL(page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		media, entry := found.media(asked), found.listingEntry()
+		if media.ID != entry.ID {
+			t.Errorf("%s is %q alone and %q in a list", page, media.ID, entry.ID)
+		}
+		return media.ID
+	}
+	one := id("http://one.test/clips/video.mp4")
+	if one == id("http://two.test/clips/video.mp4") || one == id("http://one.test/clips/video.mp4?v=2") {
+		t.Errorf("different links share the ID %q", one)
+	}
+	if one != id("http://one.test/clips/video.mp4") {
+		t.Error("the ID of a link changes")
+	}
+	own := info{"id": "video", "extractor_key": "Example", "webpage_url": "http://one.test/"}
+	if got := own.listingEntry().ID; got != "video" {
+		t.Errorf("a site with its own extractor got %q", got)
+	}
+}

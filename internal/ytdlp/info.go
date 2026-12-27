@@ -131,7 +131,7 @@ func (i info) media(asked *url.URL) model.Media {
 	page := i.pageURL(asked)
 	media := model.Media{
 		Extractor:   i.extractor(),
-		ID:          i.text("id"),
+		ID:          model.VideoID(i.extractor(), i.text("id"), page.String()),
 		URL:         page.String(),
 		Site:        siteOf(asked, page),
 		Title:       i.text("title", "fulltitle", "id"),
@@ -342,12 +342,14 @@ func (i info) listingEntry() model.ListingEntry {
 	if link == "" && !i.resolved() {
 		link = i.text("url")
 	}
-	if _, err := ParseURL(link); err != nil {
+	if page, err := ParseURL(link); err != nil {
 		link = ""
+	} else {
+		link = page.String()
 	}
 	return model.ListingEntry{
 		Extractor: i.extractor(),
-		ID:        i.text("id", "url"),
+		ID:        model.VideoID(i.extractor(), i.text("id", "url"), link),
 		URL:       link,
 		Title:     i.text("title", "id"),
 		Duration:  i.seconds("duration"),

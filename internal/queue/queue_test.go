@@ -666,3 +666,18 @@ func TestRollBackOnProof(t *testing.T) {
 	w.until("the roll back", func() bool { return w.versions.Status().Current == "2026.01.01" })
 	w.until("the explanation", func() bool { _, problem := w.queue.UpdateStatus(); return strings.Contains(problem, "odd.test") })
 }
+
+// Both links end in "clip", which is all that yt-dlp's ID says about them.
+func TestSameNameOnTwoSites(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.start()
+	generic := map[string]any{"extractor_key": "Generic", "title": "clip"}
+	first := w.add(w.fake.Video("one.test", "clip", generic))
+	w.untilJob(first, model.JobDone)
+	second := w.add(w.fake.Video("two.test", "clip", generic))
+	w.untilJob(second, model.JobDone)
+	if files := w.tree(); second.ID == first.ID || len(files) != 6 {
+		t.Errorf("items %d and %d, files %q", first.ID, second.ID, files)
+	}
+}

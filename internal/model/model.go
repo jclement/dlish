@@ -1,8 +1,14 @@
 // Package model holds the types every other package shares. It has no logic beyond small
-// validity helpers and imports nothing from dlish, so any package may depend on it.
+// helpers and imports nothing from dlish, so any package may depend on it.
 package model
 
-import "time"
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"net/url"
+	"strings"
+	"time"
+)
 
 // ---- What a link is ----
 
@@ -209,4 +215,18 @@ type Progress struct {
 	Total      int64   // zero when unknown
 	Speed      float64 // bytes per second
 	ETA        time.Duration
+}
+
+// VideoID is what tells a site's videos apart. It is yt-dlp's ID, except for plain links, for which
+// that is only the last part of the address: every site's "video.mp4" would be the same video. Those
+// get a hash of their page's address as well.
+func VideoID(extractor, id, page string) string {
+	if !strings.EqualFold(extractor, "generic") {
+		return id
+	}
+	if address, err := url.Parse(page); err == nil {
+		page = address.String() // one spelling, wherever the address was read from
+	}
+	sum := sha256.Sum256([]byte(page))
+	return id + "-" + hex.EncodeToString(sum[:4])
 }

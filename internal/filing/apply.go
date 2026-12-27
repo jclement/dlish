@@ -424,9 +424,10 @@ func (f *filer) sameVideo(folder string, names []string, media model.Media) bool
 		var info struct {
 			ID           string `json:"id"`
 			ExtractorKey string `json:"extractor_key"`
+			Page         string `json:"webpage_url"`
 		}
 		err = json.NewDecoder(io.LimitReader(file, maxInfoBytes)).Decode(&info)
-		return err == nil && info.ID == media.ID && strings.EqualFold(info.ExtractorKey, media.Extractor)
+		return err == nil && model.VideoID(info.ExtractorKey, info.ID, info.Page) == media.ID && strings.EqualFold(info.ExtractorKey, media.Extractor)
 	}
 	return false
 }

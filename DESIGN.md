@@ -52,6 +52,8 @@ out, which is what makes taking over at once safe.
   can take back what one had not written yet. A file and its folders are flushed before its name in
   staging goes, and staging is deleted only after every file was seen in the library with its size.
   A filing that finds one gone moves it again, or stops and keeps staging.
+- **A plain link's identity** is yt-dlp's ID and a hash of the page's address, because that ID is only
+  the last part of it. A link whose address changes each time therefore counts as new each time.
 - **Waiting is not failing.** A rate limit, a full disk, a disk that is not mounted and a stream that
   has not ended do not use up attempts. A rate limit pauses the site; a full disk pauses everything
   until 1 GB more is free or someone asks for a retry.

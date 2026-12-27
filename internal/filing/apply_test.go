@@ -661,6 +661,38 @@ func TestEmptyFileIsNotTheVideo(t *testing.T) {
 	}
 }
 
+// yt-dlp gives plain links an ID that is only the last part of the address.
+func TestPlainLinksWithOneName(t *testing.T) {
+	info := func(host string) map[string]string {
+		files := download()
+		files["media.info.json"] = `{"id":"video","extractor_key":"Generic","webpage_url":"http://` + host + `/clips/video.mp4"}`
+		files["media.mkv"] = "from " + host
+		return files
+	}
+	req := episode()
+	req.Library.Layout = model.LayoutPlain
+	link := func(host string) {
+		req.Media.Extractor, req.Media.URL = "generic", "http://"+host+"/clips/video.mp4"
+		req.Media.ID = model.VideoID("generic", "video", req.Media.URL)
+	}
+	link("one.test")
+	req = stage(t, req, info("one.test"))
+	if _, err := Apply(t.Context(), jobID, req, &memoryJournal{}); err != nil {
+		t.Fatal(err)
+	}
+	var already *AlreadyFiledError
+	req = stage(t, req, info("one.test"))
+	if _, err := Apply(t.Context(), jobID, req, &memoryJournal{}); !errors.As(err, &already) {
+		t.Errorf("the same link again: %v", err)
+	}
+	must(t, DiscardStaging(req.Library, jobID, req.Media))
+	link("two.test")
+	req = stage(t, req, info("two.test"))
+	if _, err := Apply(t.Context(), jobID, req, &memoryJournal{}); err != nil {
+		t.Errorf("another site's video.mp4: %v", err)
+	}
+}
+
 // A name in the library must be on the disk, with all folders above it, before the one in staging goes.
 func TestDestinationIsFlushedFirst(t *testing.T) {
 	for name, hardLinks := range map[string]bool{"hard links": true, "no hard links": false} {
