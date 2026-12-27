@@ -3,8 +3,8 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
-import { putText, request } from "../api/client";
-import type { Cookies, Item } from "../api/gen/api";
+import { putText } from "../api/client";
+import type { Cookies } from "../api/gen/api";
 import { keys } from "../api/queries";
 import { siteName, siteOf } from "../lib/link";
 import { toast } from "../ui/messages";
@@ -27,12 +27,10 @@ export function AddCookies({ site: knownSite = "", item, url }: CookiesFor) {
   useTitle("Add cookies");
 
   const save = useMutation({
+    // The server then runs every video again that waited for a sign-in on this site.
     mutationFn: async (file: File) => {
       if (!site) throw new Error("Write the site first, such as example.com.");
       await putText<Cookies>(`/cookies/${encodeURIComponent(site)}`, await file.text());
-      if (!item) return;
-      const { job } = await request<Item>("GET", `/items/${item}`);
-      if (job) await request("POST", `/jobs/${job.id}/retry`);
     },
     onSuccess: () => {
       client.invalidateQueries({ queryKey: keys.cookies });

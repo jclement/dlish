@@ -119,6 +119,18 @@ describe("trouble", () => {
     expect((await rowWith("Tuning a flea-market plane")).querySelector("button")).toBeNull();
   });
 
+  it("runs a stuck video again once its site has cookies, without asking twice", async () => {
+    const { user, requests } = openApp("/");
+    const tram = await rowWith("Last tram, whole route");
+    await user.click(within(tram).getByRole("link", { name: /Add cookies/ }));
+    const file = new File([".youtube.com\tTRUE\t/\tTRUE\t0\ta\tb"], "cookies.txt", { type: "text/plain" });
+    await user.upload(await screen.findByLabelText("Add cookies.txt"), file);
+    expect(await screen.findByText("Downloading now")).toBeDefined();
+    await waitFor(() => expect(screen.queryByText("Last tram, whole route")).toBeNull());
+    // The server retries by itself. A second request could meet a job that is already running.
+    expect(requests.filter((request) => request.endsWith("/retry"))).toHaveLength(0);
+  });
+
   it("makes one notice of six failures with one cause, and fixes them together", async () => {
     const { user, requests } = openApp("/", "stale");
     await user.click(await screen.findByRole("button", { name: "Update and retry 6" }));

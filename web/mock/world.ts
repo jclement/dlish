@@ -568,6 +568,10 @@ export class World {
       throw invalid("That is not a cookies.txt file. Export it in the Netscape format.");
     const saved: Cookies = { site, last_ok_at: undefined };
     this.cookies.push(saved);
+    for (const { job, media } of this.items.values()) {
+      const wantsSignIn = job?.error_class === "needs_login" || job?.error_class === "members_only";
+      if (job && wantsSignIn && media.site === site) this.changeJob(job.id, true);
+    }
     return { data: saved };
   }
 
