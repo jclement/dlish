@@ -185,9 +185,14 @@ func (req Request) name(note string) (folder, base string) {
 	prefix := renderCapped(fileSegment, v, room)
 	if req.Library.Layout == model.LayoutMusicVideo && startsWithArtist(prefix, v["artist"], folders) {
 		// Jellyfin merges videos whose names start with their folder's name. This is a song named
-		// after its artist, so put the date in front.
-		date := v["date"] + " - "
-		prefix = date + renderCapped(fileSegment, v, room-len(date))
+		// after its artist, so put something in front: the date, unless the artist is called "20".
+		// The three choices start differently, so the artist and the folder cannot rule out all.
+		for _, lead := range []string{v["date"] + " - ", "Song - ", "Video - "} {
+			if !startsWithArtist(lead, v["artist"], folders) {
+				prefix = lead + renderCapped(fileSegment, v, room-len(lead))
+				break
+			}
+		}
 	}
 	return strings.Join(folders, "/"), strings.TrimLeft(prefix+" "+tail, " ")
 }
@@ -207,13 +212,16 @@ func (req Request) values() values {
 	v := values{
 		"channel":    capped(channel, media.Site, media.Extractor),
 		"channel_id": cleanID(firstOf(channelID, media.Site, media.Extractor)),
-		"title":      firstOf(clean(req.title()), "Untitled"),
+		"title":      "Untitled",
 		"id":         cleanID(media.ID),
 		"site":       capped(media.Site, media.Extractor),
 		"date":       date.Format(time.DateOnly),
 		"year":       date.Format("2006"),
 		"artist":     capped(req.artist(), media.Site, media.Extractor),
 		"album":      capped(media.Album, "Singles"),
+	}
+	if title := clean(req.title()); strings.Trim(title, " .") != "" {
+		v["title"] = title
 	}
 	if req.Library.Layout == model.LayoutShow {
 		v["year"] = fmt.Sprintf("%04d", req.Season)

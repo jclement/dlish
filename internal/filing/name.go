@@ -52,7 +52,7 @@ func clean(value string) string {
 // cleanID is clean for IDs, where two different inputs must not become one name. An ID that had
 // to change gets a short hash of the original.
 func cleanID(id string) string {
-	safe := clean(id)
+	safe := strings.Trim(clean(id), " .") // an ID of "." alone would vanish as a folder name
 	if safe == id && len(id) <= maxIDBytes {
 		return id
 	}

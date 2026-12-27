@@ -1,0 +1,6 @@
+go test fuzz v1
+string("2")
+string("0\x89\x80\x80\xe1gi")
+string("\xde\xfe")
+string("P")
+string("2\x8b\x1c")

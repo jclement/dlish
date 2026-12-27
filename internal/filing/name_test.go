@@ -66,6 +66,9 @@ func TestCleanIDStaysUnique(t *testing.T) {
 	if a, b := cleanID("a/b"), cleanID("a:b"); a == b {
 		t.Errorf("two IDs share the name %q", a)
 	}
+	if a, b := cleanID("."), cleanID(".."); a == "" || a == b || strings.HasPrefix(a, ".") {
+		t.Errorf("IDs of dots became %q and %q", a, b)
+	}
 	long := strings.Repeat("x", 300)
 	if a, b := cleanID(long+"1"), cleanID(long+"2"); a == b || len(a) > maxIDBytes {
 		t.Errorf("long IDs: %q and %q", a, b)
