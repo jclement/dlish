@@ -43,7 +43,10 @@ type Result struct {
 }
 
 // AlreadyFiledError means this same video is already in the library under the same name.
-type AlreadyFiledError struct{ Path string }
+type AlreadyFiledError struct {
+	Path  string // the video
+	Files []File // everything there that belongs to it, the video last
+}
 
 func (e *AlreadyFiledError) Error() string { return "this video is already filed at " + e.Path }
 
@@ -101,7 +104,7 @@ func (f *filer) apply(ctx context.Context, job int64, req Request) (Result, erro
 			return Result{}, err
 		}
 		mayHaveBegun := resumed && entry.Step == first
-		if err := f.place(entry.Staging, entry.Moves[entry.Step], mayHaveBegun); err != nil {
+		if err := f.place(entry.Staging, &entry.Moves[entry.Step], mayHaveBegun); err != nil {
 			return Result{}, fmt.Errorf("filing %s: %w", entry.Moves[entry.Step].To, err)
 		}
 	}
@@ -310,7 +313,7 @@ func (f *filer) isFree(plan *Plan, media model.Media) (bool, error) {
 	}
 	for _, name := range existing {
 		if _, extension, _ := cutLast(name, "."); slices.Contains(mediaExtensions, strings.ToLower(extension)) {
-			return false, &AlreadyFiledError{Path: path.Join(folder, name)}
+			return false, &AlreadyFiledError{Path: path.Join(folder, name), Files: f.describe(folder, base, existing)}
 		}
 	}
 	for i := range plan.Moves {
@@ -319,6 +322,30 @@ func (f *filer) isFree(plan *Plan, media model.Media) (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+// describe lists files already in the library whose names begin with base.
+func (f *filer) describe(folder, base string, names []string) []File {
+	var files []File
+	for _, name := range names {
+		if len(name) < len(base) {
+			continue // the names match only after folding, which can change their length
+		}
+		suffix := name[len(base):]
+		kind, _, known := identify(strings.TrimSuffix(stagedPrefix, ".") + suffix)
+		if suffix == ".nfo" {
+			kind, known = FileNFO, true
+		}
+		info, err := f.root.Lstat(path.Join(folder, name))
+		if !known || err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		files = append(files, File{Path: path.Join(folder, name), Kind: kind, Size: info.Size()})
+	}
+	slices.SortStableFunc(files, func(a, b File) int {
+		return boolToInt(a.Kind == FileMedia) - boolToInt(b.Kind == FileMedia)
+	})
+	return files
 }
 
 // maxInfoBytes bounds how much of an info.json is read. Real ones are a few megabytes at most.
@@ -350,7 +377,7 @@ func (f *filer) sameVideo(folder string, names []string, media model.Media) bool
 
 // place moves one staged file to its destination without ever replacing another file. mayHaveBegun
 // is true only for the step a crash interrupted.
-func (f *filer) place(staging string, move Move, mayHaveBegun bool) error {
+func (f *filer) place(staging string, move *Move, mayHaveBegun bool) error {
 	from := path.Join(staging, move.From)
 	if folder := path.Dir(move.To); folder != "." {
 		if err := f.root.MkdirAll(folder, folderMode); err != nil {
@@ -378,7 +405,7 @@ func (f *filer) place(staging string, move Move, mayHaveBegun bool) error {
 }
 
 // confirmPlaced handles a staged file that is gone: right if the interrupted step had moved it.
-func (f *filer) confirmPlaced(move Move, mayHaveBegun bool) error {
+func (f *filer) confirmPlaced(move *Move, mayHaveBegun bool) error {
 	info, err := f.root.Lstat(move.To)
 	if err == nil && (move.KeepExisting || mayHaveBegun && info.Mode().IsRegular() && info.Size() == move.Size) {
 		return nil
@@ -387,7 +414,7 @@ func (f *filer) confirmPlaced(move Move, mayHaveBegun bool) error {
 }
 
 // settle decides what a file already at the destination means.
-func (f *filer) settle(from string, move Move, staged, existing fs.FileInfo, mayHaveBegun bool) error {
+func (f *filer) settle(from string, move *Move, staged, existing fs.FileInfo, mayHaveBegun bool) error {
 	if existing.Mode().IsRegular() {
 		// moveInto claims a name with an empty file. After a crash an empty file here is that
 		// claim, and even if it were not, replacing it loses no data.
@@ -401,6 +428,7 @@ func (f *filer) settle(from string, move Move, staged, existing fs.FileInfo, may
 			return err
 		}
 		if same {
+			move.Found = !mayHaveBegun
 			return f.removeStaged(from)
 		}
 	}
@@ -412,7 +440,7 @@ func (f *filer) settle(from string, move Move, staged, existing fs.FileInfo, may
 
 // moveInto moves a file to a free name. rename(2) silently replaces whatever is there, so a hard
 // link comes first: creating one fails if the name is taken, with no gap for a race.
-func (f *filer) moveInto(from string, move Move) error {
+func (f *filer) moveInto(from string, move *Move) error {
 	if err := f.sync(from); err != nil {
 		return fmt.Errorf("flushing the download to disk: %w", err)
 	}
@@ -444,7 +472,7 @@ func (f *filer) moveInto(from string, move Move) error {
 
 // lostRace handles a file that appeared between looking and moving, such as another episode of the
 // same show writing the shared tvshow.nfo.
-func (f *filer) lostRace(move Move) error {
+func (f *filer) lostRace(move *Move) error {
 	if move.KeepExisting {
 		return nil
 	}
@@ -512,4 +540,63 @@ func (f *filer) isSameFile(a, b string, aInfo, bInfo fs.FileInfo) (bool, error) 
 			return false, fmt.Errorf("comparing with the existing file: %w", err)
 		}
 	}
+}
+
+// ---- Undoing ----
+
+// ErrFiled means the video itself is in the library, so the job must be finished and not undone.
+var ErrFiled = errors.New("the video is already in the library, so this can only be finished. Try again")
+
+// Undo takes back what an unfinished Apply put in the library, then deletes its staging folder.
+// Call it only while no worker holds the job. It removes a file only when it is certain that this
+// job placed it and that it is unchanged; whatever is shared or in doubt stays. Without a journal
+// entry nothing was moved, and it does nothing.
+func Undo(ctx context.Context, library model.Library, journal Journal) error {
+	root, err := openLibrary(library)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	f := newFiler(root, journal)
+	entry, begun, err := f.load(ctx, library)
+	if err != nil || !begun {
+		return err
+	}
+	last := len(entry.Moves) - 1
+	if entry.Step > last || entry.Step == last && f.isGone(path.Join(entry.Staging, entry.Moves[last].From)) {
+		return ErrFiled
+	}
+	for step, move := range entry.Moves[:entry.Step+1] {
+		if !f.placedHere(entry.Staging, move, step < entry.Step) {
+			continue
+		}
+		if err := f.root.Remove(move.To); err != nil {
+			return fmt.Errorf("taking back %s: %w", move.To, err)
+		}
+	}
+	if err := f.root.RemoveAll(entry.Staging); err != nil {
+		return fmt.Errorf("deleting staging folder: %w", err)
+	}
+	return nil
+}
+
+func (f *filer) isGone(name string) bool {
+	_, err := f.root.Lstat(name)
+	return errors.Is(err, fs.ErrNotExist)
+}
+
+// placedHere reports whether the file at a move's destination is certainly this job's own work.
+func (f *filer) placedHere(staging string, move Move, finished bool) bool {
+	if move.Shared || move.KeepExisting || move.Found {
+		return false
+	}
+	placed, err := f.root.Lstat(move.To)
+	if err != nil || !placed.Mode().IsRegular() {
+		return false
+	}
+	staged, err := f.root.Lstat(path.Join(staging, move.From))
+	if err == nil {
+		return os.SameFile(staged, placed) // linked, and interrupted before leaving staging
+	}
+	return finished && errors.Is(err, fs.ErrNotExist) && placed.Size() == move.Size
 }

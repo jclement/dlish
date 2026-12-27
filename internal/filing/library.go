@@ -81,6 +81,16 @@ func InitLibrary(libraryPath string) error {
 	return checkMarker(root)
 }
 
+// CheckMounted returns ErrNotMounted, or why the folder cannot be read. It writes nothing, so it can
+// run often without waking a sleeping disk.
+func CheckMounted(libraryPath string) error {
+	root, err := openLibrary(model.Library{Path: libraryPath, Name: filepath.Base(libraryPath)})
+	if err != nil {
+		return err
+	}
+	return root.Close()
+}
+
 // CheckLibrary proves that the marker is present and that creating, renaming and deleting all
 // work, using one small temporary file. A failure is a *CheckError.
 func CheckLibrary(libraryPath string) error {

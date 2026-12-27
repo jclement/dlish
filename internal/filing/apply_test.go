@@ -230,6 +230,9 @@ func TestNeverOverwrites(t *testing.T) {
 		if _, err := Apply(t.Context(), jobID, req, &memoryJournal{}); !errors.As(err, &already) || already.Path != base+" [dQx3].mkv" {
 			t.Fatalf("err = %v", err)
 		}
+		if last := len(already.Files) - 1; last != 4 || already.Files[last] != (File{Path: already.Path, Kind: FileMedia, Size: 9}) {
+			t.Errorf("files there = %+v", already.Files)
+		}
 		if after := readTree(t, req.Library); after[base+" [dQx3].mkv"] != before[base+" [dQx3].mkv"] {
 			t.Error("the first copy changed")
 		}
@@ -429,4 +432,85 @@ func TestCheckLibrary(t *testing.T) {
 		t.Errorf("read-only staging: %q", got)
 	}
 	must(t, os.Chmod(filepath.Join(dir, stagingRoot), 0o755))
+}
+
+// Whenever filing stops, undoing it removes this job's own files and nothing else.
+func TestUndoAfterACrashAtEveryStep(t *testing.T) {
+	const show = "Copper Kettle [UCxxxx]/"
+	for _, hardLinks := range []bool{true, false} {
+		finished, undone := 0, 0
+		for at := 0; ; at++ {
+			req, journal := stage(t, episode(), download()), &memoryJournal{}
+			writeFile(t, filepath.Join(req.Library.Path, show+"Season 2026/notes.txt"), "mine")
+			if _, err := applyWithCrash(t, req, journal, hardLinks, at); err == nil {
+				break
+			}
+			begun := journal.entry != nil
+			err := Undo(t.Context(), req.Library, journal)
+			if errors.Is(err, ErrFiled) {
+				finished++
+				if _, err := applyWithCrash(t, req, journal, hardLinks, -1); err != nil {
+					t.Fatalf("crash %d could be neither undone nor finished: %v", at, err)
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatalf("crash %d: %v", at, err)
+			}
+			if !begun {
+				continue
+			}
+			undone++
+			tree := readTree(t, req.Library)
+			if tree[show+"Season 2026/notes.txt"] != "mine" {
+				t.Fatalf("crash %d: someone else's file is gone", at)
+			}
+			unsure := 0
+			for name := range tree {
+				switch {
+				case strings.HasSuffix(name, ".mkv") && tree[name] != "", strings.HasPrefix(name, ".dlish/"):
+					t.Errorf("crash %d: %s is still there", at, name)
+				case strings.Contains(name, "[dQx3]"):
+					unsure++ // the one step a crash can leave in doubt
+				}
+			}
+			if unsure > 1 {
+				t.Errorf("crash %d left %q", at, slices.Sorted(maps.Keys(tree)))
+			}
+		}
+		if finished == 0 || undone < 20 {
+			t.Errorf("finished %d and undid %d", finished, undone)
+		}
+	}
+}
+
+func TestUndoKeepsWhatItDidNotPlace(t *testing.T) {
+	req, journal := episode(), &memoryJournal{}
+	req.Library.Layout = model.LayoutVideo
+	req = stage(t, req, download())
+	const base = "Copper Kettle/2026-12-26 - Descaling [dQx3]"
+	// Right after planning, someone puts the identical subtitle there, and a different video.
+	if _, err := applyWithCrash(t, req, journal, true, 2); !errors.Is(err, errCrash) {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(req.Library.Path, base+".en.srt"), "subs")
+	writeFile(t, filepath.Join(req.Library.Path, base+".mkv"), "theirs")
+	if _, err := Apply(t.Context(), jobID, req, journal); !errors.Is(err, ErrCollision) {
+		t.Fatalf("err = %v", err)
+	}
+	must(t, Undo(t.Context(), req.Library, journal))
+	want := map[string]string{base + ".en.srt": "subs", base + ".mkv": "theirs"}
+	if tree := readTree(t, req.Library); !reflect.DeepEqual(tree, want) {
+		t.Errorf("tree = %q, want %q", tree, want)
+	}
+	must(t, Undo(t.Context(), req.Library, &memoryJournal{}))
+}
+
+func TestCheckMounted(t *testing.T) {
+	dir := t.TempDir()
+	if err := CheckMounted(dir); !errors.Is(err, ErrNotMounted) {
+		t.Errorf("without a marker: %v", err)
+	}
+	must(t, InitLibrary(dir))
+	must(t, CheckMounted(dir))
 }
