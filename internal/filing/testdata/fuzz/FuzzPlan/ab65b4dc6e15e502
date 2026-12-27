@@ -1,0 +1,6 @@
+go test fuzz v1
+string(". 0000000/00000||||||0")
+string("\xcf\x02 ")
+string("\x1d0/")
+string(".")
+string("\xb0")

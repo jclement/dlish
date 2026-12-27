@@ -1,0 +1,363 @@
+// The download queue and the filing journal.
+//
+// A worker holds a job through a lease: a random token and an end time it keeps moving forward.
+// Every change a worker makes names its token, so one that stalled past its lease cannot disturb
+// the worker that took over.
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jclement/dlish/internal/model"
+)
+
+var (
+	// ErrNoJob means nothing can run now.
+	ErrNoJob = errors.New("no job is ready to run")
+	// ErrLeaseLost means the job was cancelled, or its lease ran out and it went back to the
+	// queue. The worker must stop and leave the job alone.
+	ErrLeaseLost = errors.New("this job no longer belongs to this worker")
+	// ErrFiling means files are being moved into a library, which must be finished, not abandoned.
+	ErrFiling = errors.New("this download is being filed and can no longer be cancelled")
+)
+
+// JobDownload is the only kind of job so far.
+const JobDownload = "download"
+
+// Job is one download, waiting, running or finished. Finished jobs are the history.
+type Job struct {
+	ID       int64
+	ItemID   int64
+	Kind     string
+	State    model.JobState
+	Priority int    // higher runs first
+	Site     string // at most one job runs per site
+	Attempt  int    // failures that counted so far
+	RunAfter time.Time
+
+	LeaseUntil time.Time // zero unless running
+	leaseToken string
+
+	ErrorClass   model.ErrorClass
+	ErrorText    string
+	YtdlpVersion string
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+}
+
+const jobColumns = `id, item_id, kind, state, priority, site, attempt, run_after, lease_token, lease_until, error_class, error_text,
+	ytdlp_version, created_at, updated_at`
+
+func scanJob(row scanner) (Job, error) {
+	var job Job
+	var runAfter, leaseUntil, created, updated sql.NullInt64
+	var token sql.NullString
+	err := row.Scan(&job.ID, &job.ItemID, &job.Kind, &job.State, &job.Priority, &job.Site, &job.Attempt, &runAfter, &token, &leaseUntil,
+		&job.ErrorClass, &job.ErrorText, &job.YtdlpVersion, &created, &updated)
+	job.RunAfter, job.LeaseUntil, job.leaseToken = fromMillis(runAfter), fromMillis(leaseUntil), token.String
+	job.CreatedAt, job.UpdatedAt = fromMillis(created), fromMillis(updated)
+	return job, translate(err)
+}
+
+// ---- Adding and looking ----
+
+// NewJob describes a download to queue.
+type NewJob struct {
+	ItemID   int64
+	Priority int
+	Site     string    // what the one-at-a-time limit applies to, usually Media.Site
+	RunAfter time.Time // zero means now
+}
+
+// EnqueueJob queues a download. If the item already has an open job, that one comes back and
+// created is false. An item that is not wanted is refused with ErrTombstone.
+func (s *Store) EnqueueJob(ctx context.Context, request NewJob) (job Job, created bool, err error) {
+	if request.Site == "" {
+		return job, false, errors.New("queueing a download: a job needs a site")
+	}
+	err = s.inTx(ctx, func(tx *sql.Tx) error {
+		item, err := getItem(ctx, tx, request.ItemID)
+		if err != nil {
+			return err
+		}
+		if job, err = openJob(ctx, tx, request.ItemID); !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		if item.State != model.ItemWanted {
+			return ErrTombstone
+		}
+		now := s.now()
+		runAfter := request.RunAfter
+		if runAfter.IsZero() {
+			runAfter = now
+		}
+		id, err := insert(ctx, tx, `INSERT INTO job
+			(item_id, kind, state, priority, site, attempt, run_after, error_class, error_text, ytdlp_version, created_at, updated_at)
+			VALUES (?, ?, 'queued', ?, ?, 0, ?, '', '', '', ?, ?)`,
+			request.ItemID, JobDownload, request.Priority, request.Site, runAfter.UnixMilli(), now.UnixMilli(), now.UnixMilli())
+		if err != nil {
+			return err
+		}
+		created = true
+		job, err = getJob(ctx, tx, id)
+		return err
+	})
+	if err != nil {
+		return job, false, fmt.Errorf("queueing item %d: %w", request.ItemID, err)
+	}
+	return job, created, nil
+}
+
+// GetJob returns one job.
+func (s *Store) GetJob(ctx context.Context, id int64) (Job, error) {
+	job, err := getJob(ctx, s.db, id)
+	if err != nil {
+		return job, fmt.Errorf("reading job %d: %w", id, err)
+	}
+	return job, nil
+}
+
+func getJob(ctx context.Context, q querier, id int64) (Job, error) {
+	return scanJob(q.QueryRowContext(ctx, "SELECT "+jobColumns+" FROM job WHERE id = ?", id))
+}
+
+func openJob(ctx context.Context, q querier, itemID int64) (Job, error) {
+	return scanJob(q.QueryRowContext(ctx, "SELECT "+jobColumns+` FROM job
+		WHERE item_id = ? AND state IN ('queued', 'running', 'waiting', 'needs_user')`, itemID))
+}
+
+// ListJobs returns the latest jobs in any of the given states, newest first. No states means all.
+func (s *Store) ListJobs(ctx context.Context, limit int, states ...model.JobState) ([]Job, error) {
+	where, args := "1 = 1", []any{}
+	if len(states) > 0 {
+		where = "state IN (" + placeholders(len(states)) + ")"
+		for _, state := range states {
+			args = append(args, state)
+		}
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT "+jobColumns+" FROM job WHERE "+where+" ORDER BY id DESC LIMIT ?", append(args, limit)...)
+	jobs, err := collect(rows, err, scanJob)
+	if err != nil {
+		return nil, fmt.Errorf("listing jobs: %w", err)
+	}
+	return jobs, nil
+}
+
+// ---- Running ----
+
+// ClaimJob takes the next job that may run: highest priority, then oldest, whose time has come and
+// whose site has nothing running. It first returns expired leases to the queue. It returns ErrNoJob
+// when there is nothing to do.
+func (s *Store) ClaimJob(ctx context.Context, lease time.Duration, ytdlpVersion string) (Job, error) {
+	var job Job
+	found := false
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		now := s.now()
+		if _, err := recoverJobs(ctx, tx, now); err != nil {
+			return err
+		}
+		var id int64
+		err := tx.QueryRowContext(ctx, `SELECT id FROM job
+			WHERE state IN ('queued', 'waiting') AND run_after <= ?
+				AND site NOT IN (SELECT site FROM job WHERE state = 'running')
+			ORDER BY priority DESC, id LIMIT 1`, now.UnixMilli()).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil // commit, to keep any recovery
+		}
+		if err != nil {
+			return err
+		}
+		found = true
+		if err := execOne(ctx, tx, `UPDATE job SET state = 'running', lease_token = ?, lease_until = ?, ytdlp_version = ?, updated_at = ?
+			WHERE id = ?`, rand.Text(), now.Add(lease).UnixMilli(), ytdlpVersion, now.UnixMilli(), id); err != nil {
+			return err
+		}
+		job, err = getJob(ctx, tx, id)
+		return err
+	})
+	if err != nil {
+		return job, fmt.Errorf("claiming a job: %w", err)
+	}
+	if !found {
+		return job, ErrNoJob
+	}
+	return job, nil
+}
+
+// RecoverJobs returns jobs whose lease ran out to the queue and says how many there were. ClaimJob
+// does this too; call it at start so the interface is right at once.
+func (s *Store) RecoverJobs(ctx context.Context) (int, error) {
+	var count int
+	err := s.inTx(ctx, func(tx *sql.Tx) (err error) {
+		count, err = recoverJobs(ctx, tx, s.now())
+		return err
+	})
+	if err != nil {
+		return 0, fmt.Errorf("recovering jobs: %w", err)
+	}
+	return count, nil
+}
+
+// recoverJobs counts the lost run as an attempt, so a download that crashes dlish every time
+// stops being retried by whoever reads Attempt.
+func recoverJobs(ctx context.Context, tx *sql.Tx, now time.Time) (int, error) {
+	result, err := tx.ExecContext(ctx, `UPDATE job SET state = 'queued', attempt = attempt + 1, lease_token = NULL, lease_until = NULL,
+		updated_at = ? WHERE state = 'running' AND lease_until <= ?`, now.UnixMilli(), now.UnixMilli())
+	if err != nil {
+		return 0, err
+	}
+	count, err := result.RowsAffected()
+	return int(count), err
+}
+
+// RenewLease extends a running job's lease. ErrLeaseLost means stop working on it.
+func (s *Store) RenewLease(ctx context.Context, job *Job, lease time.Duration) error {
+	until := s.now().Add(lease)
+	if err := s.changeLeased(ctx, s.db, *job, "lease_until = ?", until.UnixMilli()); err != nil {
+		return fmt.Errorf("renewing job %d: %w", job.ID, err)
+	}
+	job.LeaseUntil = time.UnixMilli(until.UnixMilli()).UTC()
+	return nil
+}
+
+// Failure is why a job stopped and when to try again.
+type Failure struct {
+	Class model.ErrorClass
+	Text  string
+	// RunAfter is the next try. Zero means a person must decide first.
+	RunAfter time.Time
+	// KeepAttempts leaves the attempt count alone, for waits that are nobody's failure: a site's
+	// rate limit, or a stream that has not started.
+	KeepAttempts bool
+}
+
+// FailJob ends a run without success. The job waits for its next try or for a person.
+func (s *Store) FailJob(ctx context.Context, job Job, failure Failure) error {
+	state, runAfter := model.JobWaiting, failure.RunAfter
+	if runAfter.IsZero() {
+		state, runAfter = model.JobNeedsUser, job.RunAfter
+	}
+	counted := 1
+	if failure.KeepAttempts {
+		counted = 0
+	}
+	if err := s.changeLeased(ctx, s.db, job, `state = ?, run_after = ?, attempt = attempt + ?, error_class = ?, error_text = ?,
+		lease_token = NULL, lease_until = NULL`, state, runAfter.UnixMilli(), counted, failure.Class, failure.Text); err != nil {
+		return fmt.Errorf("recording failure of job %d: %w", job.ID, err)
+	}
+	return nil
+}
+
+// CompleteJob records that a job's video is filed: its files, the item, the job and the end of the
+// filing journal, all at once. Pass the files that belong to the video, without ones its show
+// shares.
+func (s *Store) CompleteJob(ctx context.Context, job Job, libraryID int64, files []File) error {
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		if err := s.changeLeased(ctx, tx, job, `state = 'done', error_class = '', error_text = '',
+			lease_token = NULL, lease_until = NULL`); err != nil {
+			return err
+		}
+		if err := replaceFiles(ctx, tx, job.ItemID, files); err != nil {
+			return err
+		}
+		if err := execOne(ctx, tx, "UPDATE item SET state = 'have', library_id = ?, updated_at = ? WHERE id = ?",
+			libraryID, s.now().UnixMilli(), job.ItemID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, "DELETE FROM filing_journal WHERE job_id = ?", job.ID)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("completing job %d: %w", job.ID, err)
+	}
+	return nil
+}
+
+// changeLeased updates a job only while the caller's lease holds. set is SQL from this file.
+func (s *Store) changeLeased(ctx context.Context, q querier, job Job, set string, args ...any) error {
+	args = append(args, s.now().UnixMilli(), job.ID, job.leaseToken)
+	err := execOne(ctx, q, "UPDATE job SET "+set+", updated_at = ? WHERE id = ? AND state = 'running' AND lease_token = ?", args...)
+	if errors.Is(err, ErrNotFound) {
+		return ErrLeaseLost
+	}
+	return err
+}
+
+// ---- What a person can do ----
+
+// CancelJob stops an open job. A running worker finds out from RenewLease. Cancelling a finished
+// job returns ErrNotFound.
+//
+// Once filing has begun it returns ErrFiling, unless filing itself failed and waits for a person.
+// Then the journal is dropped, and any sidecars already in the library stay there.
+func (s *Store) CancelJob(ctx context.Context, id int64) error {
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		var filing bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+				SELECT 1 FROM filing_journal JOIN job ON job.id = job_id WHERE job_id = ? AND state <> 'needs_user')`, id).Scan(&filing); err != nil {
+			return err
+		}
+		if filing {
+			return ErrFiling
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM filing_journal WHERE job_id = ?", id); err != nil {
+			return err
+		}
+		return execOne(ctx, tx, `UPDATE job SET state = 'cancelled', error_class = ?, lease_token = NULL, lease_until = NULL, updated_at = ?
+			WHERE id = ? AND state IN ('queued', 'running', 'waiting', 'needs_user')`, model.ErrCancelled, s.now().UnixMilli(), id)
+	})
+	if err != nil {
+		return fmt.Errorf("cancelling job %d: %w", id, err)
+	}
+	return nil
+}
+
+// RetryJob runs a waiting or stopped job as soon as possible, with its attempts forgotten.
+func (s *Store) RetryJob(ctx context.Context, id int64) error {
+	now := s.now().UnixMilli()
+	if err := execOne(ctx, s.db, `UPDATE job SET state = 'queued', attempt = 0, run_after = ?, updated_at = ?
+		WHERE id = ? AND state IN ('queued', 'waiting', 'needs_user')`, now, now, id); err != nil {
+		return fmt.Errorf("retrying job %d: %w", id, err)
+	}
+	return nil
+}
+
+// ---- Filing journal ----
+
+// FilingJournal is one job's filing progress. It implements filing.Journal. After a crash the job
+// returns to the queue with its journal, and whoever claims it next continues.
+type FilingJournal struct {
+	store *Store
+	job   Job
+}
+
+// FilingJournal returns the journal for a job the caller has claimed.
+func (s *Store) FilingJournal(job Job) *FilingJournal { return &FilingJournal{store: s, job: job} }
+
+// Load returns the saved entry, or nil if filing has not begun.
+func (j *FilingJournal) Load(ctx context.Context) ([]byte, error) {
+	var entry []byte
+	err := j.store.db.QueryRowContext(ctx, "SELECT entry FROM filing_journal WHERE job_id = ?", j.job.ID).Scan(&entry)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return entry, err
+}
+
+// Save replaces the entry. It returns ErrLeaseLost, and saves nothing, unless the caller still
+// holds the job. That is what stops two workers from filing one download.
+func (j *FilingJournal) Save(ctx context.Context, entry []byte) error {
+	err := execOne(ctx, j.store.db, `INSERT INTO filing_journal (job_id, entry, updated_at)
+		SELECT id, ?, ? FROM job WHERE id = ? AND state = 'running' AND lease_token = ?
+		ON CONFLICT (job_id) DO UPDATE SET entry = excluded.entry, updated_at = excluded.updated_at`,
+		entry, j.store.now().UnixMilli(), j.job.ID, j.job.leaseToken)
+	if errors.Is(err, ErrNotFound) {
+		return ErrLeaseLost
+	}
+	return err
+}
