@@ -1,0 +1,367 @@
+/*
+ * The look is "tape and marker" from docs/design/03-ux.md: black, white and grey, with blue tape
+ * meaning one thing, a library. Colours follow the system theme through light-dark(), so there is no
+ * theme script to run before the first paint. Layout uses Tailwind utilities in the components; the
+ * classes here are the few parts that repeat everywhere or that utilities cannot say.
+ */
+@import "tailwindcss";
+
+@font-face {
+  font-family: Archivo;
+  font-weight: 400 800;
+  font-stretch: 62% 125%;
+  font-display: swap;
+  src: url("./assets/archivo.woff2") format("woff2");
+}
+
+@theme {
+  --color-*: initial;
+  --color-bg: light-dark(#fff, #131312);
+  --color-panel: light-dark(#f1f1ef, #1e1e1c);
+  --color-line: light-dark(#d6d6d2, #383835);
+  --color-field: light-dark(#767672, #85857f);
+  --color-ink: light-dark(#141413, #f1f1ee);
+  --color-mute: light-dark(#5a5a56, #aaaaa4);
+  --color-bad: light-dark(#b3261e, #ff8f7c);
+  --color-tape: #8fc7f4;
+  --color-tape-ink: #0b1a26;
+  --font-sans: Archivo, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --breakpoint-*: initial;
+  --breakpoint-md: 761px;
+  --breakpoint-lg: 1000px;
+}
+
+@layer base {
+  :root {
+    color-scheme: light dark;
+  }
+  * {
+    min-width: 0;
+  }
+  html {
+    scroll-padding: 70px;
+  }
+  body {
+    background: var(--color-bg);
+    color: var(--color-ink);
+    font-size: 15px;
+    line-height: 1.45;
+    font-variant-numeric: tabular-nums;
+    overflow-x: clip;
+    /* Room for the navigation bar at the bottom of a phone. */
+    padding-bottom: calc(64px + env(safe-area-inset-bottom));
+    @variant md {
+      padding-bottom: 64px;
+    }
+  }
+  h1 {
+    font-size: 29px;
+    line-height: 1.05;
+    font-weight: 700;
+    font-stretch: 88%;
+    letter-spacing: -0.01em;
+    overflow-wrap: break-word;
+    @variant md {
+      font-size: 34px;
+    }
+  }
+  h2 {
+    font-size: 20px;
+    line-height: 1.2;
+    font-weight: 700;
+    font-stretch: 92%;
+  }
+  h3 {
+    font-size: 15px;
+    line-height: 1.3;
+    font-weight: 650;
+    overflow-wrap: break-word;
+  }
+  a {
+    text-decoration-line: underline;
+    text-underline-offset: 3px;
+    text-decoration-thickness: 1px;
+  }
+  b {
+    font-weight: 700;
+  }
+  code {
+    font-family: var(--font-mono);
+    font-size: 13px;
+    overflow-wrap: anywhere;
+  }
+  button:not(:disabled),
+  summary,
+  select {
+    cursor: pointer;
+  }
+  :focus-visible {
+    outline: 3px solid var(--color-ink);
+    outline-offset: 3px;
+  }
+  main:focus {
+    outline: 0;
+  }
+}
+
+@layer components {
+  /* ---- Page ---- */
+  .wrap {
+    max-width: 1240px;
+    margin-inline: auto;
+    padding-inline: 16px;
+    @variant md {
+      padding-inline: max(24px, env(safe-area-inset-left));
+    }
+  }
+
+  /* ---- Controls ---- */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    min-height: 44px;
+    padding: 0 16px;
+    border: 1px solid var(--color-field);
+    border-radius: 2px;
+    font-weight: 600;
+    text-decoration: none;
+    &:disabled {
+      color: var(--color-mute);
+      border-style: dashed;
+      cursor: default;
+    }
+    &:hover:not(:disabled) {
+      background: var(--color-panel);
+      border-color: var(--color-ink);
+    }
+  }
+  .btn-go:not(:disabled) {
+    background: var(--color-ink);
+    color: var(--color-bg);
+    border-color: var(--color-ink);
+    &:hover {
+      background: var(--color-ink);
+      opacity: 0.86;
+    }
+  }
+  .btn-text {
+    border-color: transparent;
+    text-decoration: underline;
+    padding-inline: 8px;
+  }
+  .btn-icon {
+    display: grid;
+    place-items: center;
+    width: 44px;
+    min-height: 44px;
+    flex: none;
+    &:disabled {
+      opacity: 0.25;
+    }
+    &:hover:not(:disabled) {
+      background: var(--color-panel);
+    }
+  }
+  .field {
+    min-height: 44px;
+    width: 100%;
+    border: 1px solid var(--color-field);
+    border-radius: 2px;
+    background: var(--color-bg);
+    padding: 0 12px;
+    font-size: 16px; /* Anything smaller makes iOS zoom in on focus. */
+  }
+  textarea.field {
+    padding-block: 10px;
+  }
+  .tick {
+    width: 20px;
+    height: 20px;
+    flex: none;
+    accent-color: var(--color-ink);
+  }
+
+  /* ---- Tape: always, and only, a library ---- */
+  .tape {
+    position: relative;
+    isolation: isolate;
+    display: inline-block;
+    padding: 3px 13px;
+    color: var(--color-tape-ink);
+    font-weight: 700;
+    font-stretch: 80%;
+    font-size: 15px;
+    line-height: 1.35;
+    text-decoration: none;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    &::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      z-index: -1;
+      background: var(--color-tape);
+      clip-path: polygon(
+        0 0,
+        100% 0,
+        calc(100% - 4px) 17%,
+        100% 34%,
+        calc(100% - 3px) 50%,
+        100% 68%,
+        calc(100% - 4px) 84%,
+        100% 100%,
+        0 100%,
+        4px 84%,
+        0 66%,
+        3px 50%,
+        0 33%,
+        4px 16%
+      );
+    }
+  }
+  a.tape:hover {
+    text-decoration: underline;
+  }
+  .tape-big {
+    font-size: 26px;
+    padding: 5px 20px;
+  }
+  .tape-stick {
+    animation: stick 0.18s ease-out;
+  }
+
+  /* ---- Thumbnails: progress is colour arriving from the left ---- */
+  .thumb {
+    position: relative;
+    display: block;
+    aspect-ratio: 16 / 9;
+    overflow: hidden;
+    background: var(--color-panel);
+    & img {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+  }
+  .thumb-grey img {
+    filter: grayscale(1) contrast(0.6);
+    opacity: 0.6;
+  }
+  .thumb-filling {
+    & .rest {
+      filter: grayscale(1) contrast(0.55) brightness(1.15);
+      opacity: 0.55;
+    }
+    & .done {
+      clip-path: inset(0 calc(100% - var(--done)) 0 0);
+      transition: clip-path 0.8s linear;
+    }
+    &::after {
+      content: "";
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: var(--done);
+      width: 3px;
+      margin-left: -3px;
+      background: #fff;
+      box-shadow: 0 0 0 1px #141413;
+      transition: left 0.8s linear;
+    }
+  }
+
+  /* ---- Problems: a symbol and words, never colour alone ---- */
+  .problem {
+    color: var(--color-bad);
+    font-weight: 600;
+  }
+  .problem-mark::before {
+    content: "!";
+    display: inline-grid;
+    place-items: center;
+    width: 1.25em;
+    height: 1.25em;
+    margin-right: 0.45em;
+    border-radius: 50%;
+    background: var(--color-bad);
+    color: var(--color-bg);
+    font-weight: 800;
+    font-size: 0.85em;
+    line-height: 1;
+  }
+  .rec::before {
+    content: "";
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    margin-right: 7px;
+    border-radius: 50%;
+    background: var(--color-bad);
+  }
+
+  /* ---- Numbered steps ---- */
+  .steps {
+    counter-reset: step;
+    & li {
+      counter-increment: step;
+      position: relative;
+      padding: 12px 0 12px 30px;
+      border-top: 1px solid var(--color-line);
+      &::before {
+        content: counter(step);
+        position: absolute;
+        left: 0;
+        font-weight: 700;
+      }
+    }
+  }
+
+  /* ---- Sheet: over the page on a desk, the whole screen on a phone ---- */
+  .sheet {
+    margin: 0 0 0 auto;
+    width: 100%;
+    max-width: 100%;
+    height: 100dvh;
+    max-height: none;
+    background: var(--color-bg);
+    color: var(--color-ink);
+    overflow-y: auto;
+    @variant md {
+      width: 560px;
+      border-left: 2px solid var(--color-ink);
+    }
+    &::backdrop {
+      background: rgb(0 0 0 / 0.55);
+    }
+  }
+}
+
+@keyframes stick {
+  from {
+    transform: rotate(-3deg) scale(1.08);
+    opacity: 0.4;
+  }
+}
+
+/* biome-ignore-start lint/complexity/noImportantStyles: a person's choice beats every other style. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}
+/* biome-ignore-end lint/complexity/noImportantStyles: as above. */
+
+@media (forced-colors: active) {
+  .tape {
+    border: 1px solid;
+  }
+}
