@@ -16,6 +16,8 @@ someone changing the code. Keep it true: a change that moves a boundary edits th
 | `internal/store` | SQLite and migrations. All SQL lives here | `model` |
 | `internal/queue` | Schedule and run jobs, retries, per-site limits, crash recovery | all above |
 | `internal/api` | HTTP, sign-in, server-sent events, embedded web UI | `queue`, `store`, `routing`, `filing`, `ytdlp` |
+| `internal/app` | Read the environment, check what is needed, wire everything, start and stop | all above |
+| `internal/ytdlp/ytdlptest` | A shell script that stands in for yt-dlp, for tests only | nothing of ours |
 | `web` | React interface | the HTTP API |
 
 `ytdlp`, `egress`, `routing` and `filing` know nothing of the database or HTTP.
@@ -36,6 +38,36 @@ someone changing the code. Keep it true: a change that moves a boundary edits th
 6. **Secrets** (cookies, API keys) never appear in logs, API responses, exports or `info.json`.
 7. Times are UTC in storage and code; the interface converts them.
 
+## How a download runs
+
+`queue` claims a job under a lease, downloads into staging, files through a journal, and completes.
+The database is the truth: a crash at any point leaves a job that the next start takes over, and one
+whose filing had begun goes straight back to filing. A lock on the config folder keeps a second dlish
+out, which is what makes taking over at once safe.
+
+- **Waiting is not failing.** A rate limit, a full disk, a disk that is not mounted and a stream that
+  has not ended do not use up attempts. A rate limit pauses the site; a full disk pauses everything
+  until 1 GB more is free or someone asks for a retry.
+- **Pause, stop and cancel** end yt-dlp but let filing finish, which takes moments. Cancelling a job
+  whose filing failed takes back only what that job placed.
+- **Cookies** are tried only after a site refused without them, because an account used by a
+  downloader can be banned.
+- **Rolling yt-dlp back needs proof, not a count.** A site that changes breaks every version, and a
+  run of removed videos looks like a broken one. So a video the current version cannot extract gets
+  its one retry from the version before. If that works it is a vote against the current version; two
+  votes from one site, with no success of the current version there in between, roll it back. Update
+  checks run first, so a newer version always gets its chance.
+
+## What the API protects
+
+Every route but four needs a session, and a test walks the route table to prove it. Changes must come
+from the same origin and declare JSON. Pages may load only their own files. Thumbnails go through the
+egress proxy and are served only if their bytes are JPEG, PNG, WebP or GIF. The login limit counts by
+the connection's address, so behind a reverse proxy all visitors share one allowance.
+
+`libraries.yaml` in the config folder is rewritten after every change to libraries, rules and
+profiles. It is an export: dlish never reads it.
+
 ## Configuration
 
 | Variable | Default | Meaning |
@@ -43,5 +75,6 @@ someone changing the code. Keep it true: a change that moves a boundary edits th
 | `DLISH_ADDR` | `:8425` | Listen address |
 | `DLISH_CONFIG_DIR` | `/config` | Database, yt-dlp versions, cookies, exports |
 | `DLISH_MEDIA_DIR` | `/media` | Parent of the default libraries |
+| `SUPPRESS_AUTH` | `false` | Development only: everyone is signed in. Refused unless `DLISH_ADDR` is a loopback address |
 
 Everything else is set in the interface.
