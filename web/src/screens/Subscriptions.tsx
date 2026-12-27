@@ -32,9 +32,10 @@ export function Subscriptions({ show }: { show: number | undefined }) {
   const open = show ?? list.data[0]?.id;
   return (
     <div className="wrap grid items-start gap-x-12 pt-7.5 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
+      {/* On a phone the open one takes the list's place, and this still names the page. */}
+      <h1 className={`mb-4 md:col-span-2 ${show ? "sr-only md:not-sr-only md:mb-4" : ""}`}>Subscriptions</h1>
       <div className={show ? "hidden md:block" : ""}>
-        <h1>Subscriptions</h1>
-        <ul className="mt-4 border-b border-line">
+        <ul className="border-b border-line">
           {list.data.map((subscription) => (
             <Row key={subscription.id} subscription={subscription} isOpen={subscription.id === open} />
           ))}

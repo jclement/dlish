@@ -242,7 +242,8 @@ function GoesTo({
           <>
             <FolderTree destination={destination} />
             <p className="mt-2 text-[13px] text-mute">
-              One video as an example. The others go beside it, numbered by their own dates.
+              One video as an example. The others go beside it. Its date can be a guess until the video itself
+              is opened, and then the number changes with it.
             </p>
           </>
         )}
@@ -453,7 +454,9 @@ function EntryText({ entry }: { entry: ListingEntry }) {
         <span className="font-semibold">{entry.title}</span>
         {entry.known && <span className="block text-[13px] text-mute">{KNOWN_TEXT[entry.known]}</span>}
       </span>
-      {entry.duration_seconds > 0 && <span className="text-mute">{clock(entry.duration_seconds)}</span>}
+      {entry.duration_seconds > 0 && (
+        <span className="shrink-0 text-mute">{clock(entry.duration_seconds)}</span>
+      )}
     </>
   );
 }

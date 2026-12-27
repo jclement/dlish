@@ -52,6 +52,17 @@ test("the sheet closes with Escape and gives the focus back", async ({ page }) =
   await expect(link).toBeFocused();
 });
 
+test("a phone shows one subscription at a time", async ({ page, isMobile }) => {
+  await page.goto("/subscriptions?mock=normal");
+  await page.getByRole("link", { name: /Kettle Physics/ }).click();
+  await expect(page).toHaveURL(/show=118/); // SCREENS opens it by this number
+  await expect(page.getByText("The last check failed.")).toBeVisible();
+  const back = page.getByRole("link", { name: "Back to all subscriptions" });
+  if (!isMobile) return expect(back).toBeHidden();
+  await back.click();
+  await expect(page.getByRole("link", { name: /Gravel Almanac/ })).toBeVisible();
+});
+
 test("a channel is subscribed to with the keyboard alone", async ({ page }) => {
   await page.goto(add("https://www.youtube.com/playlist?list=PLMOCK"));
   // The button has the focus as soon as the preview is there.
@@ -73,7 +84,7 @@ const SCREENS: Record<string, string> = {
   playlist: add("https://www.youtube.com/playlist?list=PLMOCK"),
   channel: add("https://www.youtube.com/@MOCK"),
   subscriptions: "/subscriptions?mock=normal",
-  "one subscription": "/subscriptions?mock=normal&show=1",
+  "one subscription": "/subscriptions?mock=normal&show=118",
   "no subscriptions": "/subscriptions?mock=empty",
   "not a video": add("https://intranet.example/q3?fail=unsupported"),
   cookies: "/cookies?mock=normal&site=youtube.com",
