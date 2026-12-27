@@ -40,7 +40,7 @@ explain themselves.
 | MCP server | later, first after v1 | Thin layer over the API |
 | Quality upgrade | later | Early videos can lack high formats; needs safe replacement |
 | Comments, multi-user, transcoding | **no** | Slow, big, or Jellyfin's job |
-| Player, watched state, search inside videos | **no** | That is Tube Archivist |
+| Player, watched state, search inside videos | **v1** | First "no"; Jeff asked for it on 2026-12-27. See `04` |
 | User scripts (`--exec`) | **no** | Webhook instead |
 
 ## 3. Engine

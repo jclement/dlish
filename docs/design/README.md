@@ -3,7 +3,7 @@
 dlish is a self-hosted container that downloads web video with yt-dlp, files it by rules you can
 read, and leaves an archive that Jellyfin understands without a plugin.
 
-Status: accepted by Jeff on 2026-12-27. Building step 1.
+Status: accepted by Jeff on 2026-12-27. Step 1 is done and in use. Building steps 2 and 3.
 
 Accepted as recommended:
 
@@ -21,6 +21,7 @@ The other "Decisions for Jeff" in each document follow their recommendation unle
 | [01-features-and-engine](01-features-and-engine.md) | Features, downloading, yt-dlp updates, security |
 | [02-library-and-jellyfin](02-library-and-jellyfin.md) | Folders, naming, sidecars, rules, Jellyfin |
 | [03-ux](03-ux.md) and [mockups](mockups/index.html) | Brand, screens, wording |
+| [04-shows-and-watching](04-shows-and-watching.md) | Whole shows, subscriptions, browsing, playing, searching |
 
 **Where they disagree, this page wins.**
 
@@ -35,6 +36,7 @@ The other "Decisions for Jeff" in each document follow their recommendation unle
 | Settings backup: nightly JSON or YAML on change? | One read-only YAML export on each change: libraries, rules, subscriptions and tombstones; never cookies or keys | One format, always current |
 | Sign-in: passkeys or a password? | One local account with a password | Passkeys need HTTPS, and many home servers are reached at plain `http://nas:8080`. Passkeys can come later |
 | Cookies: opt in for each download? | Used only after a site refuses without them | The choice is made when you add cookies for a site; nothing is sent while it is not needed |
+| A player and browsing, or leave that to Jellyfin? | Both: dlish browses, searches and plays; Jellyfin stays for televisions | Jeff asked for it on 2026-12-27, after using step 1 |
 | `PUID`/`PGID`, or a non-root container? | Compose `user: "1000:1000"`; no `PUID`/`PGID` | Those variables need a root start and extra capabilities. The startup check explains permission errors |
 
 The sketch in `01` section 6 also needs: `library.layout`, `library.jellyfin_path`, and a permanent
@@ -46,10 +48,12 @@ Each step is usable by itself.
 
 1. **Paste, route, file.** Container, sign-in, probe, preview, rules with the tester, the queue,
    sidecars, retries with reasons, the outbound proxy, and yt-dlp self-update.
-2. **Subscriptions.** Channels and playlists, backfill, skip filters, retention, tombstones.
-3. **Jellyfin.** Library setup button, targeted refresh, path check. Files already work in step 1.
-4. **Archive care.** Re-file with preview, import an existing yt-dlp archive, rebuild from disk.
-5. **Live recording** of a pasted URL, webhook, share target and bookmarklet.
+2. **Shows and subscriptions.** Whole channels, playlists and series, once or kept up to date; skip
+   filters, retention, deleting, tombstones (`04` sections 1–2).
+3. **Watching.** Browse, search and a player (`04` sections 3–5). Built alongside step 2.
+4. **Jellyfin.** Library setup button, targeted refresh, path check. Files already work in step 1.
+5. **Archive care.** Re-file with preview, import an existing yt-dlp archive, rebuild from disk.
+6. **Live recording** of a pasted URL, webhook, share target and bookmarklet.
 
 That completes v1. First afterwards: MCP server, automatic live recording, OIDC sign-in.
 
