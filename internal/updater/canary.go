@@ -57,16 +57,24 @@ func (e *pageError) Unwrap() error { return e.cause }
 // sameOutsideCause reports whether two trials failed on the public page only, both for a reason that
 // is this machine's connection and not yt-dlp: the site takes it for a bot, or it cannot be reached.
 func sameOutsideCause(one, other error) bool {
-	var page *pageError
-	if !errors.As(one, &page) || !errors.As(other, &page) {
-		return false
-	}
-	return ytdlp.IsBotCheck(one) && ytdlp.IsBotCheck(other) || isNetworkFailure(one) && isNetworkFailure(other)
+	return bothOnPage(one, other, ytdlp.IsBotCheck) || bothOnPage(one, other, hasClass(model.ErrNetwork))
 }
 
-func isNetworkFailure(err error) bool {
-	var failed *ytdlp.Error
-	return errors.As(err, &failed) && failed.Class == model.ErrNetwork
+// bothLimited reports whether the public page refused both trials for asking too often.
+func bothLimited(one, other error) bool {
+	return bothOnPage(one, other, hasClass(model.ErrRateLimited))
+}
+
+func bothOnPage(one, other error, matches func(error) bool) bool {
+	var page *pageError
+	return errors.As(one, &page) && errors.As(other, &page) && matches(one) && matches(other)
+}
+
+func hasClass(class model.ErrorClass) func(error) bool {
+	return func(err error) bool {
+		var failed *ytdlp.Error
+		return errors.As(err, &failed) && failed.Class == class
+	}
 }
 
 // downloadClip runs a whole download against a server on loopback. The egress proxy would refuse

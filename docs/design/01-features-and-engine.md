@@ -143,8 +143,8 @@ calls stable "often stale".
    in dlish, and unpack to `/config/yt-dlp/<version>/`. Both channels publish signatures.
 4. **Canary**: `--version`, a download from a loopback fixture, then a probe of one public video.
    If the current version fails that probe too, do not judge, with one exception: if both are
-   stopped only there, by a bot check or a network failure, accept the new one. On some networks
-   YouTube always asks, and dlish would otherwise never update.
+   stopped only there, by a bot check, a network failure or a rate limit that lasts a day, accept
+   the new one. On some networks YouTube always asks, and dlish would otherwise never update.
 5. Switch atomically. Running jobs keep their old copy. Keep three versions.
 6. **Roll back** if extractor failures rise in the next 20 jobs, skip that version, and tell the
    user. Settings offers pin, channel, and "update now".

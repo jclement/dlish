@@ -86,11 +86,14 @@ type state struct {
 	Pinned    bool              `json:"pinned"`  // to Current
 	Installed []installed       `json:"installed"`
 	Rejected  map[string]string `json:"rejected"`
+	// LimitedSince is when the public page first answered both versions of a trial with a rate limit, if
+	// it has done so in every trial since.
+	LimitedSince time.Time `json:"limited_since,omitzero"`
 }
 
 // use makes a version current and lists it, newest first, if it is new.
 func (s *state) use(version string, channel Channel) {
-	s.Current = version
+	s.Current, s.LimitedSince = version, time.Time{}
 	if !slices.ContainsFunc(s.Installed, func(known installed) bool { return known.Version == version }) {
 		s.Installed = append(s.Installed, installed{Version: version, Channel: channel})
 		slices.SortFunc(s.Installed, func(a, b installed) int { return compareVersions(b.Version, a.Version) })
@@ -415,9 +418,31 @@ func (u *Updater) install(ctx context.Context, channel Channel, version string) 
 	return nil
 }
 
+// lastingLimit tells a rate limit that never ends from one that passes. It is a little less than the
+// time between two daily checks.
+const lastingLimit = 20 * time.Hour
+
+// noteLimit records whether a trial met the rate limit, and reports whether it has lasted.
+func (u *Updater) noteLimit(limited bool) (lasting bool, err error) {
+	u.mu.Lock()
+	since := u.state.LimitedSince
+	u.mu.Unlock()
+	if !limited {
+		if since.IsZero() {
+			return false, nil
+		}
+		return false, u.change(func(next *state) { next.LimitedSince = time.Time{} })
+	}
+	if since.IsZero() {
+		return false, u.change(func(next *state) { next.LimitedSince = time.Now() })
+	}
+	return time.Since(since) >= lastingLimit, nil
+}
+
 // judge tries a version. If it fails, the current one takes the same test, because a trial needs a
 // working network and says nothing without one. A version that passed everything else is accepted when
-// both are stopped at the public page by the same outside cause; on some networks that never ends.
+// both are stopped at the public page by the same outside cause, a rate limit only if it lasts. On some
+// networks that never ends.
 func (u *Updater) judge(ctx context.Context, bin, version string) error {
 	failed := u.tryOut(ctx, bin, version)
 	if failed == nil {
@@ -428,11 +453,20 @@ func (u *Updater) judge(ctx context.Context, bin, version string) error {
 	}
 	current, release := u.Use()
 	defer release()
-	if err := u.tryOut(ctx, current.Path, current.Version); sameOutsideCause(failed, err) {
+	err := u.tryOut(ctx, current.Path, current.Version)
+	if ctx.Err() != nil {
+		return fmt.Errorf("trying yt-dlp %s: %w", version, context.Cause(ctx))
+	}
+	lasting, saveErr := u.noteLimit(bothLimited(failed, err))
+	if saveErr != nil {
+		return saveErr
+	}
+	if lasting || sameOutsideCause(failed, err) {
 		slog.Info("accepting a yt-dlp that passed all but the public page, which the current one cannot read either",
 			"version", version, "reason", failed)
 		return nil
-	} else if err != nil {
+	}
+	if err != nil {
 		return fmt.Errorf("trying yt-dlp %s: %w (%w)", version, ErrInconclusive, err)
 	}
 	return &trialError{version: version, cause: failed}

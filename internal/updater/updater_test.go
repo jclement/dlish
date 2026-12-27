@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
 )
@@ -484,5 +486,41 @@ func TestTamperedReleasesAreNeverRun(t *testing.T) {
 				t.Errorf("leftovers: %v", got)
 			}
 		})
+	}
+}
+
+// A site that limits an address for good is like one that always asks for a bot check. A limit that
+// passes says nothing, so only one that is still there at a later day's check counts.
+func TestLastingRateLimit(t *testing.T) {
+	hub, busy := newFakeGitHub(t), refuses("HTTP Error 429: Too Many Requests")
+	hub.publish(Nightly, "2026.12.02", fakeYtdlp("2026.12.02", busy))
+	dir := t.TempDir()
+	u := hub.openTest(dir, floorVersion, busy)
+	for range 2 {
+		if _, switched, err := u.Update(t.Context()); switched || !errors.Is(err, ErrInconclusive) {
+			t.Fatalf("at first: switched %v, %v", switched, err)
+		}
+	}
+	content, err := os.ReadFile(filepath.Join(dir, stateFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved map[string]any
+	if err := json.Unmarshal(content, &saved); err != nil {
+		t.Fatal(err)
+	}
+	saved["limited_since"] = time.Now().Add(-23 * time.Hour)
+	if content, err = json.Marshal(saved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, stateFile), content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	u = hub.openTest(dir, floorVersion, busy)
+	if _, switched, err := u.Update(t.Context()); !switched || err != nil {
+		t.Errorf("a day later: switched %v, %v", switched, err)
+	}
+	if !u.state.LimitedSince.IsZero() {
+		t.Error("the note outlived the update")
 	}
 }
