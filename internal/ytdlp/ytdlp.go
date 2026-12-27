@@ -277,6 +277,10 @@ func (r Runner) outcome(ctx context.Context, err error, stderr string, said *str
 	if !errors.As(err, &exit) {
 		return localFailure(fmt.Errorf("running yt-dlp: %w", err))
 	}
+	if exit.ExitCode() == exitRefused {
+		return &Error{Class: model.ErrNotLiveYet, Raw: output,
+			Message: "This is a live stream that has not ended. dlish downloads the replay when it has."}
+	}
 	if output == "" {
 		output = "yt-dlp ended with " + exit.Error()
 	}

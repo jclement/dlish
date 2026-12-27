@@ -17,8 +17,26 @@ import (
 const outputTemplate = mediaStem + ".%(ext)s"
 
 // webProtocols keeps to downloads that use the proxy. yt-dlp would hand rtmp and similar links to
-// ffmpeg or rtmpdump, which connect by themselves.
-const webProtocols = `[protocol~='^(https?|m3u8|ism|f4m|bunnycdn|soopvod)']`
+// ffmpeg or rtmpdump, which connect by themselves. The address needs its own check: every variant in
+// an HLS playlist is labelled m3u8, whatever its address is.
+const webProtocols = `[protocol~='^(https?|m3u8|ism|f4m|bunnycdn|soopvod)'][url~='^https?://']`
+
+// guardArgs keep ffmpeg behind the proxy, which it uses only for http and https. The formats are
+// filtered by webProtocols, but ffmpeg also gets subtitles and playlists that yt-dlp cannot read
+// itself, and what it finds inside those may name any address.
+var guardArgs = []string{
+	// tcp and tls are what http runs on. Without this list a page can answer with a session description
+	// (SDP), for which ffmpeg opens sockets to the addresses in it.
+	"--downloader-args", "ffmpeg_i:-protocol_whitelist http,https,httpproxy,tcp,tls,crypto,data",
+	// Not rtmpdump, which knows no proxy. ffmpeg then refuses, because of the list above.
+	"--downloader", "rtmp:ffmpeg",
+	// A stream may have started since the lookup, and would be recorded for ever. The plain form of this
+	// option skips the video and reports success; this one ends with exitRefused.
+	"--break-match-filters", "!is_live",
+}
+
+// exitRefused is how yt-dlp ends when --break-match-filters stopped it.
+const exitRefused = 101
 
 // sponsorCategories are the segments people mean by "sponsor". Intros and jokes stay unmarked.
 const sponsorCategories = "sponsor,selfpromo,interaction"
@@ -73,6 +91,7 @@ func (r Runner) downloadArgs(profile model.Profile, link string) ([]string, erro
 		"--progress-template", "download:"+downloadPrefix+"%(progress)j",
 		"--progress-template", "postprocess:"+postprocessPrefix+"%(progress)j",
 	)
+	args = append(args, guardArgs...)
 	args = append(args, profileArgs...)
 	return append(args, "--", link), nil
 }

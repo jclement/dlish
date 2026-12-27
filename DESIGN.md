@@ -27,7 +27,9 @@ someone changing the code. Keep it true: a change that moves a boundary edits th
 1. **yt-dlp is untrusted.** Arguments are an array, never a shell string. Only `http` and `https`
    URLs parsed by Go, always after `--`. It runs with `--ignore-config`, `--no-plugin-dirs`, a
    minimal environment and the egress proxy. The proxy's address carries a credential, so it goes in
-   through standard input, never the arguments, which every local user can read.
+   through standard input, never the arguments, which every local user can read. ffmpeg uses the
+   proxy only for `http` and `https`, so yt-dlp gives it a list of allowed protocols, takes only
+   formats with such an address, and refuses live streams (`guardArgs` in `internal/ytdlp`).
 2. **yt-dlp never chooses a path.** It writes `media.%(ext)s` in a job folder. `filing` names the
    result and writes only through `os.Root`.
 3. **Staging is `<library>/.dlish/<job>-<video hash>/`,** so the final rename stays on one filesystem.

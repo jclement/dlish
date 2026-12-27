@@ -162,7 +162,8 @@ in 2026. Treat it as code that handles hostile input.
   Run a **filtering proxy inside dlish on loopback** and pass `--proxy`. It resolves each name,
   refuses private, loopback, link-local and CGNAT addresses, and dials the address it checked,
   which defeats DNS rebinding. yt-dlp sent a metadata-address request to the proxy, and ffmpeg
-  honoured `http_proxy`. **[T]** An allowlist covers LAN sources. This contains requests, not
+  honoured `http_proxy`. **[T]** ffmpeg opens every other protocol itself, so it also gets a
+  protocol whitelist. **[T]** The machine's own networks are refused too. An allowlist covers LAN sources. This contains requests, not
   a compromised process; throughput through it is **[U]**.
 - **`--exec`**: never, along with `--netrc-cmd`, external downloaders, `--plugin-dirs`,
   `--config-locations`, `--enable-file-urls`, `--cookies-from-browser` and `--write-link`. Each

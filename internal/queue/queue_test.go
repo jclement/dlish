@@ -517,10 +517,19 @@ func TestLiveStreams(t *testing.T) {
 // never records a stream that is still running.
 func TestStreamThatTurnsOutNotToHaveStarted(t *testing.T) {
 	t.Parallel()
+	for name, ending := range map[string]string{
+		"not started": `fail "Premieres in 2 hours"`,
+		"running":     `exit 101`, // the filter in ytdlp's guardArgs
+	} {
+		t.Run(name, func(t *testing.T) { t.Parallel(); testStreamFoundLate(t, ending) })
+	}
+}
+
+func testStreamFoundLate(t *testing.T, ending string) {
 	w := newWorld(t)
 	w.queue.schedule.notLive = 50 * time.Millisecond
 	link := w.fake.Video("example.test", "one", nil)
-	w.fake.OnDownload("one", `[ -f "$D/over" ] || fail "Premieres in 2 hours"`)
+	w.fake.OnDownload("one", `[ -f "$D/over" ] || `+ending)
 	item := w.add(link)
 	w.fake.Video("example.test", "one", map[string]any{"live_status": "is_live"})
 	w.start()
@@ -528,6 +537,7 @@ func TestStreamThatTurnsOutNotToHaveStarted(t *testing.T) {
 	if w.fake.Count("download") != 1 {
 		t.Errorf("a running stream was downloaded: %q", w.fake.Log())
 	}
+	w.until("the job to say so", func() bool { return strings.Contains(w.job(item).ErrorText, "stream") })
 	w.fake.Touch("over")
 	w.fake.Video("example.test", "one", map[string]any{"live_status": "was_live"})
 	if job := w.untilJob(item, model.JobDone); job.Attempt != 0 {

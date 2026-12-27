@@ -229,6 +229,13 @@ while :; do sleep 0.05; done`)
 	}
 }
 
+// yt-dlp says nothing on stderr when a filter stops it.
+func TestRunningStreamIsAnError(t *testing.T) {
+	runner := fakeRunner(t, "exit 101")
+	_, err := runner.Download(t.Context(), Request{URL: testLink, Dir: t.TempDir()}, nil)
+	_ = wantClass(t, err, model.ErrNotLiveYet)
+}
+
 func TestTimeoutIsNotACancellation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()

@@ -88,10 +88,15 @@ func TestDownloadArgs(t *testing.T) {
 		"--ignore-config", "--no-plugin-dirs", "--config-locations -", "--output media.%(ext)s",
 		"--sub-langs en,pt-BR,de.*", "--write-auto-subs", "--sponsorblock-mark", "--ffmpeg-location /opt/ffmpeg",
 		"--no-cache-dir", "--remux-video mkv", "--embed-chapters", "--write-info-json",
+		"--break-match-filters !is_live", "--downloader rtmp:ffmpeg",
+		"--downloader-args ffmpeg_i:-protocol_whitelist http,https,httpproxy,tcp,tls,crypto,data",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("missing %q in %q", want, joined)
 		}
+	}
+	if filters, guarded := strings.Count(joined, "[protocol~="), strings.Count(joined, "[url~='^https?://']"); guarded != filters {
+		t.Errorf("%d of %d format filters check the address", guarded, filters)
 	}
 	if strings.Contains(joined, "hunter2") {
 		t.Error("the proxy credential is visible in the arguments")
