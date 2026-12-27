@@ -59,6 +59,8 @@ type Media struct {
 	StartsAt    time.Time // scheduled start of an upcoming stream; zero otherwise
 	Thumbnail   string
 	SizeBytes   int64 // estimate; zero when unknown
+	// AudioExt is the file type an audio-only download would have, such as "opus". Empty when unknown.
+	AudioExt string
 }
 
 // Listing is a playlist or channel found by a probe.
@@ -202,6 +204,7 @@ const (
 // Progress is one update from a running download.
 type Progress struct {
 	Stage      string // "download", "merge" or "file"
+	File       string // what is being fetched; it changes when the audio follows the video
 	Downloaded int64
 	Total      int64   // zero when unknown
 	Speed      float64 // bytes per second
