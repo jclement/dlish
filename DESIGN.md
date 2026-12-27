@@ -10,7 +10,7 @@ someone changing the code. Keep it true: a change that moves a boundary edits th
 | `internal/model` | Shared types, no logic | nothing of ours |
 | `internal/ytdlp` | Build arguments, run yt-dlp, parse progress and info JSON, classify errors | `model` |
 | `internal/egress` | Loopback proxy that refuses private addresses | nothing of ours |
-| `internal/updater` | Install, verify, test, switch and roll back yt-dlp versions | `ytdlp` |
+| `internal/updater` | Install, verify, test, switch and roll back yt-dlp versions | `ytdlp`, `model` |
 | `internal/routing` | Pure rule evaluation, with a reason for every rule | `model` |
 | `internal/filing` | Templates, safe names, sidecars, and moving files into place | `model` |
 | `internal/store` | SQLite and migrations. All SQL lives here | `model` |
@@ -24,7 +24,8 @@ someone changing the code. Keep it true: a change that moves a boundary edits th
 
 1. **yt-dlp is untrusted.** Arguments are an array, never a shell string. Only `http` and `https`
    URLs parsed by Go, always after `--`. It runs with `--ignore-config`, `--no-plugin-dirs`, a
-   minimal environment and the egress proxy.
+   minimal environment and the egress proxy. The proxy's address carries a credential, so it goes in
+   through standard input, never the arguments, which every local user can read.
 2. **yt-dlp never chooses a path.** It writes `media.%(ext)s` in a job folder. `filing` names the
    result and writes only through `os.Root`.
 3. **Staging is `<library>/.dlish/<job>/`,** so the final rename stays on one filesystem.
