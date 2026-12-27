@@ -36,7 +36,7 @@ func TestMediaFromCompleteInfo(t *testing.T) {
 		"timestamp": 1766750400, "upload_date": "20250101", "thumbnail": "https://i.test/a.jpg",
 		"artists": ["A", "B"], "album": "LP", "track": "Song", "track_number": 3,
 		"formats": [{"vcodec": "avc1", "acodec": "none"}, {"vcodec": "none", "acodec": "opus"}],
-		"requested_formats": [{"filesize": 1000}, {"filesize_approx": 200.7}]}`)
+		"requested_formats": [{"filesize": 1000}, {"filesize_approx": 200.7, "vcodec": "none", "acodec": "opus", "ext": "webm"}]}`)
 	want := model.Media{
 		Extractor: "youtube", ID: "dQx3", URL: "https://www.youtube.com/watch?v=dQx3", Site: "youtube.com",
 		Title: "Descaling", Description: "How to.", Channel: "Copper Kettle", ChannelID: "UCxxxx",
@@ -44,9 +44,23 @@ func TestMediaFromCompleteInfo(t *testing.T) {
 		TrackNumber: 3, Tags: []string{"tea", "7"}, Duration: 61500 * time.Millisecond,
 		PublishedAt: time.Date(2025, 12, 26, 12, 0, 0, 0, time.UTC), Kind: model.KindVideo,
 		LiveStatus: model.LiveNone, Thumbnail: "https://i.test/a.jpg", SizeBytes: 1200,
+		AudioExt: "opus",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got  %+v\nwant %+v", got, want)
+	}
+}
+
+func TestAudioExtPredictsExtractAudio(t *testing.T) {
+	for text, want := range map[string]string{
+		`{"ext": "mp4", "vcodec": "avc1", "acodec": "mp4a.40.2"}`: "m4a",
+		`{"ext": "mp3", "vcodec": "none"}`:                        "mp3",
+		`{"ext": "webm", "acodec": "vorbis"}`:                     "ogg",
+		`{"ext": "mp4", "acodec": "none"}`:                        "",
+	} {
+		if got := mustParse(t, text).audioExt(); got != want {
+			t.Errorf("%s gives %q, want %q", text, got, want)
+		}
 	}
 }
 

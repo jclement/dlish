@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -178,8 +179,13 @@ func reportProgress(line string, onProgress func(model.Progress)) {
 		if err != nil {
 			return
 		}
+		file := path.Base(update.text("filename")) // "." when absent
+		if roleOf(filepath.Ext(file)) == RoleSubtitle {
+			return // subtitles come first and are tiny, so they would look like a finished download
+		}
 		onProgress(model.Progress{
 			Stage:      "download",
+			File:       file,
 			Downloaded: int64(update.number("downloaded_bytes")),
 			Total:      int64(update.number("total_bytes", "total_bytes_estimate")),
 			Speed:      update.number("speed"),
