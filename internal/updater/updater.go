@@ -411,7 +411,8 @@ func (u *Updater) install(ctx context.Context, channel Channel, version string) 
 }
 
 // judge tries a version. If it fails, the current one takes the same test, because a trial needs a
-// working network and says nothing without one.
+// working network and says nothing without one. A version that passed everything else is accepted when
+// both are stopped at the public page by the same outside cause; on some networks that never ends.
 func (u *Updater) judge(ctx context.Context, bin, version string) error {
 	failed := u.tryOut(ctx, bin, version)
 	if failed == nil {
@@ -422,7 +423,11 @@ func (u *Updater) judge(ctx context.Context, bin, version string) error {
 	}
 	current, release := u.Use()
 	defer release()
-	if err := u.tryOut(ctx, current.Path, current.Version); err != nil {
+	if err := u.tryOut(ctx, current.Path, current.Version); sameOutsideCause(failed, err) {
+		slog.Info("accepting a yt-dlp that passed all but the public page, which the current one cannot read either",
+			"version", version, "reason", failed)
+		return nil
+	} else if err != nil {
 		return fmt.Errorf("trying yt-dlp %s: %w (%w)", version, ErrInconclusive, err)
 	}
 	return &trialError{version: version, cause: failed}

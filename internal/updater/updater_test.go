@@ -382,15 +382,45 @@ func TestTrialFailureRejectsTheVersion(t *testing.T) {
 	}
 }
 
-func TestNoNetworkRejectsNothing(t *testing.T) {
-	hub := newFakeGitHub(t)
-	hub.publish(Nightly, "2026.12.02", fakeYtdlp("2026.12.02", offline))
-	u := hub.openTest(t.TempDir(), floorVersion, offline)
-	if _, switched, err := u.Update(t.Context()); switched || !errors.Is(err, ErrInconclusive) {
-		t.Errorf("got %v, %v; want ErrInconclusive", switched, err)
-	}
-	if rejected := u.Status().Rejected; len(rejected) != 0 {
-		t.Errorf("rejected %v", rejected)
+// refuses fails the public page with yt-dlp's words for something.
+func refuses(words string) string {
+	return `case "$*" in *probe.test*) echo "ERROR: [youtube] 1: ` + words + `" >&2; exit 1;; esac`
+}
+
+// Where the site turns every version away, its page says nothing about the new one, which has passed
+// the tests that need no internet.
+func TestSharedFailureOfThePublicPage(t *testing.T) {
+	const (
+		bot, network = "Sign in to confirm you're not a bot", "timed out"
+		busy, broken = "HTTP Error 429: Too Many Requests", "Unable to extract player"
+	)
+	for name, test := range map[string]struct {
+		new, current string
+		noClip       bool
+		installed    bool
+	}{
+		"bot check":                       {new: bot, current: bot, installed: true},
+		"network":                         {new: network, current: network, installed: true},
+		"rate limit":                      {new: busy, current: busy},
+		"both broken":                     {new: broken, current: broken},
+		"different reasons":               {new: broken, current: bot},
+		"the current fails its clip also": {new: bot, current: bot, noClip: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hub, current := newFakeGitHub(t), refuses(test.current)
+			if test.noClip {
+				current += "\n" + `case "$*" in *clip.mp4*) exit 1;; esac`
+			}
+			hub.publish(Nightly, "2026.12.02", fakeYtdlp("2026.12.02", refuses(test.new)))
+			u := hub.openTest(t.TempDir(), floorVersion, current)
+			_, switched, err := u.Update(t.Context())
+			if switched != test.installed || errors.Is(err, ErrInconclusive) == test.installed {
+				t.Errorf("switched %v, %v", switched, err)
+			}
+			if rejected := u.Status().Rejected; len(rejected) != 0 {
+				t.Errorf("rejected %v", rejected)
+			}
+		})
 	}
 }
 
