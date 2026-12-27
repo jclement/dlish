@@ -1,0 +1,136 @@
+// One video in a list: its picture, title, channel and library.
+import { Link } from "@tanstack/react-router";
+import type { ReactNode } from "react";
+import type { Item } from "../api/gen/api";
+import { bytes, timeLeft } from "../lib/format";
+import { Tape, Thumb } from "./parts";
+
+/** Opens a video's sheet over whatever page this is on. */
+export function VideoLink({
+  item,
+  className = "",
+  children,
+}: {
+  item: Item;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <Link
+      to="."
+      search={(old) => ({ ...old, item: item.id })}
+      resetScroll={false}
+      className={`no-underline hover:underline ${className}`}
+    >
+      {children}
+    </Link>
+  );
+}
+
+/** The channel, and the library on tape. */
+export function Whereabouts({ item }: { item: Item }) {
+  return (
+    <p className="mt-1.5 flex flex-wrap items-center gap-x-3.5 gap-y-1">
+      {item.media.channel && <span className="text-[13px] text-mute">{item.media.channel}</span>}
+      <Tape id={item.library_id} />
+    </p>
+  );
+}
+
+/** A picture above its title. */
+export function VideoCard({ item, isBig = false }: { item: Item; isBig?: boolean }) {
+  return (
+    <>
+      <VideoLink item={item} className="block">
+        <Thumb
+          src={item.media.thumbnail}
+          seconds={item.media.duration_seconds}
+          className={isBig ? "-mx-4 md:mx-0" : ""}
+        />
+        <h3 className={isBig ? "mt-3 text-[22px] leading-[1.15] font-stretch-[92%]" : "mt-2"}>
+          {item.media.title}
+        </h3>
+      </VideoLink>
+      <Whereabouts item={item} />
+    </>
+  );
+}
+
+/** A small picture beside its title, with anything else below. */
+export function VideoRow({
+  item,
+  isGrey,
+  percent,
+  children,
+}: {
+  item: Item;
+  isGrey?: boolean;
+  percent?: number;
+  children?: ReactNode;
+}) {
+  return (
+    <div className="grid grid-cols-[120px_1fr] gap-3 md:grid-cols-[144px_1fr] md:gap-3.5">
+      <Thumb
+        src={item.media.thumbnail}
+        seconds={percent === undefined ? item.media.duration_seconds : undefined}
+        percent={percent}
+        isGrey={isGrey}
+        className="self-start"
+      />
+      <div>
+        <h3>
+          <VideoLink item={item}>{item.media.title}</VideoLink>
+        </h3>
+        {children}
+        <Whereabouts item={item} />
+      </div>
+    </div>
+  );
+}
+
+// ---- Progress ----
+
+/** How far a download is, in whole percent, or undefined for a live recording and a job not begun. */
+export function percentOf({ job, media }: Item): number | undefined {
+  if (!job?.progress || (media.kind === "live" && !job.progress.total_bytes)) return undefined;
+  return Math.floor(job.progress.percent);
+}
+
+const STAGES: Record<string, string> = { merge: "Joining picture and sound", file: "Filing it" };
+
+/** Progress in words. The picture shows the same thing, but never on its own. */
+export function ProgressLine({ item, isPaused }: { item: Item; isPaused: boolean }) {
+  const progress = item.job?.progress;
+  const percent = percentOf(item);
+  let parts: ReactNode;
+  if (isPaused) {
+    parts = (
+      <>
+        <b>{percent === undefined ? "Paused" : `Paused at ${percent}%`}</b>
+        <span className="text-mute">Nothing is lost</span>
+      </>
+    );
+  } else if (percent === undefined && item.media.kind === "live") {
+    parts = (
+      <>
+        <b className="rec">Recording live</b>
+        {progress && <span>{bytes(progress.downloaded_bytes)} so far</span>}
+      </>
+    );
+  } else if (!progress || percent === undefined) {
+    parts = <b>Starting</b>;
+  } else {
+    parts = (
+      <>
+        <b>{percent}%</b>
+        {STAGES[progress.stage] ?? (
+          <>
+            {progress.bytes_per_second > 0 && <span>{bytes(progress.bytes_per_second)}/s</span>}
+            {progress.eta_seconds > 0 && <span>{timeLeft(progress.eta_seconds)} left</span>}
+          </>
+        )}
+      </>
+    );
+  }
+  return <p className="mt-1.5 flex flex-wrap items-center gap-x-3.5 gap-y-1">{parts}</p>;
+}

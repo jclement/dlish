@@ -1,0 +1,25 @@
+# TypeScript types for the web app, generated from the Go contract. Run `mise run gen`; `mise run
+# lint` fails when the committed files are out of date.
+packages:
+  - path: github.com/jclement/dlish/internal/model
+    output_path: web/src/api/gen/model.ts
+    enum_style: union
+    type_mappings:
+      time.Time: string
+      time.Duration: number
+  - path: github.com/jclement/dlish/internal/api
+    output_path: web/src/api/gen/api.ts
+    include_files: [types.go]
+    enum_style: union
+    frontmatter: |
+      import type * as model from "./model";
+    type_mappings:
+      time.Time: string
+      model.Kind: model.Kind
+      model.Source: model.Source
+      model.LiveStatus: model.LiveStatus
+      model.Layout: model.Layout
+      model.NamedID: model.NamedID
+      model.ItemState: model.ItemState
+      model.JobState: model.JobState
+      model.ErrorClass: model.ErrorClass

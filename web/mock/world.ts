@@ -1,0 +1,670 @@
+// A pretend dlish server: the contract in docs/api.md over data in memory. It speaks web-standard
+// Request and Response, so the Vite plugin serves it to a browser and unit tests call it directly.
+//
+// Each world is separate, and a scenario decides how it starts. Single links fail on purpose when
+// they carry ?fail=<error class>, as in https://video.example/x?fail=needs_login.
+import type {
+  AddRequest,
+  Cookies,
+  Credentials,
+  Event,
+  Item,
+  Job,
+  Library,
+  Listing,
+  Lookup,
+  LookupRequest,
+  Profile,
+  Rule,
+  RuleOrder,
+  Settings,
+  Status,
+} from "../src/api/gen/api";
+import {
+  channelID,
+  FAILURES,
+  filesOf,
+  GB,
+  LIBRARIES,
+  mediaOf,
+  NEW_LIBRARIES,
+  NEW_RULES,
+  PROFILES,
+  RULES,
+  VIDEOS,
+  type Video,
+} from "./data.ts";
+import { DRAWINGS, type Drawing } from "./drawings.ts";
+import { decide, destinationOf, type Subject } from "./routing.ts";
+
+export const SCENARIOS = {
+  normal: "Two downloads, two videos that need someone",
+  "first-run": "No account yet",
+  "signed-out": "An account, but no session. The password is “password”",
+  empty: "Signed in to a new install",
+  failures: "One video for every failure class",
+  full: "The disk is full",
+  stale: "yt-dlp is old and six downloads failed",
+  paused: "Downloads are paused",
+  unmounted: "The disk of one library is missing, and the last yt-dlp update was rolled back",
+  broken: "Every request after sign-in fails",
+} as const;
+
+export type Scenario = keyof typeof SCENARIOS;
+
+class Failure extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+    readonly extra: { class?: string; detail?: string } = {},
+  ) {
+    super(message);
+  }
+}
+
+const notFound = (what: string) => new Failure(404, "NOT_FOUND", `That ${what} is not there any more.`);
+const invalid = (message: string) => new Failure(400, "VALIDATION_ERROR", message);
+
+/** What a lookup says for each class, beyond the classes a stored job can have. */
+const LOOKUP_WORDS: Record<string, [string, string]> = {
+  unsupported: ["There is no video on this page that dlish can download.", "ERROR: Unsupported URL: "],
+  extractor: [
+    "The site has changed in a way this version of yt-dlp does not understand.",
+    "ERROR: [youtube] Unable to extract player response",
+  ],
+  disk_full: ["The disk is full.", "ERROR: [Errno 28] No space left on device"],
+  cancelled: ["The lookup was cancelled.", ""],
+};
+
+const MINUTE = 60_000;
+
+interface Found {
+  subject: Subject;
+  video?: Video;
+}
+
+export class World {
+  private readonly items = new Map<number, Item>();
+  private readonly lookups = new Map<string, Found>();
+  private readonly listeners = new Set<(event: Event) => void>();
+  private libraries: Library[];
+  private rules: Rule[];
+  private profiles: Profile[] = structuredClone(PROFILES);
+  private cookies: Cookies[] = [];
+  private settings: Settings = {
+    ytdlp_channel: "nightly",
+    auto_update: true,
+    max_downloads: 3,
+    allowed_lan: [],
+  };
+  private status: Status;
+  private username: string | undefined = "sam";
+  private signedIn = true;
+  private lastID = 100;
+
+  constructor(
+    readonly scenario: Scenario = "normal",
+    private readonly now = () => Date.now(),
+  ) {
+    const isNew = scenario === "first-run" || scenario === "empty";
+    this.libraries = structuredClone(isNew ? NEW_LIBRARIES : LIBRARIES);
+    this.rules = structuredClone(isNew ? NEW_RULES : RULES);
+    this.status = {
+      version: "0.1.0",
+      paused: scenario === "paused",
+      ytdlp: { current: this.versionFrom(1), channel: "nightly", pinned: false, updating: false },
+      libraries: [],
+    };
+    if (scenario === "first-run") this.username = undefined;
+    if (scenario === "first-run" || scenario === "signed-out") this.signedIn = false;
+    if (!isNew) this.fill();
+    this.refreshHealth();
+  }
+
+  /** yt-dlp versions are dates. */
+  private versionFrom(daysAgo: number): string {
+    return new Date(this.now() - daysAgo * 1440 * MINUTE).toISOString().slice(0, 10).replaceAll("-", ".");
+  }
+
+  private fill() {
+    const minutes = [30, 95, 140, 200, 260, 1500, 1560, 1600, 1700];
+    VIDEOS.slice(0, minutes.length).forEach((video, index) => {
+      this.put(video, "have", minutes[index] ?? 0);
+    });
+    if (this.scenario === "failures") {
+      for (const failure of FAILURES)
+        this.fail(failure.video, failure.class, failure.state, failure.error, failure.detail);
+      return;
+    }
+    if (this.scenario === "stale") {
+      this.settings.auto_update = false;
+      this.status.ytdlp.current = this.versionFrom(41);
+      const [error, detail] = LOOKUP_WORDS.extractor as [string, string];
+      for (const key of ["dovetail", "float", "tram", "sneeze", "shoe", "box"])
+        this.fail(key, "extractor", "needs_user", error, detail);
+      return;
+    }
+    if (this.scenario === "full") {
+      for (const key of ["dovetail", "float"])
+        this.fail(
+          key,
+          "disk_full",
+          "needs_user",
+          "The disk is full.",
+          "ERROR: [Errno 28] No space left on device",
+        );
+      return;
+    }
+    const active = this.scenario === "paused" ? "queued" : "running";
+    this.start("dovetail", active, 62);
+    this.start("float", active, 18);
+    if (this.scenario !== "paused") this.start("harbour", "running", 0);
+    for (const key of ["steam", "sneeze", "shoe", "box"]) this.start(key, "queued");
+    if (this.scenario === "unmounted")
+      this.status.ytdlp.problem =
+        "The newest version could not download a test video, so dlish went back to the one before it.";
+    for (const failure of FAILURES.slice(0, 2))
+      this.fail(failure.video, failure.class, failure.state, failure.error, failure.detail);
+  }
+
+  private refreshHealth() {
+    this.status.libraries = this.libraries.map((library) => ({
+      library_id: library.id,
+      free_bytes: (this.scenario === "full" ? 1.1 : 812) * GB,
+      total_bytes: 4000 * GB,
+      ...(this.scenario === "unmounted" && library.name === "Concerts"
+        ? {
+            problem:
+              "The library's .dlish-library file is missing, so its disk may not be mounted. dlish changes nothing there until it is back.",
+          }
+        : {}),
+    }));
+  }
+
+  // ---- Items ----
+
+  private put(video: Video, state: string, minutesAgo: number, job?: Partial<Job>): Item {
+    const id = ++this.lastID;
+    const media = mediaOf(video, this.now());
+    const decision = decide(this.rules, { media, channelID: media.channel_id }, this.defaultLibrary().id);
+    const place = destinationOf(this.library(decision.library_id), media);
+    const item: Item = {
+      id,
+      media,
+      state,
+      library_id: decision.library_id,
+      route_reason: decision.text,
+      added_at: new Date(this.now() - minutesAgo * MINUTE).toISOString(),
+      files:
+        state === "have" ? filesOf(media, [place.root, ...place.folders].join("/"), place.file_name) : [],
+      ...(job ? { job: { id: id + 1000, item_id: id, state: "queued", attempt: 1, ...job } } : {}),
+    };
+    this.items.set(id, item);
+    return item;
+  }
+
+  private videoNamed(key: string): Video {
+    const video = VIDEOS.find((candidate) => candidate.key === key);
+    if (!video) throw new Error(`no mock video called ${key}`);
+    return video;
+  }
+
+  private start(key: string, state: string, percent?: number) {
+    const video = this.videoNamed(key);
+    this.put(video, "wanted", 5, {
+      state,
+      ...(percent === undefined ? {} : { progress: progressAt(video.bytes, percent) }),
+    });
+  }
+
+  private fail(key: string, errorClass: string, state: string, error: string, detail: string) {
+    const isWaiting = state === "waiting";
+    this.put(this.videoNamed(key), "wanted", 20, {
+      state,
+      error_class: errorClass,
+      error,
+      detail,
+      attempt: 2,
+      ...(isWaiting ? { run_after: new Date(this.now() + 47 * MINUTE).toISOString() } : {}),
+    });
+  }
+
+  /** Every unfinished job, oldest first. */
+  private unfinished(...states: string[]): Item[] {
+    return [...this.items.values()].filter((item) => item.job && states.includes(item.job.state));
+  }
+
+  private home() {
+    const arrived = [...this.items.values()].filter((item) => item.state === "have");
+    arrived.sort((a, b) => b.added_at.localeCompare(a.added_at));
+    return {
+      needs_you: this.unfinished("needs_user"),
+      downloading: this.unfinished("running"),
+      waiting: this.unfinished("queued", "waiting"),
+      arrived,
+    };
+  }
+
+  /** Moves every download on by one step. The plugin calls this each second; tests call it by hand. */
+  tick() {
+    if (this.status.paused) return;
+    for (const item of this.unfinished("running")) {
+      const progress = item.job?.progress;
+      if (!item.job || !progress) continue;
+      if (item.media.kind === "live") progress.downloaded_bytes += 3e6;
+      else if (progress.percent >= 100) this.finish(item);
+      else item.job.progress = progressAt(item.media.size_bytes, Math.min(100, progress.percent + 1.5));
+      this.send({ type: "item", item });
+    }
+    const [next] = this.unfinished("queued");
+    if (next?.job && this.unfinished("running").length < this.settings.max_downloads) {
+      next.job.state = "running";
+      next.job.progress = progressAt(next.media.size_bytes, 0);
+      this.send({ type: "item", item: next });
+    }
+  }
+
+  private finish(item: Item) {
+    const place = destinationOf(this.library(item.library_id), item.media);
+    item.state = "have";
+    item.files = filesOf(item.media, [place.root, ...place.folders].join("/"), place.file_name);
+    delete item.job;
+  }
+
+  // ---- Events ----
+
+  subscribe(listener: (event: Event) => void): () => void {
+    this.listeners.add(listener);
+    listener({ type: "resync" });
+    return () => this.listeners.delete(listener);
+  }
+
+  get isWatched() {
+    return this.listeners.size > 0;
+  }
+
+  private send(event: Event) {
+    for (const listener of this.listeners) listener(structuredClone(event));
+  }
+
+  private statusChanged(): Status {
+    this.refreshHealth();
+    this.send({ type: "status", status: this.status });
+    return this.status;
+  }
+
+  // ---- Lookups ----
+
+  private library(id: number): Library {
+    const library = this.libraries.find((candidate) => candidate.id === id);
+    if (!library) throw notFound("library");
+    return library;
+  }
+
+  private defaultLibrary(): Library {
+    return this.libraries.find((library) => library.is_default) ?? (this.libraries[0] as Library);
+  }
+
+  private find(url: string): Found {
+    let link: URL;
+    try {
+      link = new URL(url);
+    } catch {
+      throw invalid("That is not a link. Copy the whole address, starting with https.");
+    }
+    const fail = link.searchParams.get("fail");
+    if (fail) {
+      const known = FAILURES.find((failure) => failure.class === fail);
+      const [message, detail] = LOOKUP_WORDS[fail] ?? (known ? [known.error, known.detail] : [fail, fail]);
+      throw new Failure(422, "LOOKUP_FAILED", message, {
+        class: fail,
+        detail: fail === "unsupported" ? detail + url : detail,
+      });
+    }
+    const site = link.hostname.replace(/^www\./, "");
+    if (/list=|\/@|\/channel\//.test(url)) {
+      return { subject: { listing: listingAt(url, site), channelID: channelID("Otter & Bean") } };
+    }
+    const key = link.searchParams.get("v")?.replace("MOCK-", "");
+    const video = VIDEOS.find((candidate) => candidate.key === key) ?? {
+      ...this.videoNamed("depot"),
+      key: key ?? "depot",
+      site,
+    };
+    const media = mediaOf(video, this.now());
+    return { video, subject: { media, channelID: media.channel_id } };
+  }
+
+  private answer(id: string, found: Found, libraryID = 0): Lookup {
+    const { media, listing } = found.subject;
+    const decision = decide(this.rules, found.subject, this.defaultLibrary().id);
+    if (libraryID)
+      Object.assign(decision, {
+        library_id: libraryID,
+        rule_id: 0,
+        overridden: true,
+        text: "You chose this library.",
+      });
+    const existing = media && [...this.items.values()].find((item) => item.media.video_id === media.video_id);
+    return {
+      id,
+      decision,
+      ...(media ? { media, destination: destinationOf(this.library(decision.library_id), media) } : {}),
+      ...(listing ? { listing } : {}),
+      ...(existing ? { existing } : {}),
+    };
+  }
+
+  private add(request: AddRequest): Item {
+    const found = this.lookups.get(request.lookup_id);
+    if (!found) throw notFound("lookup");
+    const { media } = found.subject;
+    if (!media || !found.video) throw invalid("Downloading lists is coming next.");
+    const { existing, decision } = this.answer("", found, request.library_id);
+    if (existing && (existing.state === "have" || existing.job || !request.again))
+      throw new Failure(409, "CONFLICT", "You already have this video.");
+    const item = this.put(found.video, "wanted", 0, {
+      state: this.status.paused ? "queued" : "running",
+      progress: progressAt(media.size_bytes, 0),
+    });
+    item.media = media;
+    item.library_id = decision.library_id;
+    item.route_reason = decision.text;
+    if (existing) this.items.delete(existing.id);
+    this.send({ type: "item", item });
+    return item;
+  }
+
+  // ---- HTTP ----
+
+  /** Answers one API request. */
+  async handle(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    try {
+      const data = await this.route(
+        request.method,
+        url.pathname.replace("/api/v1", ""),
+        url.searchParams,
+        request,
+      );
+      if (data instanceof Response) return data;
+      return Response.json(data ?? { data: null });
+    } catch (error) {
+      if (!(error instanceof Failure)) throw error;
+      return Response.json(
+        { error: { code: error.code, message: error.message, ...error.extra } },
+        { status: error.status },
+      );
+    }
+  }
+
+  private async route(
+    method: string,
+    path: string,
+    query: URLSearchParams,
+    request: Request,
+  ): Promise<unknown> {
+    const body = async <T>() => (await request.json()) as T;
+    const call = `${method} ${path.replace(/\/[\w-]*\d[\w-]*/g, "/#")}`;
+    const segment = path.split("/")[2] ?? "";
+    const id = Number(segment);
+
+    switch (call) {
+      case "GET /health":
+        return { data: { status: "ok", version: this.status.version } };
+      case "GET /session":
+        return this.session();
+      case "POST /setup":
+      case "POST /session":
+        return this.signIn(path === "/setup", await body());
+      case "DELETE /session":
+        this.signedIn = false;
+        return { data: null };
+    }
+    if (method === "GET" && path.startsWith("/thumbnails/")) return thumbnail(segment as Drawing);
+    if (!this.signedIn) throw new Failure(401, "UNAUTHORIZED", "Sign in again.");
+    if (this.scenario === "broken")
+      throw new Failure(500, "INTERNAL_ERROR", "dlish could not read its database.");
+
+    switch (call) {
+      case "GET /status":
+        return { data: this.status };
+      case "GET /home":
+        return { data: this.home() };
+      case "GET /items":
+        return this.search(query);
+      case "POST /items":
+        return { data: this.add(await body()) };
+      case "GET /items/#":
+        return { data: this.items.get(id) ?? fail(notFound("video")) };
+      case "POST /jobs/#/retry":
+      case "POST /jobs/#/cancel":
+        return { data: this.changeJob(id, path.endsWith("retry")) };
+      case "POST /queue/pause":
+      case "POST /queue/resume":
+        return { data: this.pause(path.endsWith("pause")) };
+      case "POST /lookup": {
+        const wanted = await body<LookupRequest>();
+        const found = this.find(wanted.url);
+        const lookupID = `lk${++this.lastID}`;
+        this.lookups.set(lookupID, found);
+        return { data: this.answer(lookupID, found, wanted.library_id) };
+      }
+      case "POST /lookup/#/preview": {
+        const found = this.lookups.get(segment) ?? fail(notFound("lookup"));
+        return { data: this.answer(segment, found, (await body<{ library_id: number }>()).library_id) };
+      }
+      case "GET /cookies":
+        return { data: this.cookies };
+      case "POST /ytdlp/update":
+      case "POST /ytdlp/rollback":
+        return { data: this.changeYtdlp(path.endsWith("update")) };
+      case "GET /settings":
+        return { data: this.settings };
+      case "PUT /settings":
+        this.settings = await body();
+        return { data: this.settings };
+      case "PUT /rules/order":
+        return { data: this.orderRules(await body()) };
+      case "POST /libraries/#/default":
+        for (const library of this.libraries) library.is_default = library.id === id;
+        return { data: this.libraries };
+    }
+    if (path.startsWith("/cookies/"))
+      return this.changeCookies(method, decodeURIComponent(segment), await request.text());
+    return this.crud(method, path.split("/")[1] ?? "", id, request);
+  }
+
+  private session() {
+    return {
+      data: {
+        setup_needed: !this.username,
+        signed_in: this.signedIn,
+        ...(this.signedIn ? { username: this.username } : {}),
+      },
+    };
+  }
+
+  private signIn(isSetup: boolean, { username, password }: Credentials) {
+    if (isSetup) {
+      if (this.username) throw new Failure(409, "CONFLICT", "An account already exists. Sign in instead.");
+      if (!username.trim() || !password) throw invalid("Choose a name and a password.");
+      this.username = username;
+    } else if (username !== this.username || password !== "password") {
+      throw new Failure(401, "UNAUTHORIZED", "That name and password do not match.");
+    }
+    this.signedIn = true;
+    return this.session();
+  }
+
+  private search(query: URLSearchParams) {
+    const perPage = 12;
+    const page = Number(query.get("page") ?? 1);
+    const words = (query.get("q") ?? "").toLowerCase();
+    const found = [...this.items.values()]
+      .reverse()
+      .filter(
+        (item) =>
+          `${item.media.title} ${item.media.channel}`.toLowerCase().includes(words) &&
+          (!query.get("state") || item.state === query.get("state")) &&
+          (!Number(query.get("library")) || item.library_id === Number(query.get("library"))),
+      );
+    return {
+      data: found.slice((page - 1) * perPage, page * perPage),
+      meta: { total: found.length, page, per_page: perPage },
+    };
+  }
+
+  private changeJob(jobID: number, isRetry: boolean): Item {
+    const item =
+      [...this.items.values()].find((candidate) => candidate.job?.id === jobID) ?? fail(notFound("download"));
+    if (isRetry) {
+      item.job = { id: jobID, item_id: item.id, state: "queued", attempt: 1 };
+    } else {
+      delete item.job;
+      item.state = "ignored";
+    }
+    this.send({ type: "item", item });
+    return item;
+  }
+
+  private pause(paused: boolean): Status {
+    this.status.paused = paused;
+    for (const item of this.unfinished(paused ? "running" : "queued")) {
+      if (item.job?.progress) item.job.state = paused ? "queued" : "running";
+      this.send({ type: "item", item });
+    }
+    return this.statusChanged();
+  }
+
+  private changeYtdlp(isUpdate: boolean): Status {
+    this.status.ytdlp = { ...this.status.ytdlp, updating: isUpdate, problem: undefined };
+    if (!isUpdate) {
+      this.status.ytdlp.current = this.versionFrom(12);
+      return this.statusChanged();
+    }
+    const updating = structuredClone(this.statusChanged());
+    setTimeout(() => {
+      this.status.ytdlp = { ...this.status.ytdlp, updating: false, current: this.versionFrom(0) };
+      this.statusChanged();
+    }, 400);
+    return updating;
+  }
+
+  private orderRules({ ids }: RuleOrder): Rule[] {
+    const ordered = ids.map((id) => this.rules.find((rule) => rule.id === id));
+    if (ordered.length !== this.rules.length || ordered.includes(undefined)) {
+      throw new Failure(409, "CONFLICT", "The rules changed somewhere else. Here is the current list.");
+    }
+    this.rules = ordered as Rule[];
+    return this.rules;
+  }
+
+  private changeCookies(method: string, site: string, text: string) {
+    this.cookies = this.cookies.filter((cookie) => cookie.site !== site);
+    if (method === "DELETE") return { data: null };
+    if (!text.includes("\t"))
+      throw invalid("That is not a cookies.txt file. Export it in the Netscape format.");
+    const saved: Cookies = { site, last_ok_at: undefined };
+    this.cookies.push(saved);
+    for (const { job, media } of this.items.values()) {
+      const wantsSignIn = job?.error_class === "needs_login" || job?.error_class === "members_only";
+      if (job && wantsSignIn && media.site === site) this.changeJob(job.id, true);
+    }
+    return { data: saved };
+  }
+
+  private async crud(method: string, kind: string, id: number, request: Request) {
+    const lists = { libraries: this.libraries, rules: this.rules, profiles: this.profiles } as Record<
+      string,
+      { id: number }[]
+    >;
+    const list = lists[kind] ?? fail(notFound("page"));
+    if (method === "GET") return { data: kind === "rules" ? this.markUnreachable() : list };
+    const at = list.findIndex((entry) => entry.id === id);
+    if (method === "DELETE") {
+      if (kind === "libraries" && this.rules.some((rule) => rule.library_id === id)) {
+        throw new Failure(
+          409,
+          "CONFLICT",
+          "A rule still files videos here. Change or delete that rule first.",
+        );
+      }
+      list.splice(at, 1);
+      return { data: null };
+    }
+    const entry = (await request.json()) as { id: number; name?: string; path?: string };
+    if (kind !== "rules" && !entry.name?.trim()) throw invalid("Give it a name.");
+    if (kind === "libraries" && !entry.path?.startsWith("/"))
+      throw invalid("The folder must be a full path, such as /media/videos.");
+    if (method === "POST") {
+      list.push({ ...entry, id: ++this.lastID });
+      this.statusChanged();
+      return { data: list.at(-1) };
+    }
+    list[at] = { ...entry, id };
+    return { data: list[at] };
+  }
+
+  /** The simplest case only: the same conditions as an earlier rule. */
+  private markUnreachable(): Rule[] {
+    const seen = new Map<string, number>();
+    return this.rules.map(({ unreachable_because: _, ...rule }, index) => {
+      const key = JSON.stringify(rule.match);
+      const earlier = seen.get(key);
+      if (!earlier) seen.set(key, index + 1);
+      return earlier
+        ? {
+            ...rule,
+            unreachable_because: `Never reached. Rule ${earlier} already takes everything this one would.`,
+          }
+        : rule;
+    });
+  }
+}
+
+function fail(failure: Failure): never {
+  throw failure;
+}
+
+function progressAt(total: number, percent: number) {
+  const speed = 8.4e6;
+  return {
+    stage: percent >= 100 ? "file" : "download",
+    downloaded_bytes: total ? (total * percent) / 100 : 4.1 * GB,
+    total_bytes: total,
+    percent,
+    bytes_per_second: speed,
+    eta_seconds: total ? Math.round((total * (1 - percent / 100)) / speed) : 0,
+  };
+}
+
+function listingAt(url: string, site: string): Listing {
+  const isPlaylist = url.includes("list=");
+  const episodes = VIDEOS.filter((video) => video.channel === "Otter & Bean");
+  const entries = Array.from({ length: 26 }, (_, index) => {
+    const video = episodes[index % episodes.length] as Video;
+    const again = Math.floor(index / episodes.length);
+    return {
+      title: again ? `${video.title} (part ${again + 1})` : video.title,
+      url: mediaOf(video, 0).url,
+      duration_seconds: video.seconds,
+    };
+  });
+  return {
+    url,
+    site,
+    entries,
+    count: 26,
+    title: isPlaylist ? "River stories" : "Otter & Bean",
+    channel: "Otter & Bean",
+    source: isPlaylist ? "playlist" : "channel",
+    thumbnail: "/api/v1/thumbnails/otter",
+  };
+}
+
+function thumbnail(name: Drawing): Response {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 320 180">${DRAWINGS[name] ?? ""}</svg>`;
+  return new Response(svg, { headers: { "Content-Type": "image/svg+xml", "Cache-Control": "max-age=3600" } });
+}

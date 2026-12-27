@@ -11,39 +11,115 @@ DLISH_CONFIG_DIR = "{{config_root}}/.data/config"
 DLISH_MEDIA_DIR = "{{config_root}}/.data/media"
 DLISH_ADDR = "127.0.0.1:8425"
 
+# Tasks that do not depend on each other are separate, so that mise runs them side by side.
+
+# ---- Setup and running ----
+
 [tasks.setup]
-description = "Zero to runnable: Go modules and local data folders. Safe to repeat"
-run = ["go mod download", "mkdir -p .data/config .data/media"]
+description = "Zero to runnable: Go modules, web packages and local data folders. Safe to repeat"
+depends = ["setup:go", "setup:web"]
+run = "mkdir -p .data/config .data/media"
+
+[tasks."setup:go"]
+description = "Download Go modules"
+run = "go mod download"
+
+[tasks."setup:web"]
+description = "Install the web packages exactly as locked"
+dir = "web"
+run = "bun install --frozen-lockfile"
 
 [tasks.dev]
 description = "Run dlish locally on 127.0.0.1:8425"
 run = "go run . serve"
 
+[tasks."dev:web"]
+description = "Web interface on 127.0.0.1:8426 with live reload, against `mise run dev`"
+dir = "web"
+run = "bun run --bun dev"
+
+[tasks."dev:mock"]
+description = "Web interface on 127.0.0.1:8426 against invented data. Open it with ?mock=<scenario>; see web/mock/world.ts"
+dir = "web"
+env = { DLISH_MOCK = "1" }
+run = "bun run --bun dev"
+
+# ---- Building ----
+
 [tasks.build]
-description = "Build the single binary into dist/"
+description = "Build the single binary, web interface included, into dist/"
+depends = ["build:web"]
 run = "go build -trimpath -ldflags '-s -w' -o dist/dlish ."
 
+[tasks."build:web"]
+description = "Build the web interface into web/dist, and check that no invented data is in it"
+dir = "web"
+run = ["bun run --bun build", "! grep -rqE 'dlish_mock|Night Bus|Otter & Bean' dist || { echo 'The mock server is in the bundle'; exit 1; }"]
+
+[tasks.gen]
+description = "Regenerate the TypeScript types from internal/api/types.go"
+run = "web/scripts/gen.sh"
+
+# ---- Checking ----
+
 [tasks.test]
-description = "Full test suite, with the race detector"
+description = "Full test suite, except end-to-end"
+depends = ["test:go", "test:web"]
+
+[tasks."test:go"]
+description = "Go tests, with the race detector"
 env = { CGO_ENABLED = "1" }
 run = "go test -race ./..."
 
+[tasks."test:web"]
+description = "Web unit and component tests"
+dir = "web"
+run = "bun run --bun test"
+
+[tasks."test:e2e"]
+description = "The built interface in a real browser, against the mock server. Not part of check"
+depends = ["build:web"]
+dir = "web"
+run = ["bunx playwright install chromium", "bunx playwright test"]
+
 [tasks.lint]
-description = "Format check, vet and golangci-lint. Never writes"
+description = "Formatting, linters, types, and generated files. Never writes"
+depends = ["lint:go", "lint:web", "lint:gen"]
+
+[tasks."lint:go"]
+description = "Format check, vet and golangci-lint"
 run = [
-  "test -z \"$(gofmt -l main.go internal)\" || { gofmt -l main.go internal; exit 1; }",
+  "test -z \"$(gofmt -l main.go internal web/*.go)\" || { gofmt -l main.go internal web/*.go; exit 1; }",
   "go vet ./...",
   "golangci-lint run",
 ]
 
+[tasks."lint:web"]
+description = "Biome, then the TypeScript compiler"
+dir = "web"
+run = ["bunx biome ci .", "bun run typecheck"]
+
+[tasks."lint:gen"]
+description = "Fail if the TypeScript types are older than internal/api/types.go"
+run = "web/scripts/gen.sh --check"
+
 [tasks.fmt]
 description = "Format the code"
-run = "gofmt -w main.go internal"
+depends = ["fmt:go", "fmt:web"]
+
+[tasks."fmt:go"]
+description = "Format the Go code"
+run = "gofmt -w main.go internal web/*.go"
+
+[tasks."fmt:web"]
+description = "Format the web code and sort its imports"
+dir = "web"
+run = "bunx biome check --write ."
 
 [tasks.check]
 description = "Everything that must pass before work is done"
 depends = ["lint", "test"]
 
 [tasks."dev:reset"]
-description = "Delete local state: database, settings and downloaded media in .data"
-run = "rm -rf .data dist"
+description = "Delete local state: database, settings and downloaded media in .data, and builds"
+run = "rm -rf .data dist web/dist"
