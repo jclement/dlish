@@ -110,6 +110,9 @@ func TestDownloadArgs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !slices.Contains(audio, "--no-embed-info-json") {
+		t.Error("the info.json, with its cookies, may end up inside the audio file")
+	}
 	if !slices.Contains(audio, "--extract-audio") || slices.Contains(audio, "--remux-video") {
 		t.Errorf("audio arguments: %q", audio)
 	}

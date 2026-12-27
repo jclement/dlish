@@ -121,6 +121,10 @@ func profileArgs(profile model.Profile) ([]string, error) {
 		args = append(args,
 			"--format", "ba"+webProtocols+"/b"+webProtocols,
 			"--extract-audio", "--embed-metadata",
+			// Otherwise .mka files get the info.json of the run, cookies and signed addresses included.
+			"--no-embed-info-json",
+			// A plain link can itself be signed, and its page address would become a tag.
+			"--parse-metadata", "%(extractor_key)s:^Generic(?P<meta_purl>)(?P<meta_comment>)$",
 		)
 	} else {
 		args = append(args,

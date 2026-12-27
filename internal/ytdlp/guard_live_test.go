@@ -343,3 +343,73 @@ func TestGuardOrdinaryDownloads(t *testing.T) {
 		})
 	}
 }
+
+// No finished file may hold what let dlish fetch it, whatever its type.
+func TestGuardNoSecretsInFiles(t *testing.T) {
+	t.Parallel()
+	const cookie, signature = "SECRETCOOKIE", "SIGNEDADDRESS"
+	folder := t.TempDir()
+	makeClips(t, folder)
+	for _, name := range []string{"a.mka", "a.m4a", "a.mp3", "a.opus", "a.flac", "a.ogg", "v.mkv", "v.mp4", "v.webm"} {
+		output := []string{"-v", "error", "-i", "s0.ts", name}
+		if name[0] == 'a' {
+			output = slices.Insert(output, 4, "-vn")
+		}
+		if name == "a.ogg" {
+			output = slices.Insert(output, 5, "-c:a", "libopus")
+		}
+		cmd := exec.CommandContext(t.Context(), "ffmpeg", output...)
+		cmd.Dir = folder
+		if said, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v: %s", name, err, said)
+		}
+	}
+	jar := filepath.Join(t.TempDir(), "jar")
+	line := "# Netscape HTTP Cookie File\n.site.test\tTRUE\t/\tFALSE\t2000000000\tsid\t" + cookie + "\n"
+	if err := os.WriteFile(jar, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a.mka", "a.m4a", "a.mp3", "a.opus", "a.flac", "a.ogg", "v.mkv", "v.mp4", "v.webm", "plain.m3u8"} {
+		for _, isPage := range []bool{true, false} {
+			for kind, profile := range map[string]model.Profile{"audio": {AudioOnly: true}, "video": {}} {
+				if name[0] == 'a' && kind == "video" {
+					continue
+				}
+				t.Run(fmt.Sprintf("%s %s page=%v", name, kind, isPage), func(t *testing.T) {
+					t.Parallel()
+					file := "/" + name + "?sig=" + signature
+					tag := map[byte]string{'a': "audio"}[name[0]]
+					if tag == "" {
+						tag = "video"
+					}
+					_, runner := newOrigin(t, folder, map[string]string{
+						"/page": "<html><title>T</title><" + tag + " src='" + file + "'></" + tag + "></html>"})
+					link := "http://site.test" + file
+					if isPage {
+						link = "http://site.test/page"
+					}
+					ctx, cancel := context.WithTimeout(t.Context(), 50*time.Second)
+					defer cancel()
+					result, err := runner.Download(ctx, Request{URL: link, Dir: t.TempDir(), Profile: profile, Cookies: jar}, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, file := range result.Files {
+						if file.Role != RoleMedia {
+							continue
+						}
+						content, err := os.ReadFile(file.Path)
+						if err != nil {
+							t.Fatal(err)
+						}
+						for _, secret := range []string{cookie, signature, "Mozilla/"} {
+							if strings.Contains(string(content), secret) {
+								t.Errorf("%s contains %s", filepath.Base(file.Path), secret)
+							}
+						}
+					}
+				})
+			}
+		}
+	}
+}

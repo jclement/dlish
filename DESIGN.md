@@ -37,7 +37,8 @@ someone changing the code. Keep it true: a change that moves a boundary edits th
 4. **Never overwrite, never delete without being asked.** A library whose `.dlish-library` marker is
    absent is treated as unmounted: change nothing.
 5. **Routing explains itself.** Evaluation returns a verdict for every rule, not only the winner.
-6. **Secrets** (cookies, API keys) never appear in logs, API responses, exports or `info.json`.
+6. **Secrets** (cookies, API keys) never appear in logs, API responses, exports, `info.json` or media
+   files.
 7. Times are UTC in storage and code; the interface converts them.
 
 ## How a download runs
