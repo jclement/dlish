@@ -262,6 +262,9 @@ func (r Runner) run(ctx context.Context, call invocation) error {
 func (r Runner) outcome(ctx context.Context, err error, stderr string, said *string) error {
 	output := r.clean(stderr)
 	if err == nil {
+		if notAllowed.pattern.MatchString(output) {
+			return classify(output) // ffmpeg left out a part and called the rest a success
+		}
 		if said != nil {
 			*said = output
 		}

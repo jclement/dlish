@@ -45,6 +45,10 @@ func IsBotCheck(err error) bool {
 var diskFull = failure(model.ErrDiskFull, `no space left on device|disk quota exceeded|\berrno (28|122|69)\b`,
 	"The disk is full.")
 
+// notAllowed is ffmpeg refusing a protocol that guardArgs leaves out.
+var notAllowed = failure(model.ErrUnsupported, `Protocol '[^']*' not on whitelist`,
+	"Only ffmpeg can download this video, by connecting in a way that dlish does not allow, to protect your network.")
+
 // failurePatterns is checked from the top, so the specific comes before the general. yt-dlp's exit
 // codes say almost nothing, and it adds "please report this issue" to network trouble as well as
 // real defects, so that phrase is the last resort.
@@ -100,9 +104,11 @@ func classify(stderr string) *Error {
 			return &Error{Class: known.class, Message: known.message, Raw: raw}
 		}
 	}
-	// ffmpeg prints this itself, and yt-dlp then reports only that ffmpeg failed.
-	if diskFull.pattern.MatchString(raw) {
-		return &Error{Class: diskFull.class, Message: diskFull.message, Raw: raw}
+	// ffmpeg prints these itself, and yt-dlp then reports only that ffmpeg failed.
+	for _, known := range []failurePattern{diskFull, notAllowed} {
+		if known.pattern.MatchString(raw) {
+			return &Error{Class: known.class, Message: known.message, Raw: raw}
+		}
 	}
 	message := subject
 	if message == "" {

@@ -25,9 +25,12 @@ const webProtocols = `[protocol~='^(https?|m3u8|ism|f4m|bunnycdn|soopvod)'][url~
 // filtered by webProtocols, but ffmpeg also gets subtitles and playlists that yt-dlp cannot read
 // itself, and what it finds inside those may name any address.
 var guardArgs = []string{
-	// tcp and tls are what http runs on. Without this list a page can answer with a session description
-	// (SDP), for which ffmpeg opens sockets to the addresses in it.
-	"--downloader-args", "ffmpeg_i:-protocol_whitelist http,https,httpproxy,tcp,tls,crypto,data",
+	// tcp is what http runs on. Without this list a page can answer with a session description (SDP), for
+	// which ffmpeg opens sockets to the addresses in it. https is missing because ffmpeg reaches it
+	// through its httpproxy protocol, and a playlist can use that to connect to any address.
+	"--downloader-args", "ffmpeg_i:-protocol_whitelist http,tcp,crypto,data",
+	// So yt-dlp must read playlists itself. It gives those labelled "m3u8" to ffmpeg otherwise.
+	"--downloader", "m3u8:native",
 	// Not rtmpdump, which knows no proxy. ffmpeg then refuses, because of the list above.
 	"--downloader", "rtmp:ffmpeg",
 	// A stream may have started since the lookup, and would be recorded for ever. The plain form of this

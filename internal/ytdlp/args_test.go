@@ -88,7 +88,7 @@ func TestDownloadArgs(t *testing.T) {
 		"--ignore-config", "--no-plugin-dirs", "--config-locations -", "--output media.%(ext)s",
 		"--sub-langs en,pt-BR,de.*", "--write-auto-subs", "--sponsorblock-mark", "--ffmpeg-location /opt/ffmpeg",
 		"--no-cache-dir", "--remux-video mkv", "--embed-chapters", "--write-info-json",
-		"--break-match-filters !is_live", "--downloader rtmp:ffmpeg",
+		"--break-match-filters !is_live", "--downloader rtmp:ffmpeg", "--downloader m3u8:native",
 		"--downloader-args ffmpeg_i:-protocol_whitelist http,https,httpproxy,tcp,tls,crypto,data",
 	} {
 		if !strings.Contains(joined, want) {

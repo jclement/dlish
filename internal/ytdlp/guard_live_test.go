@@ -152,7 +152,7 @@ func video() model.Profile { return model.Profile{SubLangs: []string{"en"}} }
 // The case from the review: ordinary at lookup, then live, with a better variant on the local network.
 func TestGuardPlaylistThatTurnsLive(t *testing.T) {
 	t.Parallel()
-	for _, scheme := range []string{"tcp", "rtmp", "ftp", "gopher", "rtsp", "udp", "tls"} {
+	for _, scheme := range []string{"tcp", "rtmp", "ftp", "gopher", "rtsp", "udp", "tls", "httpproxy"} {
 		t.Run(scheme, func(t *testing.T) {
 			t.Parallel()
 			local := newLAN(t)
@@ -233,6 +233,29 @@ func TestGuardWithoutTheLiveCheck(t *testing.T) {
 			pages["/subs.m3u8"], pages["ffmpeg /subs.m3u8"] = delegatedList, l.sdp()
 			return pages
 		}),
+		// ffmpeg takes these for relatives of http, crypto and data, which it allows inside a playlist.
+		"delegated, httpproxy variant": local(func(l *lan) map[string]string {
+			return delegatedThen(fmt.Sprintf("#EXTM3U\n"+variantLine, 1000, "64x64", l.at("httpproxy")+"/x:1"))
+		}),
+		"delegated, httpproxy key": local(func(l *lan) map[string]string {
+			return delegatedThen(strings.NewReplacer("AES-256", "SAMPLE-AES", `"key"`, `"`+l.at("httpproxy")+`/x:1"`).Replace(delegatedList))
+		}),
+		"delegated, httpproxy segment": local(func(l *lan) map[string]string {
+			return delegatedThen(strings.Replace(endedList, "s0.ts", l.at("httpproxy")+"/x:1", 1))
+		}),
+		"delegated, crypto+httpproxy variant": local(func(l *lan) map[string]string {
+			return delegatedThen(fmt.Sprintf("#EXTM3U\n"+variantLine, 1000, "64x64", "crypto+"+l.at("httpproxy")+"/x:1"))
+		}),
+		"delegated, crypto+tcp key": local(func(l *lan) map[string]string {
+			return delegatedThen(strings.NewReplacer("AES-256", "AES-128", `"key"`, `"crypto+`+l.at("tcp")+`"`).Replace(delegatedList))
+		}),
+		// An address can carry options, and one of those is the proxy to use.
+		"delegated, http with its own proxy": local(func(l *lan) map[string]string {
+			return delegatedThen(fmt.Sprintf("#EXTM3U\n"+variantLine, 1000, "64x64", "http,,http_proxy,"+l.at("http")+",,://evil.test/a"))
+		}),
+		"delegated, crypto around http with its own proxy": local(func(l *lan) map[string]string {
+			return delegatedThen(strings.NewReplacer("AES-256", "AES-128", `"key"`, `"crypto:http,,http_proxy,`+l.at("http")+`,,://evil.test/a"`).Replace(delegatedList))
+		}),
 	} {
 		for kind, profile := range map[string]model.Profile{"video": video(), "audio": {AudioOnly: true, SubLangs: []string{"en"}}} {
 			t.Run(name+" "+kind, func(t *testing.T) {
@@ -276,6 +299,11 @@ func TestGuardWithoutTheLiveCheck(t *testing.T) {
 			})
 		}
 	}
+}
+
+// delegatedThen shows yt-dlp a playlist that it leaves to ffmpeg, and ffmpeg another one.
+func delegatedThen(page string) map[string]string {
+	return map[string]string{"/master.m3u8": master(""), "/low.m3u8": delegatedList, "ffmpeg /low.m3u8": page}
 }
 
 func withSubtitles(link string) map[string]string {
@@ -411,5 +439,56 @@ func TestGuardNoSecretsInFiles(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// Hundreds of sites label their formats "m3u8", which yt-dlp gives to ffmpeg unless told otherwise. Most
+// of them use https, which ffmpeg cannot reach through the proxy without a protocol that pages can abuse.
+func TestGuardLeavesPlaylistsToYtdlp(t *testing.T) {
+	t.Parallel()
+	folder := t.TempDir()
+	makeClips(t, folder)
+	web, runner := newOrigin(t, folder, map[string]string{})
+	saved := filepath.Join(t.TempDir(), "page.info.json")
+	page := `{"id":"x","title":"x","extractor":"site","extractor_key":"Site","webpage_url":"http://evil.test/x",
+		"formats":[{"format_id":"1","url":"http://evil.test/plain.m3u8","protocol":"m3u8","ext":"mp4"}]}`
+	if err := os.WriteFile(saved, []byte(page), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args, err := runner.downloadArgs(video(), "http://evil.test/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	args = append(args[:len(args)-2], "--load-info-json", saved)
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	defer cancel()
+	if err := runner.run(ctx, invocation{args: args, dir: t.TempDir(), stdout: new(limitedBuffer)}); err != nil {
+		t.Error(err)
+	}
+	if asked := web.ffmpegAsked(); len(asked) > 0 {
+		t.Errorf("ffmpeg asked for %q", asked)
+	}
+}
+
+// What only ffmpeg could fetch over https fails, and says so. A part that it left out counts too.
+func TestGuardSaysWhatItCannotFetch(t *testing.T) {
+	t.Parallel()
+	folder := t.TempDir()
+	makeClips(t, folder)
+	for name, list := range map[string]string{
+		"all":  strings.Replace(delegatedList, "s0.ts", "https://evil.test/s0.ts", 1),
+		"some": strings.Replace(delegatedList, "s0.ts\n", "s0.ts\n#EXTINF:2,\nhttps://evil.test/s0.ts\n", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, runner := newOrigin(t, folder, map[string]string{"/master.m3u8": master(""), "/low.m3u8": list, "/key": "0123456789abcdef"})
+			ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+			defer cancel()
+			_, err := runner.Download(ctx, Request{URL: masterLink, Dir: t.TempDir(), Profile: video()}, nil)
+			failed := wantClass(t, err, model.ErrUnsupported)
+			if !strings.Contains(failed.Message, "protect") {
+				t.Errorf("it says %q", failed.Message)
+			}
+		})
 	}
 }
