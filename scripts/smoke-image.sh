@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# smoke-image.sh <image>: proves that an image works, locked down as in compose.yaml. It downloads
+# one freely licensed clip through the HTTP API and checks what lands on disk. With JELLYFIN=1 it
+# then has a real Jellyfin scan the result. Needs docker, curl and jq.
+set -euo pipefail
+image=$1
+clip="https://commons.wikimedia.org/wiki/File:Big_Buck_Bunny_Trailer_400p.ogv"
+work=$(mktemp -d)
+network="dlish-smoke-$$"
+base=http://127.0.0.1:18425
+cleanup() {
+  status=$?
+  [ $status = 0 ] || docker logs "$network-app" 2>&1 | tail -60 || true
+  docker rm -f "$network-app" "$network-jellyfin" >/dev/null 2>&1 || true
+  docker network rm "$network" >/dev/null 2>&1 || true
+  rm -rf "$work" 2>/dev/null || true
+  exit $status
+}
+trap cleanup EXIT
+docker network create "$network" >/dev/null
+mkdir "$work/config" "$work/media" "$work/jellyfin"
+
+start() {
+  docker run -d --name "$network-app" --network "$network" -p 127.0.0.1:18425:8425 \
+    --user "$(id -u):$(id -g)" --read-only --tmpfs /tmp --cap-drop ALL \
+    --security-opt no-new-privileges:true \
+    -v "$work/config:/config" -v "$work/media:/media" "$image" >/dev/null
+  for _ in $(seq 60); do curl -fsS "$base/api/v1/health" >/dev/null 2>&1 && return; sleep 1; done
+  echo "dlish did not start"; return 1
+}
+api() { # api <method> <path> [json]
+  curl -sS --fail-with-body -b "$work/jar" -c "$work/jar" -X "$1" "$base/api/v1$2" \
+    -H "Origin: $base" -H 'Content-Type: application/json' ${3:+-d "$3"}
+}
+
+echo "== start and sign in"
+start
+api GET /health | jq -c .data
+api POST /setup '{"username":"smoke","password":"correct horse battery"}' >/dev/null
+api GET /status | jq -c '.data | {version, ytdlp, problems: [.libraries[].problem]}'
+
+echo "== look up and download"
+lookup=$(api POST /lookup "$(jq -n --arg url "$clip" '{url: $url}')")
+jq -c '.data | {title: .media.title, goes_to: .destination}' <<<"$lookup"
+item=$(api POST /items "$(jq -c '{lookup_id: .data.id}' <<<"$lookup")" | jq .data.id)
+for _ in $(seq 120); do
+  now=$(api GET "/items/$item"); state=$(jq -r .data.state <<<"$now")
+  [ "$state" = have ] && break
+  [ "$(jq -r '.data.job.state // ""' <<<"$now")" = needs_user ] && break
+  sleep 1
+done
+[ "$state" = have ] || { jq .data <<<"$now"; exit 1; }
+(cd "$work/media" && find . -type f | sort)
+video=$(find "$work/media" -name '*.mkv' | head -1)
+[ -s "$video" ] && [ -s "${video%.mkv}.nfo" ] && [ -s "${video%.mkv}.info.json" ]
+want=$(jq -r '.data.destination | ([.root] + .folders + [.file_name]) | join("/")' <<<"$lookup")
+[ "/media${video#"$work/media"}" = "$want" ] || { echo "previewed $want"; exit 1; }
+[ -z "$(find "$work/media" -path '*/.dlish/*' -type f)" ] || { echo "staging was left behind"; exit 1; }
+
+echo "== the tools inside"
+docker exec "$network-app" sh -c 'yt-dlp --version; deno --version | head -1; ffmpeg -version | head -1; id'
+
+echo "== private addresses are refused"
+refused=$(curl -sS -b "$work/jar" -X POST "$base/api/v1/lookup" -H "Origin: $base" \
+  -H 'Content-Type: application/json' -d '{"url":"http://169.254.169.254/latest/meta-data/x.mp4"}')
+jq -e '.error.class == "blocked"' <<<"$refused" >/dev/null || { echo "$refused"; exit 1; }
+
+echo "== restart keeps everything"
+time docker stop -t 60 "$network-app" >/dev/null
+[ "$(docker inspect -f '{{.State.ExitCode}}' "$network-app")" = 0 ] || { echo "unclean exit"; exit 1; }
+docker rm "$network-app" >/dev/null; start
+[ "$(api GET "/items/$item" | jq -r .data.state)" = have ]
+
+if [ "${JELLYFIN:-}" = 1 ]; then
+  echo "== Jellyfin reads it"
+  docker run -d --name "$network-jellyfin" --network "$network" -p 127.0.0.1:18096:8096 \
+    -v "$work/media:/media:ro" jellyfin/jellyfin:12.4 >/dev/null
+  jelly=http://127.0.0.1:18096
+  auth='MediaBrowser Client="smoke", Device="ci", DeviceId="ci", Version="1"'
+  for _ in $(seq 90); do curl -fsS "$jelly/Startup/User" >/dev/null 2>&1 && break; sleep 1; done
+  jf() { curl -sS --fail-with-body -X "$1" "$jelly$2" -H "Authorization: $auth" -H 'Content-Type: application/json' ${3:+-d "$3"}; }
+  jf POST /Startup/Configuration '{"UICulture":"en-US","MetadataCountryCode":"US","PreferredMetadataLanguage":"en"}'
+  jf GET /Startup/User >/dev/null
+  jf POST /Startup/User '{"Name":"smoke","Password":"smoke"}'
+  jf POST /Startup/Complete
+  login=$(jf POST /Users/AuthenticateByName '{"Username":"smoke","Pw":"smoke"}')
+  auth="$auth, Token=\"$(jq -r .AccessToken <<<"$login")\""
+  folder=$(jq -r .data.destination.root <<<"$lookup")
+  jf POST "/Library/VirtualFolders?name=Videos&collectionType=homevideos&refreshLibrary=true" \
+    "$(jq -n --arg path "$folder" '{LibraryOptions: {PathInfos: [{Path: $path}]}}')"
+  for _ in $(seq 60); do
+    found=$(jf GET "/Items?recursive=true&includeItemTypes=Video,Movie&fields=Overview,Path,ProviderIds&userId=$(jq -r .User.Id <<<"$login")")
+    [ "$(jq .TotalRecordCount <<<"$found")" -gt 0 ] && break; sleep 2
+  done
+  jq -c '.Items[] | {Name, Type, ProviderIds, PremiereDate, Images: .ImageTags}' <<<"$found"
+  title=$(jq -r .data.media.title <<<"$lookup")
+  jq -e --arg title "$title" '.Items | length == 1 and .[0].Name == $title' <<<"$found" >/dev/null ||
+    { echo "Jellyfin should show one video called: $title"; exit 1; }
+fi
+echo "SMOKE TEST PASSED"

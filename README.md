@@ -4,31 +4,69 @@
 [yt-dlp](https://github.com/yt-dlp/yt-dlp), files it where your rules say, and leaves an archive
 that Jellyfin reads without a plugin.
 
-> **Status: early development.** There is nothing to install yet. The design is in
-> [docs/design](docs/design/README.md).
-
-## Commands
-
-| Command | What it does |
-|---|---|
-| `dlish serve` | Runs the server on `DLISH_ADDR` (`:8425`), keeping its state in `DLISH_CONFIG_DIR` (`/config`) and your files in `DLISH_MEDIA_DIR` (`/media`) |
-| `dlish reset-password` | Sets a new password if you are locked out, and signs everyone out |
-| `dlish version` | Prints the version |
-
-It needs `yt-dlp`, `ffmpeg` and `ffprobe` on the path, and a JavaScript runtime such as Deno for
-YouTube. The first visitor creates the only account, so open it before you expose it.
-
-## What it will do
+> **Status: early development.** Single videos work from paste to filed. Playlists, channels and live
+> recording come next. Until version 0.1.0, an update may ask you to start with a fresh database.
 
 - **Paste and go.** See what a link is and exactly where it will be filed before it downloads.
 - **Libraries and rules.** "If the channel is X or Y, file it in Kids." First match wins, and dlish
   always shows which rule matched and why.
-- **Subscriptions.** Follow channels and playlists, or download them once.
 - **An archive that outlives the app.** Video, metadata, artwork and subtitles as ordinary files.
-- **Jellyfin friendly.** Channels become shows, with years as seasons.
+- **Jellyfin friendly.** Names, folders and NFO files it reads without a plugin.
 - **Keeps yt-dlp current,** with signature checks, a test run and rollback.
+- **Careful with what it downloads.** yt-dlp cannot reach your home network unless you allow it.
 
 One container, one Go binary, SQLite, amd64 and arm64.
+
+## Run it
+
+```sh
+mkdir dlish && cd dlish && mkdir config media
+curl -fsSLO https://raw.githubusercontent.com/jclement/dlish/main/compose.yaml
+docker compose up -d
+```
+
+Open `http://<server>:8425` and create your account straight away: until you do, anyone who can reach
+the page can. The two folders must be writable by the user in `compose.yaml`.
+
+Locked out? `docker compose exec dlish dlish reset-password`
+
+### Jellyfin
+
+Give Jellyfin the same `media` folder, read-only is fine, and add each dlish library with these types:
+
+| dlish library | Jellyfin content type |
+|---|---|
+| Shows | Shows |
+| Videos | Home Videos and Photos |
+| Music | Music |
+
+For Shows, turn off every online metadata and image downloader. Otherwise a channel that shares its
+name with a television series may get that series' artwork.
+
+### Settings
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DLISH_ADDR` | `:8425` | Listen address |
+| `DLISH_CONFIG_DIR` | `/config` | Database, yt-dlp versions, cookies. Keep it on a local disk |
+| `DLISH_MEDIA_DIR` | `/media` | Parent of the default libraries |
+
+Everything else is set in the interface.
+
+## Work on it
+
+Needs [mise](https://mise.jdx.dev), ffmpeg and yt-dlp.
+
+```sh
+mise run setup
+mise run dev        # the server on http://127.0.0.1:8425
+mise run dev:mock   # only the interface, with invented data, on http://127.0.0.1:8426
+mise run check      # what must pass before a change is done
+```
+
+[DESIGN.md](DESIGN.md) explains the code and [docs/design](docs/design/README.md) the product.
+
+## The small print
 
 Download only what you have the right to download.
 

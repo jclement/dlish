@@ -9,8 +9,8 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/jclement/dlish/internal/api"
 	"github.com/jclement/dlish/internal/app"
+	"github.com/jclement/dlish/web"
 )
 
 // version is set by the release build through -ldflags.
@@ -55,5 +55,5 @@ func run(ctx context.Context, command string) error {
 	if command == "reset-password" {
 		return app.ResetPassword(ctx, cfg, os.Stdin, os.Stdout)
 	}
-	return app.Serve(ctx, cfg, version, api.Placeholder(), nil)
+	return app.Serve(ctx, cfg, version, web.Files(), nil)
 }

@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jclement/dlish/internal/api"
 	"github.com/jclement/dlish/internal/filing"
 	"github.com/jclement/dlish/internal/store"
 	"github.com/jclement/dlish/internal/ytdlp/ytdlptest"
+	"github.com/jclement/dlish/web"
 )
 
 func TestReadConfig(t *testing.T) {
@@ -69,7 +69,7 @@ func serve(t *testing.T, cfg Config) (address string, stop func() error) {
 	t.Cleanup(cancel)
 	ready, done := make(chan net.Addr, 1), make(chan error, 1)
 	go func() {
-		done <- Serve(ctx, cfg, "test", api.Placeholder(), func(address net.Addr) { ready <- address })
+		done <- Serve(ctx, cfg, "test", web.Files(), func(address net.Addr) { ready <- address })
 	}()
 	select {
 	case address := <-ready:
@@ -95,7 +95,7 @@ func TestServe(t *testing.T) {
 	if string(content) != `{"data":{"status":"ok","version":"test"}}` {
 		t.Errorf("health: %s", content)
 	}
-	if err := Serve(t.Context(), cfg, "test", api.Placeholder(), nil); err == nil || !strings.Contains(err.Error(), "another dlish") {
+	if err := Serve(t.Context(), cfg, "test", web.Files(), nil); err == nil || !strings.Contains(err.Error(), "another dlish") {
 		t.Errorf("a second dlish: %v", err)
 	}
 	if err := stop(); err != nil {
@@ -122,7 +122,7 @@ func TestServe(t *testing.T) {
 func TestStartupChecks(t *testing.T) {
 	for _, name := range []string{"ffmpeg", "ffprobe", "yt-dlp"} {
 		programs(t, name)
-		if err := Serve(t.Context(), testConfig(t), "test", api.Placeholder(), nil); err == nil || !strings.HasPrefix(err.Error(), name+" was not found") {
+		if err := Serve(t.Context(), testConfig(t), "test", web.Files(), nil); err == nil || !strings.HasPrefix(err.Error(), name+" was not found") {
 			t.Errorf("without %s: %v", name, err)
 		}
 	}
@@ -137,7 +137,7 @@ func TestStartupChecks(t *testing.T) {
 	if err := os.MkdirAll(cfg.MediaDir, 0o555); err != nil {
 		t.Fatal(err)
 	}
-	if err := Serve(t.Context(), cfg, "test", api.Placeholder(), nil); err == nil || !strings.Contains(err.Error(), cfg.MediaDir) || !strings.Contains(err.Error(), "DLISH_MEDIA_DIR") {
+	if err := Serve(t.Context(), cfg, "test", web.Files(), nil); err == nil || !strings.Contains(err.Error(), cfg.MediaDir) || !strings.Contains(err.Error(), "DLISH_MEDIA_DIR") {
 		t.Errorf("a media folder that cannot be written: %v", err)
 	}
 }

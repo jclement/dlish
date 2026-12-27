@@ -2,25 +2,12 @@ package api
 
 import (
 	"bytes"
-	"embed"
 	"io/fs"
 	"net/http"
 	"path"
 	"strings"
 	"time"
 )
-
-//go:embed placeholder
-var placeholder embed.FS
-
-// Placeholder is a web app that only says it is missing.
-func Placeholder() fs.FS {
-	files, err := fs.Sub(placeholder, "placeholder")
-	if err != nil {
-		panic(err) // impossible: the name is a valid constant
-	}
-	return files
-}
 
 const (
 	indexFile = "index.html"

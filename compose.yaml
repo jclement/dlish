@@ -1,0 +1,23 @@
+# dlish on your own server. Open http://<server>:8425 and create your account straight away:
+# until you do, anyone who can reach the page can.
+services:
+  dlish:
+    image: ghcr.io/jclement/dlish:edge
+    restart: unless-stopped
+    # The user who owns the two folders below. Find yours with `id`.
+    user: "1000:1000"
+    ports:
+      - "8425:8425"
+    volumes:
+      # Settings, database and cookies. Keep it on a local disk, not a network share.
+      - ./config:/config
+      # Your library. Mount the parent folder of everything dlish should file into.
+      - ./media:/media
+    # Lets a running download stop cleanly, so it can continue later.
+    stop_grace_period: 60s
+    # dlish handles files from the internet, so it gets no more rights than it needs.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
