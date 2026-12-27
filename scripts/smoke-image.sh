@@ -10,7 +10,10 @@ network="dlish-smoke-$$"
 base=http://127.0.0.1:18425
 cleanup() {
   status=$?
-  [ $status = 0 ] || docker logs "$network-app" 2>&1 | tail -60 || true
+  if [ $status != 0 ]; then
+    docker logs "$network-app" 2>&1 | tail -60 || true
+    docker logs "$network-jellyfin" 2>&1 | tail -80 || true
+  fi
   docker rm -f "$network-app" "$network-jellyfin" >/dev/null 2>&1 || true
   docker network rm "$network" >/dev/null 2>&1 || true
   rm -rf "$work" 2>/dev/null || true
@@ -88,13 +91,15 @@ if [ "${JELLYFIN:-}" = 1 ]; then
   folder=$(jq -r .data.destination.root <<<"$lookup")
   jf POST "/Library/VirtualFolders?name=Videos&collectionType=homevideos&refreshLibrary=true" \
     "$(jq -n --arg path "$folder" '{LibraryOptions: {PathInfos: [{Path: $path}]}}')"
-  for _ in $(seq 60); do
+  title=$(jq -r .data.media.title <<<"$lookup")
+  # Jellyfin lists a video under its file name first, and reads the NFO a moment later.
+  shows_title() { jq -e --arg title "$title" '.Items | length == 1 and .[0].Name == $title' <<<"$found" >/dev/null; }
+  for _ in $(seq 30); do
     found=$(jf GET "/Items?recursive=true&includeItemTypes=Video,Movie&fields=Overview,Path,ProviderIds&userId=$(jq -r .User.Id <<<"$login")")
-    [ "$(jq .TotalRecordCount <<<"$found")" -gt 0 ] && break; sleep 2
+    shows_title && break; sleep 2
   done
   jq -c '.Items[] | {Name, Type, ProviderIds, PremiereDate, Images: .ImageTags}' <<<"$found"
-  title=$(jq -r .data.media.title <<<"$lookup")
-  jq -e --arg title "$title" '.Items | length == 1 and .[0].Name == $title' <<<"$found" >/dev/null ||
+  shows_title ||
     { echo "Jellyfin should show one video called: $title"; exit 1; }
 fi
 echo "SMOKE TEST PASSED"
