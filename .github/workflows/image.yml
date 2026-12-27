@@ -32,6 +32,8 @@ jobs:
           build-args: VERSION=edge-${{ github.sha }}
           cache-from: type=gha,scope=${{ matrix.arch }}
           cache-to: type=gha,scope=${{ matrix.arch }},mode=max
+      # The network and secrets tests, against the very yt-dlp and ffmpeg that ship.
+      - run: scripts/guard-image.sh dlish:test
       - run: scripts/smoke-image.sh dlish:test
         env:
           JELLYFIN: ${{ matrix.jellyfin }}

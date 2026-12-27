@@ -1,5 +1,6 @@
 # dlish on your own server. Open http://<server>:8425 and create your account straight away:
-# until you do, anyone who can reach the page can.
+# until you do, anyone who can reach the page can. Use the server's address or local name this
+# first time: dlish does not create the account under a public name.
 services:
   dlish:
     image: ghcr.io/jclement/dlish:edge
