@@ -1,0 +1,283 @@
+// The app as a person uses it, against the mock world: what can break between the pieces.
+import { act, screen, waitFor, within } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { FakeEventSource, openApp } from "./test-app";
+
+const DEPOT = "https://www.youtube.com/watch?v=MOCK-new";
+const add = (url: string) => `/add?url=${encodeURIComponent(url)}`;
+const rowWith = async (text: string) => (await screen.findAllByText(text))[0]?.closest("li") as HTMLElement;
+
+describe("the door", () => {
+  it("makes the account on first run and opens the app", async () => {
+    const { user } = openApp("/", "first-run");
+    await user.type(await screen.findByLabelText("Name"), "sam");
+    await user.type(screen.getByLabelText("Password"), "a long one");
+    await user.click(screen.getByRole("button", { name: "Create the account" }));
+    expect(await screen.findByText(/Nothing here yet/)).toBeDefined();
+  });
+
+  it("says why a sign-in failed, then lets the right password in to the page asked for", async () => {
+    const { user } = openApp("/settings", "signed-out");
+    await user.type(await screen.findByLabelText("Name"), "sam");
+    await user.type(screen.getByLabelText("Password"), "wrong");
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("That name and password do not match.");
+    await user.clear(screen.getByLabelText("Password"));
+    await user.type(screen.getByLabelText("Password"), "password{Enter}");
+    expect(await screen.findByRole("heading", { name: "Settings" })).toBeDefined();
+  });
+
+  it("goes back to the sign-in page when the session ends", async () => {
+    const { user, world } = openApp("/");
+    await screen.findByText("Downloading now");
+    await world.handle(new Request("http://mock/api/v1/session", { method: "DELETE" }));
+    await user.click(screen.getByRole("link", { name: "Settings" }));
+    expect(await screen.findByRole("button", { name: "Sign in" })).toBeDefined();
+  });
+});
+
+describe("adding", () => {
+  it("shows where a video goes and why, then downloads it", async () => {
+    const { user } = openApp(add(DEPOT));
+    expect(await screen.findByText(/Rule 2 matched: the channel is Night Bus Sessions/)).toBeDefined();
+    expect(await screen.findByText(/Season 2026/)).toBeDefined();
+    // Enter accepts the preview.
+    await waitFor(() => expect(document.activeElement?.textContent).toBe("Download"));
+    await user.keyboard("{Enter}");
+    expect(await screen.findByText("Downloading now")).toBeDefined();
+  });
+
+  it("previews another library without a second lookup, and puts the new rule before the old one", async () => {
+    const { user, world, requests } = openApp(add(DEPOT));
+    await user.click(await screen.findByRole("radio", { name: "Kids" }));
+    expect(await screen.findByText("/media/kids/")).toBeDefined();
+    expect(requests.filter((request) => request.endsWith("/lookup"))).toHaveLength(1);
+    await user.click(screen.getByRole("checkbox", { name: /Always send Night Bus Sessions to Kids/ }));
+    await user.click(screen.getByRole("button", { name: "Download" }));
+    expect(await screen.findByText("Added, and the new rule is saved.")).toBeDefined();
+    const answer = await world.handle(new Request("http://mock/api/v1/rules"));
+    const { data } = (await answer.json()) as {
+      data: { library_id: number; match: { channels?: { id: string }[] } }[];
+    };
+    expect(data[1]).toMatchObject({ library_id: 1, match: { channels: [{ id: "UC-nightbussessions" }] } });
+    expect(data[2]).toMatchObject({ library_id: 2 });
+  });
+
+  it("does not offer a video that is already here", async () => {
+    openApp(add("https://www.youtube.com/watch?v=MOCK-soup"));
+    expect(await screen.findByText("You already have this")).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Download" })).toBeNull();
+  });
+
+  it("previews a playlist and says plainly that lists come next", async () => {
+    openApp(add("https://www.youtube.com/playlist?list=PLMOCK"));
+    expect(await screen.findByText("dlish cannot download a whole playlist yet")).toBeDefined();
+    expect(screen.getByText("26 videos")).toBeDefined();
+    expect(screen.queryByRole("button", { name: /^Download/ })).toBeNull();
+  });
+
+  it("explains a refused link, with yt-dlp's words folded away", async () => {
+    openApp(add("https://intranet.example/q3?fail=unsupported"));
+    expect(await screen.findByRole("heading", { name: "No video found at that link" })).toBeDefined();
+    expect(screen.getByText(/Unsupported URL/).closest("details")?.open).toBe(false);
+  });
+
+  it("takes cookies for a link that needs them, then looks again", async () => {
+    const { user, router } = openApp(add("https://www.youtube.com/watch?v=MOCK-tram&fail=needs_login"));
+    await user.click(await screen.findByRole("link", { name: "Add cookies" }));
+    const input = await screen.findByLabelText("Add cookies.txt");
+    await user.upload(input, new File(["not cookies"], "cookies.txt", { type: "text/plain" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("not a cookies.txt file");
+    await user.upload(
+      input,
+      new File([".youtube.com\tTRUE\t/\tTRUE\t0\ta\tb"], "cookies.txt", { type: "text/plain" }),
+    );
+    await waitFor(() => expect(router.state.location.pathname).toBe("/add"));
+  });
+
+  it("refuses text that is not a link, and takes a link pasted anywhere on Home", async () => {
+    const { user, router } = openApp("/");
+    const box = await screen.findByLabelText("Link to a video, playlist or channel");
+    await user.type(box, "not a link{Enter}");
+    expect((await screen.findByText(/That is not a link/)).role).toBe("alert");
+    act(() => (document.activeElement as HTMLElement).blur());
+    await user.paste(DEPOT);
+    await waitFor(() => expect(router.state.location.search).toMatchObject({ url: DEPOT }));
+  });
+});
+
+describe("trouble", () => {
+  it("shows a sentence for every failure, and retries or skips on request", async () => {
+    const { user } = openApp("/", "failures");
+    const unknown = await rowWith("A very quiet sneeze");
+    await user.click(within(unknown).getByRole("button", { name: /Try again/ }));
+    await waitFor(() => expect(screen.queryByText("A very quiet sneeze")).toBeNull());
+    const gone = await rowWith("A loaf for people with no time");
+    expect(gone.textContent).toContain("Trying again will not help.");
+    await user.click(within(gone).getByRole("button", { name: /Dismiss/ }));
+    await waitFor(() => expect(screen.queryByText("A loaf for people with no time")).toBeNull());
+    expect((await rowWith("Tuning a flea-market plane")).querySelector("button")).toBeNull();
+  });
+
+  it("makes one notice of six failures with one cause, and fixes them together", async () => {
+    const { user, requests } = openApp("/", "stale");
+    await user.click(await screen.findByRole("button", { name: "Update and retry 6" }));
+    await waitFor(() => expect(screen.queryByText(/yt-dlp needs an update/)).toBeNull(), { timeout: 4000 });
+    expect(requests.filter((request) => request.endsWith("/retry"))).toHaveLength(6);
+  });
+
+  it("says so when the server fails", async () => {
+    openApp("/", "broken");
+    expect((await screen.findAllByText("dlish could not read its database.")).length).toBeGreaterThan(0);
+  });
+});
+
+describe("live updates", () => {
+  it("moves a download along, and announces only its end", async () => {
+    const { world } = openApp("/");
+    expect(await screen.findByText("62%")).toBeDefined();
+    act(() => world.tick());
+    expect(await screen.findByText("63%")).toBeDefined();
+    const log = screen.getByRole("log");
+    const before = log.textContent;
+    act(() => world.tick());
+    expect(log.textContent).toBe(before);
+    act(() => {
+      for (let step = 0; step < 28; step++) world.tick();
+    });
+    // The next download starts in the same moment, and must not hide this.
+    await waitFor(() => expect(within(log).getByText("Dovetails by hand, no jig has arrived")).toBeDefined());
+  });
+
+  it("connects again after being refused, and says so meanwhile", async () => {
+    openApp("/");
+    await screen.findByText("Downloading now");
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      FakeEventSource.all[0]?.refuse();
+      expect(screen.getByText("Reconnecting")).toBeDefined();
+      await act(() => vi.advanceTimersByTimeAsync(1100));
+      expect(FakeEventSource.all).toHaveLength(2);
+      await waitFor(() => expect(screen.queryByText("Reconnecting")).toBeNull());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("rules", () => {
+  const verdicts = async () => {
+    const region = await screen.findByRole("region", { name: "Rules" });
+    // The first list holds the rules. The folders under "Lands at" are a list too.
+    return [...(within(region).getAllByRole("list")[0]?.children ?? [])].map((row) => row.textContent ?? "");
+  };
+
+  it("tests a recent video at once and shows what every rule says", async () => {
+    openApp("/libraries");
+    await waitFor(async () =>
+      expect((await verdicts())[1]).toContain("Fits: the channel is Night Bus Sessions"),
+    );
+    const rows = await verdicts();
+    expect(rows[0]).toContain("No. The channel is Night Bus Sessions.");
+    expect(rows[2]).toContain("Not reached.");
+    expect(rows[4]).toContain("Everything else");
+  });
+
+  it("moves a rule, keeps the focus on it, and tests again without another lookup", async () => {
+    const { user, requests } = openApp("/libraries");
+    await waitFor(async () => expect((await verdicts())[1]).toContain("Fits"));
+    await user.click(screen.getByRole("button", { name: "Move rule 2 up" }));
+    await waitFor(async () =>
+      expect((await verdicts())[0]).toContain("Fits: the channel is Night Bus Sessions"),
+    );
+    await waitFor(async () => expect((await verdicts())[1]).toContain("Not reached."));
+    // It is first now, so only the way down is left.
+    expect(document.activeElement?.getAttribute("aria-label")).toBe("Move rule 1 down");
+    expect(requests.filter((request) => request.endsWith("/lookup"))).toHaveLength(1);
+  });
+
+  it("puts the rules back when the server refuses the new order", async () => {
+    const { user, world } = openApp("/libraries");
+    await waitFor(async () => expect((await verdicts())[1]).toContain("Fits"));
+    await world.handle(new Request("http://mock/api/v1/rules/4", { method: "DELETE" }));
+    await user.click(screen.getByRole("button", { name: "Move rule 2 up" }));
+    expect(await screen.findByText(/The rules changed somewhere else/)).toBeDefined();
+    await waitFor(async () => expect(await verdicts()).toHaveLength(4));
+    expect((await verdicts())[0]).toContain("Otter & Bean");
+  });
+
+  it("writes a new rule from typed names and from the tested video", async () => {
+    const { user } = openApp("/libraries");
+    await waitFor(async () => expect((await verdicts())[1]).toContain("Fits"));
+    await user.click(screen.getByRole("button", { name: "Add a rule" }));
+    const form = screen.getByRole("form", { name: "New rule" });
+    await user.click(within(form).getByRole("button", { name: "Save rule" }));
+    expect(within(form).getByRole("alert").textContent).toContain("Fill in");
+    await user.click(within(form).getByRole("button", { name: "Add Night Bus Sessions" }));
+    await user.type(within(form).getByLabelText("Or another"), "Salt, Fat & Co");
+    await user.click(within(form).getByRole("button", { name: "Add “and”" }));
+    await user.selectOptions(
+      within(form).getAllByLabelText("What to look at")[1] as HTMLElement,
+      "it is shorter than",
+    );
+    await user.type(within(form).getByLabelText("Length in minutes"), "3");
+    await user.selectOptions(within(form).getByLabelText("Library"), "Live");
+    await user.click(within(form).getByRole("button", { name: "Save rule" }));
+    await waitFor(async () =>
+      expect((await verdicts())[4]).toContain(
+        "If the channel is Night Bus Sessions or Salt, Fat & Co and it is shorter than 3 min",
+      ),
+    );
+  });
+
+  it("edits and deletes a rule", async () => {
+    const { user } = openApp("/libraries");
+    await user.click(await screen.findByRole("button", { name: "Edit rule 1" }));
+    await user.click(screen.getByRole("button", { name: "Remove Kettle Physics" }));
+    await user.click(screen.getByRole("button", { name: "Save rule" }));
+    await waitFor(async () => expect((await verdicts())[0]).toMatch(/^1If the channel is Otter & BeanKids/));
+    await user.click(screen.getByRole("button", { name: "Edit rule 1" }));
+    await user.click(screen.getByRole("button", { name: "Delete rule" }));
+    await waitFor(async () => expect(await verdicts()).toHaveLength(4));
+  });
+});
+
+describe("the rest", () => {
+  it("opens a video as a sheet over the page", async () => {
+    const { user, router } = openApp("/");
+    await user.click(
+      (await screen.findAllByRole("link", { name: "Soup from the back of the fridge" }))[0] as HTMLElement,
+    );
+    const sheet = await screen.findByRole("dialog", { name: "Soup from the back of the fridge" });
+    expect(await within(sheet).findByText(/\/media\/channels\/Low Boil Kitchen.*\.mkv$/)).toBeDefined();
+    await user.click(within(sheet).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(router.state.location.pathname).toBe("/");
+  });
+
+  it("shows why the last library cannot go, and changes nothing", async () => {
+    const { user } = openApp("/libraries");
+    const form = await screen.findByRole("form", { name: "Kids", hidden: true });
+    await user.click(within(form).getByRole("button", { name: /Remove library/, hidden: true }));
+    expect((await within(form).findByRole("alert", { hidden: true })).textContent).toContain(
+      "A rule still files videos here",
+    );
+  });
+
+  it("saves a setting without losing the others", async () => {
+    const { user, world } = openApp("/settings");
+    await user.selectOptions(await screen.findByLabelText("At the same time"), "5 downloads");
+    await user.click(screen.getByRole("checkbox", { name: /Update by itself/ }));
+    await user.type(screen.getByLabelText(/Private networks/), "192.168.1.20/32");
+    await user.click(screen.getByRole("button", { name: "Save networks" }));
+    await waitFor(async () => {
+      const answer = await world.handle(new Request("http://mock/api/v1/settings"));
+      expect(((await answer.json()) as { data: unknown }).data).toEqual({
+        ytdlp_channel: "nightly",
+        auto_update: false,
+        max_downloads: 5,
+        allowed_lan: ["192.168.1.20/32"],
+      });
+    });
+  });
+});
