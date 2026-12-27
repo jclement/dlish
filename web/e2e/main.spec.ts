@@ -52,6 +52,26 @@ test("the sheet closes with Escape and gives the focus back", async ({ page }) =
   await expect(link).toBeFocused();
 });
 
+test("a video plays, seeks by keyboard, shows captions and goes on where it was", async ({ page }) => {
+  const at = () => page.evaluate(() => document.querySelector("video")?.currentTime ?? -1);
+  await page.goto("/watch?mock=normal");
+  await page.getByRole("link", { name: /Go on watching/ }).click();
+  await expect(page.getByRole("region", { name: "Player" })).toBeVisible();
+  await expect.poll(at).toBeGreaterThan(12); // where the mock says it was left
+  await page.keyboard.press("l");
+  await expect.poll(at).toBeGreaterThan(22);
+  await page.keyboard.press("c");
+  await expect
+    .poll(() => page.evaluate(() => document.querySelector("video")?.textTracks[0]?.activeCues?.length))
+    .toBe(1);
+  await page.keyboard.press("k");
+  expect(await page.evaluate(() => document.querySelector("video")?.paused)).toBe(true);
+  const left = await at();
+  await page.reload();
+  await expect(page.getByRole("region", { name: "Player" })).toBeVisible();
+  await expect.poll(at).toBeGreaterThan(Math.min(left, 12) - 1);
+});
+
 const SCREENS: Record<string, string> = {
   home: "/?mock=normal",
   failures: "/?mock=failures",
@@ -63,6 +83,10 @@ const SCREENS: Record<string, string> = {
   "not a video": add("https://intranet.example/q3?fail=unsupported"),
   cookies: "/cookies?mock=normal&site=youtube.com",
   videos: "/videos?mock=normal",
+  watch: "/watch?mock=normal",
+  "nothing to watch": "/watch?mock=empty",
+  show: "/watch/show?mock=normal&library=1&key=youtube:channel:UC-otterbean",
+  playing: "/watch/101?mock=normal",
   libraries: "/libraries?mock=normal",
   settings: "/settings?mock=normal",
   sheet: "/?mock=normal&item=102",

@@ -69,3 +69,13 @@ export async function requestPage<T>(path: string): Promise<Page<T>> {
 export async function putText<T>(path: string, text: string): Promise<T> {
   return ((await send("PUT", path, text, "text/plain")) as { data: T } | null)?.data as T;
 }
+
+/** Tells the server something without caring for the answer. It arrives even if the page is closing. */
+export async function tell(method: Method, path: string, body?: unknown): Promise<void> {
+  await fetch(BASE + path, {
+    method,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    headers: { "Content-Type": "application/json" },
+    keepalive: true,
+  }).catch(() => {});
+}

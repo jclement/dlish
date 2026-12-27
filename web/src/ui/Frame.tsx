@@ -27,6 +27,12 @@ export function Logo() {
 const NAVIGATION = [
   { to: "/", name: "Home", icon: <path d="M3 10l7-6 7 6v7H3z" />, also: ["/add", "/videos", "/cookies"] },
   {
+    to: "/watch",
+    name: "Watch",
+    icon: <path d="M2 4h16v12H2zM8 7.500v5l4.500-2.500z" />,
+    also: [] as string[],
+  },
+  {
     to: "/libraries",
     name: "Libraries",
     icon: <path d="M3 4h8v4H3zM3 12h14v4H3zM14 4l3 2-3 2" />,
@@ -122,7 +128,8 @@ export function Frame({ children }: { children: ReactNode }) {
             className="fixed inset-x-0 bottom-0 z-10 flex h-[calc(60px+env(safe-area-inset-bottom))] border-t border-line bg-bg pb-[env(safe-area-inset-bottom)] md:static md:h-full md:gap-1 md:border-0 md:pb-0"
           >
             {NAVIGATION.map(({ to, name, icon, also }) => {
-              const isHere = path === to || (also as readonly string[]).includes(path);
+              const isBelow = to !== "/" && path.startsWith(`${to}/`);
+              const isHere = path === to || isBelow || (also as readonly string[]).includes(path);
               return (
                 <Link
                   key={to}

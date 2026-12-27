@@ -18,6 +18,9 @@ import { ItemSheet } from "./screens/ItemSheet";
 import { Libraries } from "./screens/libraries/Libraries";
 import { Settings } from "./screens/Settings";
 import { Videos } from "./screens/Videos";
+import { Playing } from "./screens/watch/Playing";
+import { ShowPage } from "./screens/watch/Show";
+import { SORTS, Watch } from "./screens/watch/Watch";
 import { Frame } from "./ui/Frame";
 import { Messages } from "./ui/messages";
 import { LoadError, Loading, useTitle } from "./ui/parts";
@@ -141,10 +144,55 @@ const settingsRoute = createRoute({
   component: Settings,
 });
 
+const watchRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/watch",
+  validateSearch: (search: Search): { library?: number; unwatched?: boolean; sort?: string } => ({
+    library: id(search.library),
+    unwatched: search.unwatched === true || undefined,
+    sort: SORTS.some(([sort]) => sort && sort === search.sort) ? text(search.sort) : undefined,
+  }),
+  component: function WatchRoute() {
+    const { library, unwatched, sort } = watchRoute.useSearch();
+    return <Watch search={{ library, unwatched, sort }} />;
+  },
+});
+
+const showRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/watch/show",
+  // A show's key comes from its site and may hold anything, so it is not part of the path.
+  validateSearch: (search: Search): { library?: number; key?: string } => ({
+    library: id(search.library),
+    key: text(search.key),
+  }),
+  component: function ShowRoute() {
+    const { library, key } = showRoute.useSearch();
+    return library && key ? <ShowPage library={library} showKey={key} /> : <NotFound />;
+  },
+});
+
+const playingRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/watch/$id",
+  /** Where to begin, in seconds, for a link to a moment. */
+  validateSearch: (search: Search): { t?: number } => ({
+    t: Number(search.t) >= 0 ? Number(search.t) : undefined,
+  }),
+  component: function PlayingRoute() {
+    const { id: item } = playingRoute.useParams();
+    const { t } = playingRoute.useSearch();
+    return id(Number(item)) ? <Playing id={Number(item)} at={t} /> : <NotFound />;
+  },
+});
+
 const routeTree = rootRoute.addChildren([
   homeRoute,
   addRoute,
   videosRoute,
+  watchRoute,
+  showRoute,
+  playingRoute,
   librariesRoute,
   cookiesRoute,
   settingsRoute,

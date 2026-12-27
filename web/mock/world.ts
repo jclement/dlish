@@ -36,6 +36,7 @@ import {
 } from "./data.ts";
 import { DRAWINGS, type Drawing } from "./drawings.ts";
 import { decide, destinationOf, type Subject } from "./routing.ts";
+import { Watching } from "./watch.ts";
 
 export const SCENARIOS = {
   normal: "Two downloads, two videos that need someone",
@@ -87,6 +88,9 @@ interface Found {
 export class World {
   private readonly items = new Map<number, Item>();
   private readonly lookups = new Map<string, Found>();
+  private readonly watching = new Watching(() =>
+    [...this.items.values()].filter((item) => item.state === "have"),
+  );
   private readonly listeners = new Set<(event: Event) => void>();
   private libraries: Library[];
   private rules: Rule[];
@@ -119,6 +123,7 @@ export class World {
     if (scenario === "first-run") this.username = undefined;
     if (scenario === "first-run" || scenario === "signed-out") this.signedIn = false;
     if (!isNew) this.fill();
+    this.watching.begin();
     this.refreshHealth();
   }
 
@@ -455,6 +460,22 @@ export class World {
         const found = this.lookups.get(segment) ?? fail(notFound("lookup"));
         return { data: this.answer(segment, found, (await body<{ library_id: number }>()).library_id) };
       }
+      case "GET /watch":
+        return { data: this.watching.front() };
+      case "GET /watch/cards":
+        return this.watching.cards(query);
+      case "PUT /watch/watched":
+        return { data: this.watching.setWatched(await body()) };
+      case "GET /shows":
+        return { data: this.watching.show(query) ?? fail(notFound("show")) };
+      case "GET /items/#/playback": {
+        const item = this.items.get(id);
+        if (item?.state !== "have")
+          throw new Failure(404, "NOT_FOUND", "This video is not on disk, so it cannot be played.");
+        return { data: this.watching.playback(item) };
+      }
+      case "PUT /items/#/progress":
+        return { data: this.watching.report(id, await body()) };
       case "GET /cookies":
         return { data: this.cookies };
       case "POST /ytdlp/update":
@@ -471,6 +492,7 @@ export class World {
         for (const library of this.libraries) library.is_default = library.id === id;
         return { data: this.libraries };
     }
+    if (/^\/items\/\d+\/captions\//.test(path)) return this.watching.captions();
     if (path.startsWith("/cookies/"))
       return this.changeCookies(method, decodeURIComponent(segment), await request.text());
     return this.crud(method, path.split("/")[1] ?? "", id, request);
