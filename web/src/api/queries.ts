@@ -13,6 +13,7 @@ import type {
   Session,
   Settings,
   Status,
+  Subscription,
 } from "./gen/api";
 import { withMissedItems } from "./home";
 
@@ -29,6 +30,8 @@ export const keys = {
   profiles: ["profiles"],
   settings: ["settings"],
   cookies: ["cookies"],
+  subscriptions: ["subscriptions"],
+  subscription: (id: number) => ["subscriptions", id],
 } as const;
 
 /** Makes the cache. Events keep it fresh, so nothing is refetched on a timer or on focus. */
@@ -77,6 +80,14 @@ export const useCookies = () =>
   useQuery({ queryKey: keys.cookies, queryFn: () => request<Cookies[]>("GET", "/cookies") });
 export const useItem = (id: number) =>
   useQuery({ queryKey: keys.item(id), queryFn: () => request<Item>("GET", `/items/${id}`) });
+
+export const useSubscriptions = () =>
+  useQuery({ queryKey: keys.subscriptions, queryFn: () => request<Subscription[]>("GET", "/subscriptions") });
+export const useSubscription = (id: number) =>
+  useQuery({
+    queryKey: keys.subscription(id),
+    queryFn: () => request<Subscription>("GET", `/subscriptions/${id}`),
+  });
 
 export interface ItemSearch {
   q?: string;

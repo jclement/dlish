@@ -27,6 +27,12 @@ export function Logo() {
 const NAVIGATION = [
   { to: "/", name: "Home", icon: <path d="M3 10l7-6 7 6v7H3z" />, also: ["/add", "/videos", "/cookies"] },
   {
+    to: "/subscriptions",
+    name: "Subscriptions",
+    icon: <path d="M3 5h14v8H3zM6 16h8M10 7v4M8 9h4" />,
+    also: [] as string[],
+  },
+  {
     to: "/libraries",
     name: "Libraries",
     icon: <path d="M3 4h8v4H3zM3 12h14v4H3zM14 4l3 2-3 2" />,

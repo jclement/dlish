@@ -78,7 +78,12 @@ function Lists({ home }: { home: HomeData }) {
       {noSpace.length > 0 && <DiskFull items={noSpace} status={status} />}
       {outdated.length > 0 && <Outdated items={outdated} status={status} />}
       {needsYou.length > 0 && <NeedsYou items={needsYou} />}
-      <Queue downloading={home.downloading} queued={queued} isPaused={status?.paused ?? false} />
+      <Queue
+        downloading={home.downloading}
+        queued={queued}
+        queuedCount={home.queued_count}
+        isPaused={status?.paused ?? false}
+      />
       {later.length > 0 && (
         <Section title="Trying again later" aside={<span className="text-mute">Nothing for you to do</span>}>
           <ul>
@@ -223,16 +228,19 @@ function PauseButton({ isPaused }: { isPaused: boolean }) {
 function Queue({
   downloading,
   queued,
+  queuedCount,
   isPaused,
 }: {
   downloading: Item[];
   queued: Item[];
+  /** All that wait, of which `queued` is the start. */
+  queuedCount: number;
   isPaused: boolean;
 }) {
   // Pausing puts running downloads back in the queue. Those already begun stay in view.
   const begun = isPaused ? [...downloading, ...queued.filter((item) => item.job?.progress)] : downloading;
   const [lead, ...others] = begun;
-  const waiting = queued.length + downloading.length - begun.length;
+  const waiting = Math.max(queuedCount, queued.length) + downloading.length - begun.length;
   if (!lead && !waiting && !isPaused) return null;
   const queueLink = waiting > 0 && (
     <p>

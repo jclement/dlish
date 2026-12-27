@@ -52,6 +52,17 @@ test("the sheet closes with Escape and gives the focus back", async ({ page }) =
   await expect(link).toBeFocused();
 });
 
+test("a channel is subscribed to with the keyboard alone", async ({ page }) => {
+  await page.goto(add("https://www.youtube.com/playlist?list=PLMOCK"));
+  // The button has the focus as soon as the preview is there.
+  const subscribe = page.getByRole("button", { name: /^Subscribe and download \d+$/ });
+  await expect(subscribe).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("heading", { name: "River stories" })).toBeVisible();
+  await page.getByRole("button", { name: "Pause" }).press("Enter");
+  await expect(page.getByRole("button", { name: "Resume" })).toBeVisible();
+});
+
 const SCREENS: Record<string, string> = {
   home: "/?mock=normal",
   failures: "/?mock=failures",
@@ -60,6 +71,10 @@ const SCREENS: Record<string, string> = {
   empty: "/?mock=empty",
   add: add(DEPOT),
   playlist: add("https://www.youtube.com/playlist?list=PLMOCK"),
+  channel: add("https://www.youtube.com/@MOCK"),
+  subscriptions: "/subscriptions?mock=normal",
+  "one subscription": "/subscriptions?mock=normal&show=1",
+  "no subscriptions": "/subscriptions?mock=empty",
   "not a video": add("https://intranet.example/q3?fail=unsupported"),
   cookies: "/cookies?mock=normal&site=youtube.com",
   videos: "/videos?mock=normal",

@@ -81,11 +81,46 @@ describe("adding", () => {
     expect(screen.queryByRole("button", { name: "Download" })).toBeNull();
   });
 
-  it("previews a playlist and says plainly that lists come next", async () => {
-    openApp(add("https://www.youtube.com/playlist?list=PLMOCK"));
-    expect(await screen.findByText("dlish cannot download a whole playlist yet")).toBeDefined();
-    expect(screen.getByText("26 videos")).toBeDefined();
-    expect(screen.queryByRole("button", { name: /^Download/ })).toBeNull();
+  it("subscribes to a playlist, with the count on the button", async () => {
+    const { user, router } = openApp(add("https://www.youtube.com/playlist?list=PLMOCK"));
+    // 26 are listed. Two are here, and three wait or run.
+    const button = await screen.findByRole("button", { name: /^Subscribe and download \d+$/ });
+    expect(button.textContent).toBe("Subscribe and download 21");
+    expect(screen.getByText(/You have 2 already\. 3 already in the queue\./)).toBeDefined();
+    await user.click(screen.getByRole("radio", { name: "Concerts" }));
+    expect(await screen.findByText("Your choice, for all of its videos.")).toBeDefined();
+    await user.click(button);
+    expect(await screen.findByRole("heading", { name: "River stories" })).toBeDefined();
+    expect(router.state.location.pathname).toBe("/subscriptions");
+    expect((screen.getByLabelText("Library for new videos") as HTMLSelectElement).value).toBe("2");
+  });
+
+  it("downloads only the ticked videos of a list, once", async () => {
+    const { user, router, requests } = openApp(add("https://www.youtube.com/playlist?list=PLMOCK"));
+    await user.click(await screen.findByRole("radio", { name: /^Download once/ }));
+    await user.click(screen.getByRole("radio", { name: "The ones I tick below" }));
+    const button = await screen.findByRole("button", { name: "Download" });
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(true));
+    const have = screen.getByRole("checkbox", { name: /^Bean learns to wave ?You have this/ });
+    expect((have as HTMLInputElement).disabled).toBe(true);
+    await user.click(screen.getByRole("checkbox", { name: /^Bean learns to wave \(part 2\)/ }));
+    await user.click(screen.getByRole("button", { name: "Show more" }));
+    await waitFor(() => expect(screen.getAllByRole("checkbox")).toHaveLength(26));
+    await user.click(await screen.findByRole("button", { name: "Download 1" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/"));
+    expect(requests.filter((sent) => sent.includes("/shows"))).toHaveLength(1);
+  });
+
+  it("offers only new videos when subscribing to a channel", async () => {
+    const { user } = openApp(add("https://www.youtube.com/@kettle"), "empty");
+    expect(await screen.findByText(/Nothing downloads today/)).toBeDefined();
+    expect(screen.getByRole("button", { name: "Subscribe" })).toBeDefined();
+    await user.click(screen.getByRole("radio", { name: /^Download once/ }));
+    expect(await screen.findByRole("button", { name: "Download 10" })).toBeDefined();
+    const amount = screen.getByLabelText("How many of the newest");
+    await user.clear(amount);
+    await user.type(amount, "3");
+    expect(await screen.findByRole("button", { name: "Download 3" })).toBeDefined();
   });
 
   it("explains a refused link, with yt-dlp's words folded away", async () => {
@@ -263,6 +298,26 @@ describe("rules", () => {
     await user.click(screen.getByRole("button", { name: "Edit rule 1" }));
     await user.click(screen.getByRole("button", { name: "Delete rule" }));
     await waitFor(async () => expect(await verdicts()).toHaveLength(4));
+  });
+});
+
+describe("subscriptions", () => {
+  it("pauses, checks and ends one, and says why a check failed", async () => {
+    const { user } = openApp("/subscriptions");
+    await user.click(await screen.findByRole("link", { name: /Kettle Physics/ }));
+    expect(await screen.findByText("The last check failed.")).toBeDefined();
+    await user.click(screen.getByRole("button", { name: "Check now" }));
+    await waitFor(() => expect(screen.queryByText("The last check failed.")).toBeNull());
+    await user.click(screen.getByRole("button", { name: "Pause" }));
+    expect(await screen.findByRole("button", { name: "Resume" })).toBeDefined();
+    await user.click(screen.getByRole("button", { name: "Unsubscribe (keeps the files)" }));
+    await waitFor(() => expect(screen.queryByRole("link", { name: /Kettle Physics/ })).toBeNull());
+    expect(screen.getByRole("link", { name: /Otter & Bean/ })).toBeDefined();
+  });
+
+  it("says how to get the first one", async () => {
+    openApp("/subscriptions", "empty");
+    expect(await screen.findByText("You have no subscriptions yet")).toBeDefined();
   });
 });
 

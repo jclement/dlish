@@ -2,8 +2,10 @@
 // journal at the end.
 import type { Home, Item } from "./gen/api";
 
+type List = "needs_you" | "downloading" | "waiting" | "arrived";
+
 /** The list on Home an item belongs to, or undefined when Home does not show it. */
-export function placeOf(item: Item): keyof Home | undefined {
+export function placeOf(item: Item): List | undefined {
   switch (item.job?.state) {
     case "needs_user":
       return "needs_you";
@@ -19,7 +21,7 @@ export function placeOf(item: Item): keyof Home | undefined {
 /** Returns Home with the item's new state in the right list. It keeps its place unless it moved. */
 export function placeItem(home: Home, item: Item): Home {
   const target = placeOf(item);
-  const next = { ...home };
+  const next = { ...home, queued_count: countQueued(home, item) };
   for (const list of ["needs_you", "downloading", "waiting", "arrived"] as const) {
     const at = home[list].findIndex((known) => known.id === item.id);
     if (list !== target) {
@@ -33,6 +35,24 @@ export function placeItem(home: Home, item: Item): Home {
   }
   return next;
 }
+
+const isQueued = (item: Item) => item.job?.state === "queued";
+
+/** Home lists only the first of a long queue, so an unknown item that starts was one of the rest. */
+function countQueued(home: Home, item: Item): number {
+  const listed = home.waiting.filter(isQueued);
+  const known = [home.needs_you, home.downloading, home.waiting, home.arrived]
+    .flat()
+    .find((candidate) => candidate.id === item.id);
+  const wasQueued = known ? isQueued(known) : !isQueued(item) && home.queued_count > listed.length;
+  return home.queued_count + Number(isQueued(item)) - Number(wasQueued);
+}
+
+const FEW = 10;
+
+/** True when the queue is longer than what is left of the part that Home loaded. */
+export const isRunningLow = (home: Home) =>
+  home.waiting.filter(isQueued).length < Math.min(FEW, home.queued_count);
 
 // ---- Updates that overtake a load ----
 

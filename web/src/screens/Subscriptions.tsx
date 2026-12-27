@@ -1,0 +1,253 @@
+// Subscriptions: every channel and playlist dlish keeps checking, and one of them in full. Side by
+// side on a wide screen, and one after the other on a phone.
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { Link, useNavigate } from "@tanstack/react-router";
+import { request } from "../api/client";
+import type { Subscription, SubscriptionChange } from "../api/gen/api";
+import { keys, useLibraries, useSubscription, useSubscriptions } from "../api/queries";
+import { ago, bytes, count } from "../lib/format";
+import { toast, toastError } from "../ui/messages";
+import { LoadError, Loading, Tape, Thumb, useTitle } from "../ui/parts";
+import { VideoRow } from "../ui/video";
+import { QualityOptions } from "./addParts";
+
+export function Subscriptions({ show }: { show: number | undefined }) {
+  const list = useSubscriptions();
+  useTitle("Subscriptions");
+  if (list.isPending || list.isError || !list.data.length) {
+    return (
+      <div className="wrap">
+        <h1 className="pt-7.5">Subscriptions</h1>
+        {list.isPending ? (
+          <Loading />
+        ) : list.isError ? (
+          <LoadError error={list.error} retry={list.refetch} />
+        ) : (
+          <Empty />
+        )}
+      </div>
+    );
+  }
+  // A wide screen has room for one beside the list, so it opens the first.
+  const open = show ?? list.data[0]?.id;
+  return (
+    <div className="wrap grid items-start gap-x-12 pt-7.5 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
+      <div className={show ? "hidden md:block" : ""}>
+        <h1>Subscriptions</h1>
+        <ul className="mt-4 border-b border-line">
+          {list.data.map((subscription) => (
+            <Row key={subscription.id} subscription={subscription} isOpen={subscription.id === open} />
+          ))}
+        </ul>
+        <p className="mt-4 text-mute">
+          To add one, paste the link of a channel or playlist on <Link to="/">Home</Link>.
+        </p>
+      </div>
+      <div className={show ? "" : "hidden md:block"}>
+        <Link to="/subscriptions" className="flex min-h-11 items-center md:hidden">
+          Back to all subscriptions
+        </Link>
+        {open && <Details key={open} id={open} />}
+      </div>
+    </div>
+  );
+}
+
+function Empty() {
+  return (
+    <div className="mt-4 max-w-[62ch]">
+      <h2>You have no subscriptions yet</h2>
+      <p className="mt-2">
+        Paste the link of a channel or playlist on <Link to="/">Home</Link> and choose Subscribe. dlish then
+        checks it for new videos and files them.
+      </p>
+    </div>
+  );
+}
+
+// ---- The list ----
+
+function State({ subscription }: { subscription: Subscription }) {
+  const { problem, paused, checking, new_count: fresh, waiting_count: waiting } = subscription;
+  if (paused) return <b>Paused</b>;
+  if (problem) return <b className="problem problem-mark">Needs a look</b>;
+  if (checking) return <span>Checking now</span>;
+  if (fresh) return <b>{fresh.toLocaleString("en")} new today</b>;
+  if (waiting) return <span className="text-mute">{waiting.toLocaleString("en")} waiting</span>;
+  return <span className="text-mute">{count(subscription.item_count, "video")}</span>;
+}
+
+function Row({ subscription, isOpen }: { subscription: Subscription; isOpen: boolean }) {
+  return (
+    <li className="border-t border-line">
+      <Link
+        to="/subscriptions"
+        search={{ show: subscription.id }}
+        resetScroll={false}
+        aria-current={isOpen ? "true" : undefined}
+        className={`grid grid-cols-[96px_1fr] items-center gap-3.5 py-3 no-underline hover:underline ${isOpen ? "md:bg-panel" : ""}`}
+      >
+        <Thumb src={subscription.latest[0]?.media.thumbnail} isGrey={subscription.paused} />
+        <span>
+          <span className="block font-[650]">{subscription.title}</span>
+          <span className="mt-1 flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[13px]">
+            <State subscription={subscription} />
+            <Tape id={subscription.library_id} plain />
+          </span>
+        </span>
+      </Link>
+    </li>
+  );
+}
+
+// ---- One subscription ----
+
+function Details({ id }: { id: number }) {
+  const { data: subscription, error, isPending, refetch } = useSubscription(id);
+  if (isPending) return <Loading />;
+  if (error) return <LoadError error={error} retry={refetch} />;
+  const { latest, item_count: items, waiting_count: waiting, checked_at: checked } = subscription;
+  return (
+    <article>
+      <h2 className="text-[26px]">{subscription.title}</h2>
+      <p className="mt-1.5 flex flex-wrap gap-x-3.5 text-mute">
+        <span>{subscription.source === "channel" ? "Channel" : "Playlist"}</span>
+        <a href={subscription.url} target="_blank" rel="noreferrer">
+          Open on {subscription.site}
+        </a>
+      </p>
+      <Settings subscription={subscription} />
+      <p className="mt-4">
+        {count(items, "video")}, {bytes(subscription.size_bytes)}.{" "}
+        {waiting > 0 && `${waiting.toLocaleString("en")} waiting to download. `}
+        {subscription.paused
+          ? "Paused, so new videos are not looked for."
+          : subscription.checking
+            ? "Checking now."
+            : checked && `Checked ${ago(checked)}.`}
+      </p>
+      {subscription.problem && !subscription.paused && (
+        <p className="mt-2">
+          <span className="problem problem-mark">The last check failed.</span> {subscription.problem} dlish
+          tries again by itself. Your videos are safe.
+        </p>
+      )}
+      <Actions subscription={subscription} />
+      <h3 className="mt-7 mb-3">Latest videos</h3>
+      {latest.length ? (
+        <ul className="grid gap-4">
+          {latest.map((item) => (
+            <li key={item.id}>
+              <VideoRow item={item} isGrey={item.state !== "have"} />
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="text-mute">Nothing yet. New videos appear here once they are published.</p>
+      )}
+    </article>
+  );
+}
+
+/** Saves a change and puts the answer on screen. */
+function useSave(subscription: Subscription) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (part: Partial<SubscriptionChange>) =>
+      request<Subscription>("PUT", `/subscriptions/${subscription.id}`, {
+        library_id: subscription.library_id,
+        profile_id: subscription.profile_id,
+        paused: subscription.paused,
+        ...part,
+      }),
+    onSuccess: (saved) => client.setQueryData(keys.subscription(saved.id), saved),
+    onError: toastError,
+    onSettled: () => client.invalidateQueries({ queryKey: keys.subscriptions }),
+  });
+}
+
+function Settings({ subscription }: { subscription: Subscription }) {
+  const { data: libraries = [] } = useLibraries();
+  const save = useSave(subscription);
+  const often = subscription.every_hours === 1 ? "every hour" : `every ${subscription.every_hours} hours`;
+  return (
+    <div className="mt-4 border-y border-line py-4">
+      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-2">
+        <span>Check {often} and file new videos in</span>
+        <select
+          aria-label="Library for new videos"
+          className="field w-auto max-w-full"
+          value={subscription.library_id}
+          disabled={save.isPending}
+          onChange={(event) => save.mutate({ library_id: Number(event.target.value) })}
+        >
+          {!subscription.library_id && <option value={0}>Choose a library</option>}
+          {libraries.map((library) => (
+            <option key={library.id} value={library.id}>
+              {library.name}
+            </option>
+          ))}
+        </select>
+        <span>at</span>
+        <select
+          aria-label="Quality of new videos"
+          className="field w-auto max-w-full"
+          value={subscription.profile_id}
+          disabled={save.isPending || !subscription.library_id}
+          onChange={(event) => save.mutate({ profile_id: Number(event.target.value) })}
+        >
+          <QualityOptions libraryID={subscription.library_id} />
+        </select>
+      </div>
+      <p className="mt-2 text-[13px] text-mute">Videos that are already filed stay where they are.</p>
+    </div>
+  );
+}
+
+function Actions({ subscription }: { subscription: Subscription }) {
+  const { id, title, paused, checking } = subscription;
+  const client = useQueryClient();
+  const navigate = useNavigate();
+  const save = useSave(subscription);
+  const check = useMutation({
+    mutationFn: () => request<Subscription>("POST", `/subscriptions/${id}/check`),
+    onSuccess: () => toast(`Checking ${title} for new videos.`),
+    onError: toastError,
+    onSettled: () => client.invalidateQueries({ queryKey: keys.subscriptions }),
+  });
+  const end = useMutation({
+    mutationFn: () => request("DELETE", `/subscriptions/${id}`),
+    onSuccess: async () => {
+      toast(`Unsubscribed from ${title}. Its videos stay.`);
+      await navigate({ to: "/subscriptions" });
+      client.removeQueries({ queryKey: keys.subscription(id) });
+      client.invalidateQueries({ queryKey: keys.subscriptions });
+    },
+    onError: toastError,
+  });
+  return (
+    <div className="mt-4 flex flex-wrap gap-2">
+      {!paused && (
+        <button
+          type="button"
+          className="btn btn-go"
+          disabled={check.isPending || checking}
+          onClick={() => check.mutate()}
+        >
+          {checking ? "Checking" : "Check now"}
+        </button>
+      )}
+      <button
+        type="button"
+        className={`btn ${paused ? "btn-go" : ""}`}
+        disabled={save.isPending}
+        onClick={() => save.mutate({ paused: !paused })}
+      >
+        {paused ? "Resume" : "Pause"}
+      </button>
+      <button type="button" className="btn btn-text" disabled={end.isPending} onClick={() => end.mutate()}>
+        Unsubscribe (keeps the files)
+      </button>
+    </div>
+  );
+}
