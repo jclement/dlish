@@ -45,8 +45,8 @@ func IsBotCheck(err error) bool {
 var diskFull = failure(model.ErrDiskFull, `no space left on device|disk quota exceeded|\berrno (28|122|69)\b`,
 	"The disk is full.")
 
-// notAllowed is ffmpeg refusing a protocol that guardArgs leaves out.
-var notAllowed = failure(model.ErrUnsupported, `Protocol '[^']*' not on whitelist`,
+// notAllowed is ffmpeg refusing a protocol or format that guardArgs leaves out.
+var notAllowed = failure(model.ErrUnsupported, `(Protocol '[^']*'|Format) not on whitelist`,
 	"Only ffmpeg can download this video, by connecting in a way that dlish does not allow, to protect your network.")
 
 // failurePatterns is checked from the top, so the specific comes before the general. yt-dlp's exit

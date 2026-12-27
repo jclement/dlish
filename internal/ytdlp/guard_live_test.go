@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -253,6 +254,11 @@ func TestGuardWithoutTheLiveCheck(t *testing.T) {
 		"delegated, http with its own proxy": local(func(l *lan) map[string]string {
 			return delegatedThen(fmt.Sprintf("#EXTM3U\n"+variantLine, 1000, "64x64", "http,,http_proxy,"+l.at("http")+",,://evil.test/a"))
 		}),
+		"delegated, IMF": local(func(l *lan) map[string]string {
+			pages := delegatedThen(imfComposition)
+			pages["/ASSETMAP.xml"] = fmt.Sprintf(imfAssetMap, l.at("tcp"))
+			return pages
+		}),
 		"delegated, crypto around http with its own proxy": local(func(l *lan) map[string]string {
 			return delegatedThen(strings.NewReplacer("AES-256", "AES-128", `"key"`, `"crypto:http,,http_proxy,`+l.at("http")+`,,://evil.test/a"`).Replace(delegatedList))
 		}),
@@ -293,11 +299,53 @@ func TestGuardWithoutTheLiveCheck(t *testing.T) {
 						t.Errorf("it used %s", sign)
 					}
 				}
+				if name == "delegated, IMF" {
+					checkIMFRefused(t, failed.Raw)
+				}
 				if strings.HasSuffix(name, ", SDP") && !strings.Contains(failed.Raw, "not on whitelist") {
 					t.Error("ffmpeg never got as far as refusing, so this proves nothing")
 				}
 			})
 		}
+	}
+}
+
+// An IMF package names its files in ASSETMAP.xml, and ffmpeg opens whatever address is written there.
+const (
+	imfComposition = `<?xml version="1.0" encoding="UTF-8"?>
+<CompositionPlaylist xmlns="http://www.smpte-ra.org/schemas/2067-3/2016" xmlns:cc="http://www.smpte-ra.org/schemas/2067-2/2016" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+<Id>urn:uuid:11111111-1111-4111-8111-111111111111</Id><ContentTitle>x</ContentTitle><EditRate>25 1</EditRate>
+<SegmentList><Segment><Id>urn:uuid:44444444-4444-4444-8444-444444444444</Id><SequenceList><cc:MainImageSequence>
+<Id>urn:uuid:33333333-3333-4333-8333-333333333333</Id><TrackId>urn:uuid:44444444-4444-4444-8444-444444444444</TrackId>
+<ResourceList><Resource xsi:type="TrackFileResourceType"><Id>urn:uuid:33333333-3333-4333-8333-333333333333</Id>
+<EditRate>25 1</EditRate><IntrinsicDuration>50</IntrinsicDuration><EntryPoint>0</EntryPoint><SourceDuration>50</SourceDuration>
+<SourceEncoding>urn:uuid:33333333-3333-4333-8333-333333333333</SourceEncoding>
+<TrackFileId>urn:uuid:22222222-2222-4222-8222-222222222222</TrackFileId></Resource></ResourceList>
+</cc:MainImageSequence></SequenceList></Segment></SegmentList></CompositionPlaylist>`
+	imfAssetMap = `<?xml version="1.0" encoding="UTF-8"?>
+<am:AssetMap xmlns:am="http://www.smpte-ra.org/schemas/429-9/2007/AM"><am:Id>urn:uuid:11111111-1111-4111-8111-111111111111</am:Id>
+<am:VolumeCount>1</am:VolumeCount><am:AssetList><am:Asset><am:Id>urn:uuid:22222222-2222-4222-8222-222222222222</am:Id>
+<am:ChunkList><am:Chunk><am:Path>%s</am:Path></am:Chunk></am:ChunkList></am:Asset></am:AssetList></am:AssetMap>`
+)
+
+// checkIMFRefused makes sure that ffmpeg knew the file for what it is and refused it. An ffmpeg without
+// IMF, such as Homebrew's, proves nothing. Debian's, in the image, has it, so there that is a failure.
+func checkIMFRefused(t *testing.T, said string) {
+	t.Helper()
+	formats, err := exec.CommandContext(t.Context(), "ffmpeg", "-v", "error", "-demuxers").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	knowsIMF := slices.ContainsFunc(strings.Split(string(formats), "\n"), func(line string) bool {
+		return slices.Contains(strings.Fields(line), "imf")
+	})
+	switch {
+	case !knowsIMF && runtime.GOOS == "darwin":
+		t.Log("this ffmpeg has no IMF, so this case proves nothing here")
+	case !knowsIMF:
+		t.Error("this ffmpeg has no IMF, so this case proves nothing")
+	case !strings.Contains(said, "Format not on whitelist"):
+		t.Error("ffmpeg did not refuse the format")
 	}
 }
 

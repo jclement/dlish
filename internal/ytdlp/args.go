@@ -28,7 +28,11 @@ var guardArgs = []string{
 	// tcp is what http runs on. Without this list a page can answer with a session description (SDP), for
 	// which ffmpeg opens sockets to the addresses in it. https is missing because ffmpeg reaches it
 	// through its httpproxy protocol, and a playlist can use that to connect to any address.
-	"--downloader-args", "ffmpeg_i:-protocol_whitelist http,tcp,crypto,data",
+	//
+	// Some formats open the addresses inside them without a check of their own, IMF for one, and tcp has
+	// to be allowed. So the formats are limited too: to HLS, what its segments can be, and the plain files
+	// that clips are cut from. ffmpeg knows mp4 and m4a as mov, and webm as matroska.
+	"--downloader-args", "ffmpeg_i:-protocol_whitelist http,tcp,crypto,data -format_whitelist hls,mpegts,mov,matroska,aac,mp3,ac3,eac3,webvtt",
 	// So yt-dlp must read playlists itself. It gives those labelled "m3u8" to ffmpeg otherwise.
 	"--downloader", "m3u8:native",
 	// Not rtmpdump, which knows no proxy. ffmpeg then refuses, because of the list above.
