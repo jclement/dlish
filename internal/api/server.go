@@ -7,10 +7,12 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/jclement/dlish/internal/playback"
 	"github.com/jclement/dlish/internal/queue"
 	"github.com/jclement/dlish/internal/store"
 	"github.com/jclement/dlish/internal/updater"
@@ -29,7 +31,8 @@ type Config struct {
 		SetAllow(allow []netip.Prefix)
 	}
 	Web       fs.FS  // the built interface, with index.html at its root
-	ConfigDir string // for cookies and the export
+	ConfigDir string // for cookies, the export and converted video
+	Player    playback.Tools
 	Version   string
 	// SuppressAuth signs everyone in. For development, and only on a loopback address.
 	SuppressAuth bool
@@ -42,6 +45,7 @@ type Server struct {
 	lookups    *lookups
 	logins     *loginLimit
 	thumbnails *thumbnails
+	player     *player
 	origins    *http.CrossOriginProtection
 	export     exporter
 }
@@ -52,9 +56,13 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	player, err := newPlayer(cfg.Player, filepath.Join(cfg.ConfigDir, filepath.FromSlash(playFolder)))
+	if err != nil {
+		return nil, err
+	}
 	return &Server{
 		Config: cfg, hub: newHub(), lookups: newLookups(cfg.Queue.Probe), logins: newLoginLimit(),
-		thumbnails: pictures, origins: http.NewCrossOriginProtection(),
+		thumbnails: pictures, player: player, origins: http.NewCrossOriginProtection(),
 	}, nil
 }
 
@@ -62,6 +70,7 @@ func New(cfg Config) (*Server, error) {
 func (s *Server) Run(ctx context.Context) {
 	s.writeExport(ctx)
 	s.feedEvents(ctx)
+	s.player.converter.Close()
 	s.lookups.stop()
 	s.hub.close()
 }
@@ -105,6 +114,19 @@ func (s *Server) routes() []route {
 		{method: "POST", path: "/jobs/{id}/cancel", answer: s.postCancel},
 		{method: "POST", path: "/queue/pause", answer: s.postPause},
 		{method: "POST", path: "/queue/resume", answer: s.postResume},
+
+		{method: "GET", path: "/watch", answer: s.getWatchFront},
+		{method: "GET", path: "/watch/cards", answer: s.getWatchCards},
+		{method: "PUT", path: "/watch/watched", answer: s.putWatched},
+		{method: "GET", path: "/shows", answer: s.getShow},
+		{method: "GET", path: "/shows/artwork", raw: s.getArtwork},
+		{method: "GET", path: "/items/{id}/playback", answer: s.getPlayback},
+		{method: "PUT", path: "/items/{id}/progress", answer: s.putProgress},
+		{method: "GET", path: "/items/{id}/file", raw: s.getFile},
+		{method: "GET", path: "/items/{id}/remux/{piece}", raw: s.getRemux},
+		{method: "GET", path: "/items/{id}/convert/{viewer}/{piece}", raw: s.getConverted},
+		{method: "DELETE", path: "/items/{id}/convert/{viewer}", answer: s.deleteConversion},
+		{method: "GET", path: "/items/{id}/captions/{name}", raw: s.getCaptions},
 
 		{method: "GET", path: "/libraries", answer: s.getLibraries},
 		{method: "POST", path: "/libraries", answer: s.postLibrary},
@@ -153,8 +175,9 @@ const (
 	maxBody = 1 << 20
 )
 
-// contentPolicy lets the page load only its own files. Styles set by script are not affected.
-const contentPolicy = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; " +
+// contentPolicy lets the page load only its own files. Styles set by script are not affected. A player
+// that puts a video together from pieces gives it to the browser as a blob, which only the page can make.
+const contentPolicy = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; media-src 'self' blob:; " +
 	"connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 
 // protect applies to every request, the web app's files included.

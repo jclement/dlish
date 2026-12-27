@@ -15,6 +15,7 @@ import (
 	"github.com/jclement/dlish/internal/api"
 	"github.com/jclement/dlish/internal/egress"
 	"github.com/jclement/dlish/internal/filing"
+	"github.com/jclement/dlish/internal/playback"
 	"github.com/jclement/dlish/internal/queue"
 	"github.com/jclement/dlish/internal/store"
 	"github.com/jclement/dlish/internal/updater"
@@ -75,7 +76,7 @@ func Serve(ctx context.Context, cfg Config, version string, web fs.FS, ready fun
 		return err
 	}
 	server, err := api.New(api.Config{Store: db, Queue: jobs, Versions: versions, Proxy: proxy, Web: web,
-		ConfigDir: cfg.ConfigDir, Version: version, SuppressAuth: cfg.SuppressAuth})
+		ConfigDir: cfg.ConfigDir, Player: playback.Tools{FFmpeg: programs.ffmpeg, FFprobe: programs.ffprobe}, Version: version, SuppressAuth: cfg.SuppressAuth})
 	if err != nil {
 		return err
 	}
