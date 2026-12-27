@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # smoke-image.sh <image>: proves that an image works, locked down as in compose.yaml. It downloads
-# one freely licensed clip through the HTTP API and checks what lands on disk. With JELLYFIN=1 it
-# then has a real Jellyfin scan the result. Needs docker, curl and jq.
+# two freely licensed clips through the HTTP API, one of them into Shows, and checks what lands on
+# disk. With JELLYFIN=1 it then has a real Jellyfin scan the result. Needs docker, curl and jq.
 set -euo pipefail
 image=$1
 clip="https://commons.wikimedia.org/wiki/File:Big_Buck_Bunny_Trailer_400p.ogv"
+episode_clip="https://commons.wikimedia.org/wiki/File:Launch_of_Skylab.ogv"
 work=$(mktemp -d)
 network="dlish-smoke-$$"
 base=http://127.0.0.1:18425
@@ -36,6 +37,17 @@ api() { # api <method> <path> [json]
     -H "Origin: $base" -H 'Content-Type: application/json' ${3:+-d "$3"}
 }
 
+arrive() { # arrive <item>: waits until it is filed
+  local now state
+  for _ in $(seq 120); do
+    now=$(api GET "/items/$1"); state=$(jq -r .data.state <<<"$now")
+    [ "$state" = have ] && return
+    [ "$(jq -r '.data.job.state // ""' <<<"$now")" = needs_user ] && break
+    sleep 1
+  done
+  jq .data <<<"$now"; return 1
+}
+
 echo "== start and sign in"
 start
 api GET /health | jq -c .data
@@ -46,19 +58,21 @@ echo "== look up and download"
 lookup=$(api POST /lookup "$(jq -n --arg url "$clip" '{url: $url}')")
 jq -c '.data | {title: .media.title, goes_to: .destination}' <<<"$lookup"
 item=$(api POST /items "$(jq -c '{lookup_id: .data.id}' <<<"$lookup")" | jq .data.id)
-for _ in $(seq 120); do
-  now=$(api GET "/items/$item"); state=$(jq -r .data.state <<<"$now")
-  [ "$state" = have ] && break
-  [ "$(jq -r '.data.job.state // ""' <<<"$now")" = needs_user ] && break
-  sleep 1
-done
-[ "$state" = have ] || { jq .data <<<"$now"; exit 1; }
+arrive "$item"
 (cd "$work/media" && find . -type f | sort)
 video=$(find "$work/media" -name '*.mkv' | head -1)
 [ -s "$video" ] && [ -s "${video%.mkv}.nfo" ] && [ -s "${video%.mkv}.info.json" ]
 want=$(jq -r '.data.destination | ([.root] + .folders + [.file_name]) | join("/")' <<<"$lookup")
 [ "/media${video#"$work/media"}" = "$want" ] || { echo "previewed $want"; exit 1; }
 [ -z "$(find "$work/media" -path '*/.dlish/*' -type f)" ] || { echo "staging was left behind"; exit 1; }
+
+echo "== an episode in Shows"
+shows=$(api GET /libraries | jq '.data[] | select(.name == "Shows") | .id')
+episode=$(api POST /lookup "$(jq -n --arg url "$episode_clip" '{url: $url}')")
+arrive "$(api POST /items "$(jq -c --argjson library "$shows" '{lookup_id: .data.id, library_id: $library}' <<<"$episode")" | jq .data.id)"
+(cd "$work/media/shows" && find . -type f | sort)
+episode_nfo=$(find "$work/media/shows" -name '*.nfo' ! -name tvshow.nfo | head -1)
+[ -s "$episode_nfo" ] && [ -s "${episode_nfo%.nfo}.mkv" ]
 
 echo "== the tools inside"
 docker exec "$network-app" sh -c 'yt-dlp --version; deno --version | head -1; ffmpeg -version | head -1; id'
@@ -110,5 +124,23 @@ if [ "${JELLYFIN:-}" = 1 ]; then
     cat "${video%.mkv}.nfo"
     exit 1
   }
+  # Shows, with online lookups off as the README says.
+  jf POST "/Library/VirtualFolders?name=Shows&collectionType=tvshows&refreshLibrary=true" \
+    '{"LibraryOptions": {"PathInfos": [{"Path": "/media/shows"}], "TypeOptions": [
+      {"Type": "Series", "MetadataFetchers": [], "ImageFetchers": []},
+      {"Type": "Season", "MetadataFetchers": [], "ImageFetchers": []},
+      {"Type": "Episode", "MetadataFetchers": [], "ImageFetchers": []}]}}'
+  nfo() { sed -n "s:.*<$1>\\(.*\\)</$1>.*:\\1:p" "$episode_nfo"; }
+  is_episode() {
+    jq -e --arg title "$(nfo title)" --arg show "$(nfo showtitle)" --argjson season "$(nfo season)" --argjson number "$(nfo episode)" \
+      '.Items | length == 1 and (.[0] | .Name == $title and .SeriesName == $show and .ParentIndexNumber == $season and .IndexNumber == $number)' \
+      <<<"$found" >/dev/null
+  }
+  for _ in $(seq 30); do
+    found=$(jf GET "/Items?recursive=true&includeItemTypes=Episode&fields=Path,ProviderIds&userId=$(jq -r .User.Id <<<"$login")")
+    is_episode && break; sleep 2
+  done
+  jq -c '.Items[] | {Name, SeriesName, ParentIndexNumber, IndexNumber, ProviderIds, PremiereDate}' <<<"$found"
+  is_episode || { echo "Jellyfin should show this episode:"; cat "$episode_nfo"; jq -c . <<<"$found"; exit 1; }
 fi
 echo "SMOKE TEST PASSED"
