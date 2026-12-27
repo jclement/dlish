@@ -34,11 +34,22 @@ func (r *Refusal) Error() string { return r.Text }
 // Preview returns where media would be filed in a library, without reserving anything. item is the
 // video if dlish already knows it, else nil. profileID may be zero.
 func (q *Queue) Preview(ctx context.Context, media model.Media, item *store.Item, library model.Library, profileID int64) (filing.Plan, error) {
+	var listing *model.Listing
+	if item != nil {
+		var err error
+		if listing, err = q.listingOf(ctx, *item); err != nil {
+			return filing.Plan{}, err
+		}
+	}
+	return q.preview(ctx, media, listing, item, library, profileID)
+}
+
+func (q *Queue) preview(ctx context.Context, media model.Media, listing *model.Listing, item *store.Item, library model.Library, profileID int64) (filing.Plan, error) {
 	profile, err := q.profile(ctx, profileID, library)
 	if err != nil {
 		return filing.Plan{}, err
 	}
-	request := filing.Request{Library: library, Media: media, AddedAt: time.Now()}
+	request := filing.Request{Library: library, Media: media, Playlist: listing, AddedAt: time.Now()}
 	if item != nil {
 		request.AddedAt, request.Season, request.Episode = item.CreatedAt, item.Season, item.Episode
 	}
@@ -46,7 +57,7 @@ func (q *Queue) Preview(ctx context.Context, media model.Media, item *store.Item
 		key := request.SeriesKey()
 		if request.Episode == 0 {
 			date := cmp.Or(media.PublishedAt, request.AddedAt)
-			if request.Season, request.Episode, err = q.Store.PreviewEpisode(ctx, key, date); err != nil {
+			if request.Season, request.Episode, err = q.Store.PreviewEpisode(ctx, key, usesSiteNumbers(listing), media, date); err != nil {
 				return filing.Plan{}, err
 			}
 		}
@@ -69,18 +80,28 @@ func expectedFiles(media model.Media, profile model.Profile) []string {
 // reserve gives an item its permanent episode number and its show's folder, once, and returns the
 // request to file it with.
 func (q *Queue) reserve(ctx context.Context, item store.Item, library model.Library) (filing.Request, error) {
-	request := filing.Request{Library: library, Media: item.Media, AddedAt: item.CreatedAt}
+	listing, err := q.listingOf(ctx, item)
+	if err != nil {
+		return filing.Request{}, err
+	}
+	request := filing.Request{Library: library, Media: item.Media, Playlist: listing, AddedAt: item.CreatedAt}
 	if library.Layout != model.LayoutShow {
 		return request, nil
 	}
 	key := request.SeriesKey()
-	items, err := q.Store.AllocateEpisodes(ctx, key, []int64{item.ID})
+	items, err := q.Store.AllocateEpisodes(ctx, key, usesSiteNumbers(listing), []int64{item.ID})
 	if err != nil {
 		return request, err
 	}
 	request.Season, request.Episode = items[0].Season, items[0].Episode
 	request.ShowFolder, err = q.Store.ClaimShowFolder(ctx, library.ID, key, request.ShowFolders())
 	return request, err
+}
+
+// usesSiteNumbers reports whether a show may take over its site's season and episode numbers. Channels
+// never do: a few of their videos can belong to some series, and the rest would have no number.
+func usesSiteNumbers(listing *model.Listing) bool {
+	return listing != nil && listing.Source == model.SourcePlaylist
 }
 
 // ---- Adding ----

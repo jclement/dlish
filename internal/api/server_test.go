@@ -244,7 +244,7 @@ func TestPreviewOfAnotherLibrary(t *testing.T) {
 	var libraries []Library
 	b.want(http.StatusOK, "GET", "/libraries", nil, &libraries)
 	other := libraries[slices.IndexFunc(libraries, func(l Library) bool { return l.ID != found.Decision.LibraryID })]
-	b.want(http.StatusOK, "POST", "/lookup/"+found.ID+"/preview", PreviewRequest{other.ID}, &moved)
+	b.want(http.StatusOK, "POST", "/lookup/"+found.ID+"/preview", PreviewRequest{LibraryID: other.ID}, &moved)
 	if !moved.Decision.Overridden || moved.Destination.Root != other.Path || moved.ID != found.ID {
 		t.Errorf("preview: %+v", moved)
 	}
@@ -252,7 +252,7 @@ func TestPreviewOfAnotherLibrary(t *testing.T) {
 	if moved.Decision.Overridden || moved.Decision.LibraryID != found.Decision.LibraryID {
 		t.Errorf("back to the rules: %+v", moved.Decision)
 	}
-	b.want(http.StatusBadRequest, "POST", "/lookup/"+found.ID+"/preview", PreviewRequest{999}, nil)
+	b.want(http.StatusBadRequest, "POST", "/lookup/"+found.ID+"/preview", PreviewRequest{LibraryID: 999}, nil)
 	b.want(http.StatusNotFound, "POST", "/lookup/nothing/preview", PreviewRequest{}, nil)
 }
 
@@ -275,10 +275,10 @@ func TestLinksThatCannotBeAdded(t *testing.T) {
 		map[string]any{"_type": "url", "id": "1", "url": "https://example.test/1", "title": "First"},
 		map[string]any{"_type": "url", "id": "2", "url": "https://example.test/2"}}})
 	b.want(http.StatusOK, "POST", "/lookup", LookupRequest{URL: list}, &found)
-	if found.Listing == nil || found.Listing.Count != 2 || found.Media != nil || found.Destination != nil || found.Decision.LibraryID == 0 {
+	if found.Listing == nil || found.Listing.Count != 2 || found.Media != nil || found.Destination == nil || found.Decision.LibraryID == 0 {
 		t.Errorf("listing: %+v", found)
 	}
-	if failed := b.want(http.StatusBadRequest, "POST", "/items", AddRequest{LookupID: found.ID}, nil); !strings.Contains(failed.Message, "later version") {
+	if failed := b.want(http.StatusBadRequest, "POST", "/items", AddRequest{LookupID: found.ID}, nil); !strings.Contains(failed.Message, "as a show") {
 		t.Errorf("adding a listing: %+v", failed)
 	}
 	live := w.fake.Video("example.test", "live", map[string]any{"live_status": "is_live"})

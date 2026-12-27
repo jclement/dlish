@@ -2,6 +2,7 @@ package ytdlp
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -143,6 +144,8 @@ func (i info) media(asked *url.URL) model.Media {
 		Album:       i.text("album"),
 		Track:       i.text("track"),
 		TrackNumber: int(min(i.number("track_number"), math.MaxInt32)),
+		Season:      i.episodeNumber("season_number"),
+		Episode:     i.episodeNumber("episode_number"),
 		Tags:        i.list("tags"),
 		Duration:    i.seconds("duration"),
 		PublishedAt: i.timeOf("timestamp", "upload_date", "release_timestamp", "release_date"),
@@ -165,6 +168,15 @@ func (i info) media(asked *url.URL) model.Media {
 		media.StartsAt = i.timeOf("release_timestamp")
 	}
 	return media
+}
+
+// episodeNumber leaves out numbers no show can have, as a file is named after them.
+func (i info) episodeNumber(key string) int {
+	number := i.number(key)
+	if number < 0 || number > 99999 || number != math.Trunc(number) {
+		return 0
+	}
+	return int(number)
 }
 
 func (i info) liveStatus() model.LiveStatus {
@@ -303,6 +315,7 @@ func (i info) listing(asked *url.URL) model.Listing {
 	seen := map[string]bool{}
 	for _, entry := range i.leaves() {
 		mapped := entry.listingEntry()
+		mapped.Extractor = cmp.Or(mapped.Extractor, listing.Extractor)
 		key := mapped.Extractor + " " + mapped.ID
 		if mapped.URL == "" || seen[key] {
 			continue
@@ -347,12 +360,20 @@ func (i info) listingEntry() model.ListingEntry {
 	} else {
 		link = page.String()
 	}
+	published := i.timeOf("timestamp", "upload_date", "release_timestamp")
 	return model.ListingEntry{
 		Extractor: i.extractor(),
 		ID:        model.VideoID(i.extractor(), i.text("id", "url"), link),
 		URL:       link,
 		Title:     i.text("title", "id"),
 		Duration:  i.seconds("duration"),
+		Thumbnail: i.thumbnail(),
+
+		PublishedAt: published,
+		// See approximate_date in probeArgs.
+		IsRough: !published.IsZero() && !i.resolved() && i.extractor() == "youtube",
+		Season:  i.episodeNumber("season_number"),
+		Episode: i.episodeNumber("episode_number"),
 	}
 }
 

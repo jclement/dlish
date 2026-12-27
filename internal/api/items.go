@@ -2,12 +2,10 @@
 package api
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"net/http"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +18,7 @@ import (
 const (
 	itemsPerPage = 50
 	homeJobs     = 200 // of each kind
+	homeQueued   = 50  // a backfill can have thousands, and Home shows only the next few
 	homeArrived  = 12
 )
 
@@ -128,34 +127,41 @@ func (s *Server) getHome(_ http.ResponseWriter, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	ctx := r.Context()
 	home := Home{NeedsYou: []Item{}, Downloading: []Item{}, Waiting: []Item{}, Arrived: []Item{}}
-	for list, states := range map[*[]Item][]model.JobState{
-		&home.NeedsYou:    {model.JobNeedsUser},
-		&home.Downloading: {model.JobRunning},
-		&home.Waiting:     {model.JobQueued, model.JobWaiting},
+	var later []Item
+	for list, wanted := range map[*[]Item]struct {
+		state model.JobState
+		limit int
+	}{
+		&home.NeedsYou:    {model.JobNeedsUser, homeJobs},
+		&home.Downloading: {model.JobRunning, homeJobs},
+		&home.Waiting:     {model.JobQueued, homeQueued},
+		&later:            {model.JobWaiting, homeJobs},
 	} {
-		if *list, err = v.jobs(r.Context(), states...); err != nil {
+		if *list, err = v.jobs(ctx, wanted.limit, wanted.state); err != nil {
 			return nil, err
 		}
 	}
-	arrived, err := s.Store.ListItems(r.Context(), store.ItemQuery{
+	home.Waiting = append(home.Waiting, later...)
+	if home.QueuedCount, err = s.Store.CountJobs(ctx, model.JobQueued); err != nil {
+		return nil, err
+	}
+	arrived, err := s.Store.ListItems(ctx, store.ItemQuery{
 		States: []model.ItemState{model.ItemHave}, LastChanged: true, Limit: homeArrived})
 	if err != nil {
 		return nil, err
 	}
-	home.Arrived, err = v.items(r.Context(), arrived)
+	home.Arrived, err = v.items(ctx, arrived)
 	return home, err
 }
 
-// jobs returns the items with a job in one of the states, in the order they run.
-func (v *view) jobs(ctx context.Context, states ...model.JobState) ([]Item, error) {
-	jobs, err := v.server.Store.ListJobs(ctx, homeJobs, states...)
+// jobs returns the items with a job in a state, in the order they run.
+func (v *view) jobs(ctx context.Context, limit int, state model.JobState) ([]Item, error) {
+	jobs, err := v.server.Store.NextJobs(ctx, limit, state)
 	if err != nil {
 		return nil, err
 	}
-	slices.SortFunc(jobs, func(a, b store.Job) int {
-		return cmp.Or(cmp.Compare(b.Priority, a.Priority), cmp.Compare(a.ID, b.ID))
-	})
 	items := make([]store.Item, 0, len(jobs))
 	for _, job := range jobs {
 		item, err := v.server.Store.GetItem(ctx, job.ItemID)
@@ -213,11 +219,8 @@ func readItemQuery(r *http.Request) (query store.ItemQuery, number int, err erro
 			return query, 0, invalid("The library must be a number.")
 		}
 	}
-	number = 1
-	if text := asked.Get("page"); text != "" {
-		if number, err = strconv.Atoi(text); err != nil || number < 1 || number > 1_000_000 {
-			return query, 0, invalid("The page must be a number from 1.")
-		}
+	if number, err = readPage(r); err != nil {
+		return query, 0, err
 	}
 	query.Offset = (number - 1) * itemsPerPage
 	return query, number, nil
@@ -241,18 +244,14 @@ func (s *Server) postItem(_ http.ResponseWriter, r *http.Request) (any, error) {
 		return nil, err
 	}
 	if found.probe.Media == nil {
-		return nil, invalid("Downloading whole playlists and channels comes in a later version. Paste the link of one video.")
+		return nil, invalid("This is a whole channel or playlist, not one video. Add it as a show.")
 	}
 	decision, _, err := s.decide(r.Context(), found.probe, wanted.LibraryID)
 	if err != nil {
 		return nil, err
 	}
-	if wanted.ProfileID != 0 {
-		if _, err := s.Store.GetProfile(r.Context(), wanted.ProfileID); errors.Is(err, store.ErrNotFound) {
-			return nil, invalid("That quality does not exist any more. Choose another one.")
-		} else if err != nil {
-			return nil, err
-		}
+	if err := s.checkProfile(r.Context(), wanted.ProfileID); err != nil {
+		return nil, err
 	}
 	route := store.Route{LibraryID: decision.LibraryID, RuleID: decision.RuleID, Reason: decision.Text}
 	item, err := s.Queue.Add(r.Context(), *found.probe.Media, route, wanted.ProfileID, wanted.Again)
@@ -260,6 +259,18 @@ func (s *Server) postItem(_ http.ResponseWriter, r *http.Request) (any, error) {
 		return nil, err
 	}
 	return s.showItem(r.Context(), item)
+}
+
+// checkProfile refuses a quality that is gone. Zero, the library's own, is always there.
+func (s *Server) checkProfile(ctx context.Context, id int64) error {
+	if id == 0 {
+		return nil
+	}
+	_, err := s.Store.GetProfile(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return invalid("That quality does not exist any more. Choose another one.")
+	}
+	return err
 }
 
 func (s *Server) postRetry(_ http.ResponseWriter, r *http.Request) (any, error) {

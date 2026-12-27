@@ -106,7 +106,12 @@ func (q *Queue) download(r *run, library model.Library) error {
 	if err := filing.CheckLibrary(library.Path); err != nil {
 		return err
 	}
-	if err := q.checkStreamEnded(r); err != nil {
+	runner, release := q.runnerFor(r)
+	defer release()
+	if err := q.Store.SetJobVersion(r.ctx, r.job, r.version); err != nil {
+		return err
+	}
+	if err := q.readDetails(r, runner); err != nil {
 		return err
 	}
 	profile, err := q.profile(r.ctx, r.job.ProfileID, library)
@@ -115,11 +120,6 @@ func (q *Queue) download(r *run, library model.Library) error {
 	}
 	dir, err := filing.PrepareStaging(library, r.job.ID, r.item.Media)
 	if err != nil {
-		return err
-	}
-	runner, release := q.runnerFor(r)
-	defer release()
-	if err := q.Store.SetJobVersion(r.ctx, r.job, r.version); err != nil {
 		return err
 	}
 	r.meter.begin(profile.AudioOnly)
@@ -165,35 +165,6 @@ func (q *Queue) profile(ctx context.Context, chosen int64, library model.Library
 		chosen = library.ProfileID
 	}
 	return q.Store.GetProfile(ctx, chosen)
-}
-
-// checkStreamEnded asks again about a stream that had not finished, because downloading one that is
-// running would record it from the middle, for ever.
-func (q *Queue) checkStreamEnded(r *run) error {
-	if !unfinished(r.item.Media.LiveStatus) && r.job.ErrorClass != model.ErrNotLiveYet {
-		return nil
-	}
-	probe, err := q.Probe(r.ctx, r.item.Media.URL)
-	if err != nil {
-		return err
-	}
-	if probe.Media == nil || probe.Media.ID != r.item.Media.ID {
-		return &ytdlp.Error{Class: model.ErrUnavailable, Message: "This link no longer leads to the stream."}
-	}
-	probe.Media.Extractor = r.item.Media.Extractor // the item's identity cannot change
-	r.item.Media = *probe.Media
-	if err := q.Store.UpdateItemMedia(r.ctx, r.item.ID, r.item.Media); err != nil {
-		return err
-	}
-	if unfinished(r.item.Media.LiveStatus) {
-		return &ytdlp.Error{Class: model.ErrNotLiveYet,
-			Message: "This stream has not ended yet. dlish downloads the replay when it has."}
-	}
-	return nil
-}
-
-func unfinished(status model.LiveStatus) bool {
-	return status == model.LiveUpcoming || status == model.LiveNow
 }
 
 // removeLeftovers deletes what an interrupted conversion left beside the result. Filing would
@@ -312,6 +283,11 @@ func (q *Queue) record(ctx context.Context, r *run, err error) {
 		q.succeeded(ctx, r)
 		return
 	}
+	if errors.Is(err, errLeftOut) {
+		slog.Info("left out a listed video", "title", r.item.Media.Title, "site", r.job.Site)
+		q.Changes.Reload()
+		return
+	}
 	switch cause := context.Cause(r.ctx); {
 	case errors.Is(cause, errCancelled):
 		q.discard(ctx, r.job)
@@ -344,7 +320,7 @@ func (q *Queue) succeeded(ctx context.Context, r *run) {
 }
 
 func (q *Queue) fail(ctx context.Context, r *run, failure failed) {
-	verdict := q.schedule.decide(failure, r.job, r.item.Media, time.Now())
+	verdict := q.schedule.decide(failure, r.job, r.item, time.Now())
 	if failure.class == model.ErrExtractor {
 		_, release, hasPrevious := q.Versions.UsePrevious()
 		if hasPrevious {

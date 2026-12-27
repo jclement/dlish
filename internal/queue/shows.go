@@ -1,0 +1,337 @@
+// Whole channels and playlists: choosing videos from a listing, and adding them together.
+//
+// Adding never waits for hundreds of lookups. Each video is stored with the little its listing says,
+// and its own page is read when its turn to download comes. See readDetails.
+package queue
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"slices"
+	"time"
+
+	"github.com/jclement/dlish/internal/feed"
+	"github.com/jclement/dlish/internal/filing"
+	"github.com/jclement/dlish/internal/model"
+	"github.com/jclement/dlish/internal/store"
+	"github.com/jclement/dlish/internal/ytdlp"
+)
+
+// roughBy is how much a rough date may be too early, from rounding to whole days.
+const roughBy = 48 * time.Hour
+
+// ---- Choosing ----
+
+// What says which of a listing's videos are wanted.
+type What string
+
+const (
+	PickAll    What = "all"
+	PickNewest What = "newest"
+	PickSince  What = "since"
+	PickChosen What = "chosen"
+	PickNone   What = "none" // new videos only, for a subscription
+)
+
+// Pick is a choice of videos from a listing.
+type Pick struct {
+	What   What
+	Newest int       // for PickNewest
+	Since  time.Time // for PickSince
+	Chosen []int     // for PickChosen: positions in the listing, from 0
+}
+
+// Check returns a *Refusal if the choice makes no sense for a listing of count videos.
+func (p Pick) Check(count int, subscribe bool) error {
+	switch p.What {
+	case PickAll:
+		return nil
+	case PickNone:
+		if subscribe {
+			return nil
+		}
+		return &Refusal{Text: "Choose which videos to download."}
+	case PickNewest:
+		if p.Newest > 0 {
+			return nil
+		}
+		return &Refusal{Text: "Choose how many videos to download, from 1."}
+	case PickSince:
+		if !p.Since.IsZero() {
+			return nil
+		}
+		return &Refusal{Text: "Choose the date to start from."}
+	case PickChosen:
+		if subscribe {
+			return &Refusal{Text: "Picking videos one by one only works for a single download, not for a subscription."}
+		}
+		for _, at := range p.Chosen {
+			if at < 0 || at >= count {
+				return &Refusal{Text: "The list has changed since you looked. Look the link up again."}
+			}
+		}
+		if len(p.Chosen) > 0 {
+			return nil
+		}
+		return &Refusal{Text: "Tick at least one video."}
+	}
+	return &Refusal{Text: "Choose which videos to download."}
+}
+
+// apply marks what is wanted and returns every entry in the order to download: newest first for a
+// channel, and the list's own order for a playlist.
+func (p Pick) apply(listing model.Listing) []store.Entry {
+	entries := make([]store.Entry, len(listing.Entries))
+	for i, entry := range listing.Entries {
+		entries[i] = store.Entry{ListingEntry: entry, JobSite: jobSite(entry, listing)}
+	}
+	newest := byDate(listing.Entries)
+	switch p.What {
+	case PickAll:
+		for i := range entries {
+			entries[i].Wanted = true
+		}
+	case PickNewest:
+		for _, at := range newest[:min(p.Newest, len(newest))] {
+			entries[at].Wanted = true
+		}
+	case PickSince:
+		for i := range entries {
+			entries[i].Wanted, entries[i].NotBefore = !isBefore(entries[i].ListingEntry, p.Since), p.Since
+		}
+	case PickChosen:
+		for _, at := range p.Chosen {
+			entries[at].Wanted = true
+		}
+	}
+	if listing.Source != model.SourceChannel {
+		return entries
+	}
+	ordered := make([]store.Entry, len(entries))
+	for i, at := range newest {
+		ordered[i] = entries[at]
+	}
+	return ordered
+}
+
+// byDate returns positions from newest to oldest. Entries without a date keep their order after the
+// others: a listing that dates none is taken as it comes, which for channels is newest first.
+func byDate(entries []model.ListingEntry) []int {
+	order := make([]int, len(entries))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(a, b int) int { return entries[b].PublishedAt.Compare(entries[a].PublishedAt) })
+	return order
+}
+
+// isBefore reports whether an entry is certainly older than a time. One without a date is not.
+func isBefore(entry model.ListingEntry, limit time.Time) bool {
+	published := entry.PublishedAt
+	if published.IsZero() {
+		return false
+	}
+	if entry.IsRough {
+		published = published.Add(roughBy)
+	}
+	return published.Before(limit)
+}
+
+func jobSite(entry model.ListingEntry, listing model.Listing) string {
+	if link, err := ytdlp.ParseURL(entry.URL); err == nil {
+		return siteKey(link.Hostname())
+	}
+	return siteKey(listing.Site)
+}
+
+// Count is what a choice comes to.
+type Count struct {
+	New, Have, Queued, Removed int
+	// IsLimit means New may turn out lower, because some videos show their date only on their own page.
+	IsLimit bool
+}
+
+// CountPick says what adding a listing with a choice would do now.
+func (q *Queue) CountPick(ctx context.Context, listing model.Listing, pick Pick) (Count, error) {
+	var count Count
+	known, err := q.Store.KnownEntries(ctx, listing.Entries)
+	if err != nil {
+		return count, err
+	}
+	for _, entry := range pick.apply(listing) {
+		if !entry.Wanted {
+			continue
+		}
+		switch found, isKnown := known[entry.Key()]; {
+		case !isKnown:
+			count.New++
+			count.IsLimit = count.IsLimit || pick.What == PickSince && (entry.PublishedAt.IsZero() || entry.IsRough)
+		case found.State == model.ItemHave:
+			count.Have++
+		case found.Open:
+			count.Queued++
+		default:
+			count.Removed++
+		}
+	}
+	return count, nil
+}
+
+// ---- Adding ----
+
+// NewShow is a listing someone wants.
+type NewShow struct {
+	Listing   model.Listing
+	Pick      Pick
+	Route     store.Route
+	ProfileID int64 // zero means the library's
+	Subscribe bool
+}
+
+// AddShow queues the chosen videos of a listing and, if asked to, subscribes to it. A *Refusal
+// explains why not.
+func (q *Queue) AddShow(ctx context.Context, wanted NewShow) (store.Show, store.Tally, error) {
+	if len(wanted.Listing.Entries) == 0 && !wanted.Subscribe {
+		return store.Show{}, store.Tally{}, &Refusal{Text: "This list is empty."}
+	}
+	if err := wanted.Pick.Check(len(wanted.Listing.Entries), wanted.Subscribe); err != nil {
+		return store.Show{}, store.Tally{}, err
+	}
+	request := store.NewShow{Listing: wanted.Listing, Entries: wanted.Pick.apply(wanted.Listing), Route: wanted.Route,
+		ProfileID: wanted.ProfileID, Subscribe: wanted.Subscribe, Since: wanted.Pick.checksSince(wanted.Listing, time.Now())}
+	if wanted.Subscribe {
+		request.NextCheck = q.nextCheck(wanted.Listing, time.Now())
+	}
+	show, tally, err := q.Store.AddShow(ctx, request)
+	if err != nil {
+		return show, tally, err
+	}
+	q.announce(tally)
+	return show, tally, nil
+}
+
+// checksSince is the date before which later checks of a subscription leave videos out. A listing that
+// was cut short when someone subscribed would otherwise make every old video look new on the next day.
+// In a playlist an old video can really be new, so there only a date someone chose counts.
+func (p Pick) checksSince(listing model.Listing, now time.Time) time.Time {
+	switch {
+	case p.What == PickSince:
+		return p.Since
+	case p.What == PickAll || listing.Source != model.SourceChannel:
+		return time.Time{}
+	}
+	return now.Add(-roughBy).UTC()
+}
+
+// announce tells the interface and the workers about videos that were added together.
+func (q *Queue) announce(tally store.Tally) {
+	for _, id := range tally.Added {
+		q.Changes.Item(id)
+	}
+	q.Changes.Shows()
+	q.Wake()
+}
+
+// Example returns where a video of a listing would be filed, to show before adding. Its date may be a
+// guess, and so its number, because only the video's own page has the real one.
+func (q *Queue) Example(ctx context.Context, listing model.Listing, library model.Library, profileID int64) (filing.Plan, error) {
+	media := model.Media{Extractor: listing.Extractor, ID: "id", Title: "Title", Site: listing.Site,
+		Channel: listing.Channel, ChannelID: listing.ChannelID, PublishedAt: time.Now().UTC()}
+	if len(listing.Entries) > 0 {
+		first := listing.Entries[0]
+		if listing.Source == model.SourceChannel {
+			first = listing.Entries[byDate(listing.Entries)[0]]
+		}
+		media.Extractor, media.ID, media.Title = first.Extractor, first.ID, first.Title
+		media.PublishedAt = cmp.Or(first.PublishedAt, media.PublishedAt)
+		media.Season, media.Episode = first.Season, first.Episode
+	}
+	listing.Entries = nil
+	return q.preview(ctx, media, &listing, nil, library, profileID)
+}
+
+// ---- Reading a video's own page ----
+
+// Reasons why a video that was wanted is not downloaded after all. See store.LeaveOut.
+var errLeftOut = errors.New("this video was left out")
+
+// readDetails completes what a listing said about a video, and asks again about a stream that had not
+// finished, because downloading one that is running would record it from the middle, for ever. It
+// returns errLeftOut, with the job gone, if this video is not wanted after all.
+func (q *Queue) readDetails(r *run, runner ytdlp.Runner) error {
+	media := r.item.Media
+	if r.item.Detailed && !unfinished(media.LiveStatus) && r.job.ErrorClass != model.ErrNotLiveYet {
+		return nil
+	}
+	probe, err := q.probeWith(r.ctx, runner, media.URL)
+	if err != nil {
+		return err
+	}
+	if probe.Media == nil && !r.item.Detailed {
+		return &ytdlp.Error{Class: model.ErrUnsupported, Message: "This is a list inside the list, not a video. Add it with its own link."}
+	}
+	if probe.Media == nil || r.item.Detailed && probe.Media.ID != media.ID {
+		return &ytdlp.Error{Class: model.ErrUnavailable, Message: "This link no longer leads to the video."}
+	}
+	fresh := *probe.Media
+	if r.item.Detailed {
+		fresh.Extractor = media.Extractor // the item's identity cannot change any more
+	} else {
+		fresh.Season, fresh.Episode = cmp.Or(fresh.Season, media.Season), cmp.Or(fresh.Episode, media.Episode)
+		if !fresh.PublishedAt.IsZero() && fresh.PublishedAt.Before(r.item.NotBefore) {
+			return q.leaveOut(r, 0)
+		}
+	}
+	err = q.Store.UpdateItemMedia(r.ctx, r.item.ID, fresh)
+	if errors.Is(err, store.ErrDuplicate) {
+		known, err := q.Store.FindItem(r.ctx, fresh.Extractor, fresh.ID)
+		if err != nil {
+			return err
+		}
+		return q.leaveOut(r, known.ID)
+	}
+	if err != nil {
+		return err
+	}
+	r.item.Media, r.item.Detailed = fresh, true
+	if unfinished(fresh.LiveStatus) {
+		return &ytdlp.Error{Class: model.ErrNotLiveYet,
+			Message: "This stream has not ended yet. dlish downloads the replay when it has."}
+	}
+	return nil
+}
+
+// leaveOut forgets the job and its item. instead is the item that already is this video, or zero.
+func (q *Queue) leaveOut(r *run, instead int64) error {
+	if err := q.Store.LeaveOut(r.ctx, r.job, instead); err != nil {
+		return err
+	}
+	return errLeftOut
+}
+
+func unfinished(status model.LiveStatus) bool {
+	return status == model.LiveUpcoming || status == model.LiveNow
+}
+
+// listingOf returns the listing that files an item, or nil for a single link.
+func (q *Queue) listingOf(ctx context.Context, item store.Item) (*model.Listing, error) {
+	if item.ShowID == 0 {
+		return nil, nil
+	}
+	show, err := q.Store.GetShow(ctx, item.ShowID)
+	if err != nil {
+		return nil, err
+	}
+	return &show.Listing, nil
+}
+
+// hasFeed reports whether a listing is a whole YouTube channel, for which there is a quick feed. The
+// feed mixes everything the channel publishes, so it cannot stand for one tab, such as only streams.
+func hasFeed(listing model.Listing) bool {
+	return isYouTubeChannel(listing) && channelTab(listing.URL) == ""
+}
+
+func isYouTubeChannel(listing model.Listing) bool {
+	return listing.Source == model.SourceChannel && siteKey(listing.Site) == "youtube.com" && feed.IsChannel(listing.ID)
+}

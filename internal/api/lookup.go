@@ -2,7 +2,6 @@
 package api
 
 import (
-	"cmp"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -26,11 +25,12 @@ const (
 	// box. lookupsWaiting bounds how many different links may wait for a turn.
 	lookupsAtOnce  = 2
 	lookupsWaiting = 16
-	lookupLimit    = 90 * time.Second
+	// lookupLimit leaves room for a channel with thousands of videos, at about 100 a second.
+	lookupLimit = 3 * time.Minute
 	// lookupAnswer covers the wait for a turn as well.
 	lookupAnswer = 5 * time.Minute
 
-	entriesShown = 50
+	entriesShown = 100 // on a page
 )
 
 // lookup is one link's answer from yt-dlp. It does not change once made.
@@ -190,7 +190,22 @@ func (s *Server) postPreview(_ http.ResponseWriter, r *http.Request) (any, error
 	if err != nil {
 		return nil, err
 	}
-	return s.describe(r.Context(), found, wanted.LibraryID)
+	answer, err := s.describe(r.Context(), found, wanted.LibraryID)
+	if err != nil || wanted.Pick == nil || found.probe.Listing == nil {
+		return answer, err
+	}
+	pick, err := readPick(*wanted.Pick)
+	if err != nil {
+		return nil, err
+	}
+	// A choice that is not finished, such as no ticks yet, comes to nothing and is no error here.
+	answer.Picked = &PickCount{}
+	if pick.Check(len(found.probe.Listing.Entries), pick.What == queue.PickNone) != nil {
+		return answer, nil
+	}
+	count, err := s.Queue.CountPick(r.Context(), *found.probe.Listing, pick)
+	answer.Picked = &PickCount{New: count.New, IsLimit: count.IsLimit, Have: count.Have, Queued: count.Queued, Removed: count.Removed}
+	return answer, err
 }
 
 func (s *Server) recall(id string) (*lookup, error) {
@@ -210,8 +225,7 @@ func (s *Server) describe(ctx context.Context, found *lookup, libraryID int64) (
 	answer.Decision = decision
 	thumbnail := prefix + "/thumbnails/" + found.id
 	if found.probe.Media == nil {
-		answer.Listing = showListing(*found.probe.Listing, thumbnail)
-		return answer, nil
+		return s.describeListing(ctx, answer, *found.probe.Listing, thumbnail, library)
 	}
 	media := *found.probe.Media
 	shown := showMedia(media, thumbnail)
@@ -275,19 +289,6 @@ func (s *Server) decide(ctx context.Context, probe model.Probe, libraryID int64)
 		return decision, library, invalid("That library does not exist any more. Choose another one.")
 	}
 	return decision, library, nil
-}
-
-func showListing(listing model.Listing, thumbnail string) *Listing {
-	shown := &Listing{URL: listing.URL, Site: listing.Site, Title: listing.Title, Channel: listing.Channel,
-		Source: listing.Source, Count: len(listing.Entries), Entries: []ListingEntry{}}
-	if listing.Thumbnail != "" {
-		shown.Thumbnail = thumbnail
-	}
-	for _, entry := range listing.Entries[:min(entriesShown, len(listing.Entries))] {
-		shown.Entries = append(shown.Entries, ListingEntry{
-			Title: cmp.Or(entry.Title, entry.URL), URL: entry.URL, DurationSeconds: int64(entry.Duration.Seconds())})
-	}
-	return shown
 }
 
 func showDestination(library model.Library, mediaPath string) *Destination {

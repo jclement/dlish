@@ -95,6 +95,7 @@ func (s *Server) routes() []route {
 
 		{method: "POST", path: "/lookup", answer: s.postLookup},
 		{method: "POST", path: "/lookup/{id}/preview", answer: s.postPreview},
+		{method: "GET", path: "/lookup/{id}/entries", answer: s.getEntries},
 		{method: "GET", path: "/thumbnails/{id}", raw: s.getThumbnail},
 
 		{method: "GET", path: "/home", answer: s.getHome},
@@ -105,6 +106,13 @@ func (s *Server) routes() []route {
 		{method: "POST", path: "/jobs/{id}/cancel", answer: s.postCancel},
 		{method: "POST", path: "/queue/pause", answer: s.postPause},
 		{method: "POST", path: "/queue/resume", answer: s.postResume},
+
+		{method: "POST", path: "/shows", answer: s.postShow},
+		{method: "GET", path: "/subscriptions", answer: s.getSubscriptions},
+		{method: "GET", path: "/subscriptions/{id}", answer: s.getSubscription},
+		{method: "PUT", path: "/subscriptions/{id}", answer: s.putSubscription},
+		{method: "DELETE", path: "/subscriptions/{id}", answer: s.deleteSubscription},
+		{method: "POST", path: "/subscriptions/{id}/check", answer: s.postCheck},
 
 		{method: "GET", path: "/libraries", answer: s.getLibraries},
 		{method: "POST", path: "/libraries", answer: s.postLibrary},

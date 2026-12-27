@@ -24,6 +24,7 @@ type schedule struct {
 	soon      time.Duration // when there is nothing to wait for but a moment's calm
 	notMounted,
 	notLive time.Duration
+	recheck time.Duration // for a video of a show that is private or gone
 }
 
 var defaultSchedule = schedule{
@@ -35,10 +36,14 @@ var defaultSchedule = schedule{
 	soon:       time.Minute,
 	notMounted: 5 * time.Minute,
 	notLive:    15 * time.Minute,
+	recheck:    7 * 24 * time.Hour,
 }
 
 // maxAttempts stops a job that keeps failing in changing ways, or that crashes dlish each time.
 const maxAttempts = 6
+
+// rechecks is how often a video of a show that is private or gone gets another try.
+const rechecks = 2
 
 // failed is a failure with everything needed to decide on it.
 type failed struct {
@@ -86,7 +91,7 @@ type verdict struct {
 }
 
 // decide applies the table. previous is the class of the job's last failure.
-func (s schedule) decide(failure failed, job store.Job, media model.Media, now time.Time) verdict {
+func (s schedule) decide(failure failed, job store.Job, item store.Item, now time.Time) verdict {
 	result := verdict{Failure: store.Failure{Class: failure.class, Text: failure.text, Detail: failure.detail}}
 	wait := func(delay time.Duration) { result.RunAfter = now.Add(delay) }
 	if failure.waitOnly {
@@ -103,8 +108,8 @@ func (s schedule) decide(failure failed, job store.Job, media model.Media, now t
 		result.KeepAttempts, result.pauseSite = true, true
 	case model.ErrNotLiveYet:
 		wait(s.notLive)
-		if media.StartsAt.After(result.RunAfter) {
-			result.RunAfter = media.StartsAt
+		if item.Media.StartsAt.After(result.RunAfter) {
+			result.RunAfter = item.Media.StartsAt
 		}
 		result.KeepAttempts = true
 	case model.ErrDiskFull:
@@ -119,6 +124,11 @@ func (s schedule) decide(failure failed, job store.Job, media model.Media, now t
 		if job.ErrorClass != model.ErrExtractor && job.Attempt+1 < maxAttempts {
 			wait(s.extractor)
 			result.freshen = true
+		}
+	case model.ErrUnavailable:
+		// Nobody is waiting for one video of a whole channel, and some are only private for a while.
+		if item.ShowID != 0 && job.Attempt < rechecks {
+			wait(s.recheck)
 		}
 	case model.ErrUnknown:
 		if job.Attempt == 0 {

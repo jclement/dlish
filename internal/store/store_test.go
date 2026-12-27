@@ -115,7 +115,7 @@ func TestFirstStart(t *testing.T) {
 
 func TestConnectionSettings(t *testing.T) {
 	s, _ := openTest(t)
-	for pragma, want := range map[string]string{"journal_mode": "wal", "foreign_keys": "1", "synchronous": "2", "user_version": "1"} {
+	for pragma, want := range map[string]string{"journal_mode": "wal", "foreign_keys": "1", "synchronous": "2", "user_version": "2"} {
 		var got string
 		must(t, s.db.QueryRow("PRAGMA "+pragma).Scan(&got))
 		if got != want {
@@ -283,7 +283,7 @@ func TestEpisodeNumbers(t *testing.T) {
 	eastern := addItem(t, s, "eastern", time.Date(2026, 12, 31, 20, 0, 0, 0, time.FixedZone("", -5*3600))) // 2027 in UTC
 	undated := addItem(t, s, "undated", time.Time{})                                                       // added at noon too
 
-	items, err := s.AllocateEpisodes(ctx, kettle, []int64{late.ID, tieB.ID, tieA.ID, eastern.ID, undated.ID})
+	items, err := s.AllocateEpisodes(ctx, kettle, false, []int64{late.ID, tieB.ID, tieA.ID, eastern.ID, undated.ID})
 	must(t, err)
 	want := [][2]int{{2026, 122604}, {2026, 122601}, {2026, 122602}, {2027, 10101}, {2026, 122603}}
 	for i, item := range items {
@@ -294,9 +294,9 @@ func TestEpisodeNumbers(t *testing.T) {
 
 	// An older video found later takes the next number, and nothing is renumbered.
 	backfill := addItem(t, s, "backfill", boxingDay.Add(-time.Hour))
-	season, episode, err := s.PreviewEpisode(ctx, kettle, boxingDay)
+	season, episode, err := s.PreviewEpisode(ctx, kettle, false, model.Media{}, boxingDay)
 	must(t, err)
-	items, err = s.AllocateEpisodes(ctx, kettle, []int64{backfill.ID, late.ID})
+	items, err = s.AllocateEpisodes(ctx, kettle, false, []int64{backfill.ID, late.ID})
 	must(t, err)
 	if items[0].Episode != 122605 || items[1].Episode != 122604 || season != 2026 || episode != 122605 {
 		t.Errorf("backfill = %d, late = %d, preview = %d %d", items[0].Episode, items[1].Episode, season, episode)
@@ -304,12 +304,12 @@ func TestEpisodeNumbers(t *testing.T) {
 	// A number outlives its video, and a second series does not take over a numbered one.
 	must(t, s.DeleteItem(ctx, backfill.ID))
 	next := addItem(t, s, "next", boxingDay)
-	items, err = s.AllocateEpisodes(ctx, kettle, []int64{next.ID})
+	items, err = s.AllocateEpisodes(ctx, kettle, false, []int64{next.ID})
 	must(t, err)
 	if items[0].Episode != 122606 {
 		t.Errorf("next = %d", items[0].Episode)
 	}
-	items, err = s.AllocateEpisodes(ctx, "youtube:playlist:PL", []int64{next.ID})
+	items, err = s.AllocateEpisodes(ctx, "youtube:playlist:PL", false, []int64{next.ID})
 	must(t, err)
 	if items[0].SeriesKey != kettle || items[0].Episode != 122606 {
 		t.Errorf("the number changed: %+v", items[0])
@@ -323,7 +323,7 @@ func TestEpisodesPast99InADay(t *testing.T) {
 		for i := range count {
 			ids = append(ids, addItem(t, s, prefix+string(rune('A'+i%26))+string(rune('a'+i/26)), day).ID)
 		}
-		items, err := s.AllocateEpisodes(t.Context(), kettle, ids)
+		items, err := s.AllocateEpisodes(t.Context(), kettle, false, ids)
 		must(t, err)
 		return items
 	}
@@ -348,7 +348,7 @@ func TestEpisodeNumbersUnderConcurrency(t *testing.T) {
 	failures := make(chan error, 2*count)
 	for _, id := range slices.Concat(ids, ids) { // twice each: the second call must change nothing
 		wait.Go(func() {
-			_, err := s.AllocateEpisodes(context.Background(), kettle, []int64{id})
+			_, err := s.AllocateEpisodes(context.Background(), kettle, false, []int64{id})
 			failures <- err
 		})
 	}

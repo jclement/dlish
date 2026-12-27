@@ -1,0 +1,413 @@
+// Shows: channels and playlists added as a whole, what their sites listed, and when to look again.
+//
+// An entry of a listing is never removed here. A site that lists less than before had a problem or
+// lost a video, and neither is a reason to forget one.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jclement/dlish/internal/model"
+)
+
+// Show is a channel or playlist someone added as a whole.
+type Show struct {
+	ID        int64
+	Listing   model.Listing // without its entries
+	LibraryID int64         // for new videos; zero if that library is gone
+	ProfileID int64         // zero means the library's
+	// Subscribed is false after "download once" and after unsubscribing.
+	Subscribed, Paused bool
+	// Since makes checks leave out videos published before it. Zero wants everything.
+	Since       time.Time
+	NextCheckAt time.Time
+	CheckedAt   time.Time // the last check that worked
+	ListedAt    time.Time // the last check that read a listing, not only a feed
+	Problem     string    // why the last check failed; empty if it worked
+	CreatedAt   time.Time
+}
+
+const showColumns = `id, extractor, source_id, source, url, site, title, channel, channel_id, thumbnail, library_id, profile_id,
+	subscribed, paused, since, next_check_at, checked_at, listed_at, problem, created_at`
+
+func scanShow(row scanner) (Show, error) {
+	var show Show
+	var library, profile, since, next, checked, listed, created sql.NullInt64
+	about := &show.Listing
+	err := row.Scan(&show.ID, &about.Extractor, &about.ID, &about.Source, &about.URL, &about.Site, &about.Title, &about.Channel,
+		&about.ChannelID, &about.Thumbnail, &library, &profile, &show.Subscribed, &show.Paused, &since, &next, &checked, &listed,
+		&show.Problem, &created)
+	show.LibraryID, show.ProfileID = library.Int64, profile.Int64
+	show.Since, show.NextCheckAt, show.CheckedAt = fromMillis(since), fromMillis(next), fromMillis(checked)
+	show.ListedAt, show.CreatedAt = fromMillis(listed), fromMillis(created)
+	return show, translate(err)
+}
+
+// ---- What is known ----
+
+// Known is what dlish has of a listed video.
+type Known struct {
+	ItemID int64
+	State  model.ItemState
+	Open   bool // it has an unfinished download
+}
+
+// KnownEntries returns what dlish knows of a listing's videos, by ListingEntry.Key.
+func (s *Store) KnownEntries(ctx context.Context, entries []model.ListingEntry) (map[string]Known, error) {
+	known, err := knownEntries(ctx, s.db, entries)
+	if err != nil {
+		return nil, fmt.Errorf("looking for listed videos: %w", err)
+	}
+	return known, nil
+}
+
+func knownEntries(ctx context.Context, q querier, entries []model.ListingEntry) (map[string]Known, error) {
+	identities := make([][2]string, len(entries))
+	for i, entry := range entries {
+		identities[i] = [2]string{entry.Extractor, entry.ID}
+	}
+	encoded, err := json.Marshal(identities)
+	if err != nil {
+		return nil, err
+	}
+	// A video may be known by what its own page calls it, or by what some listing called it. The first
+	// wins, so it comes last.
+	rows, err := q.QueryContext(ctx, `WITH listed AS (
+			SELECT json_extract(value, '$[0]') AS extractor, json_extract(value, '$[1]') AS video_id FROM json_each(?)
+		), found AS (
+			SELECT 0 AS direct, show_entry.entry_key AS entry_key, show_entry.item_id AS item_id
+				FROM listed JOIN show_entry ON show_entry.entry_key = extractor || ' ' || video_id WHERE show_entry.item_id IS NOT NULL
+			UNION
+			SELECT 1, listed.extractor || ' ' || listed.video_id, item.id
+				FROM listed JOIN item ON item.extractor = listed.extractor AND item.video_id = listed.video_id
+		)
+		SELECT entry_key, item.id, item.state, EXISTS (SELECT 1 FROM job
+				WHERE job.item_id = item.id AND job.state IN ('queued', 'running', 'waiting', 'needs_user'))
+			FROM found JOIN item ON item.id = found.item_id ORDER BY direct`, string(encoded))
+	known := map[string]Known{}
+	_, err = collect(rows, err, func(row scanner) (key string, err error) {
+		var one Known
+		err = row.Scan(&key, &one.ItemID, &one.State, &one.Open)
+		known[key] = one
+		return key, err
+	})
+	return known, err
+}
+
+// ---- Adding ----
+
+// Entry is a listed video and what to do with it.
+type Entry struct {
+	model.ListingEntry
+	// Wanted queues it, unless dlish already has it or it was removed. Otherwise it is only noted.
+	Wanted bool
+	// JobSite is what the one-at-a-time limit applies to.
+	JobSite string
+	// NotBefore leaves it out after all, if its page shows that it is older.
+	NotBefore time.Time
+}
+
+// Tally is what became of the wanted entries.
+type Tally struct {
+	Have    int // dlish has them
+	Queued  int // they were in the queue already
+	Removed int // deleted, skipped, cancelled or lost before, and staying that way
+	Added   []int64
+}
+
+// NewShow is a listing to add.
+type NewShow struct {
+	Listing   model.Listing // its Entries are not used
+	Entries   []Entry       // everything listed, in the order to download
+	Route     Route
+	ProfileID int64
+	Subscribe bool
+	Since     time.Time // see Show; for subscriptions
+	NextCheck time.Time
+}
+
+// AddShow records a listing and queues its wanted entries, all or nothing. A show that is known gets
+// the new entries. One that is subscribed stays so, with its settings, unless this subscribes again.
+func (s *Store) AddShow(ctx context.Context, request NewShow) (show Show, tally Tally, err error) {
+	about, now := request.Listing, s.now()
+	err = s.inTx(ctx, func(tx *sql.Tx) error {
+		var next, checked any
+		if request.Subscribe {
+			next, checked = millis(request.NextCheck), now.UnixMilli()
+		}
+		show, err = scanShow(tx.QueryRowContext(ctx, `INSERT INTO show
+			(extractor, source_id, source, url, site, title, channel, channel_id, thumbnail, library_id, profile_id, subscribed, paused,
+				since, next_check_at, checked_at, listed_at, problem, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, '', ?)
+			ON CONFLICT (extractor, source_id) DO UPDATE SET url = excluded.url, title = excluded.title, channel = excluded.channel,
+				thumbnail = excluded.thumbnail, library_id = excluded.library_id, profile_id = excluded.profile_id,
+				subscribed = excluded.subscribed, paused = 0, since = excluded.since, next_check_at = excluded.next_check_at,
+				checked_at = excluded.checked_at, listed_at = excluded.listed_at, problem = ''
+				WHERE excluded.subscribed = 1 OR show.subscribed = 0
+			RETURNING `+showColumns,
+			about.Extractor, about.SourceID(), about.Source, about.URL, about.Site, about.Title, about.Channel, about.ChannelID, about.Thumbnail,
+			nullID(request.Route.LibraryID), nullID(request.ProfileID), request.Subscribe, millis(request.Since), next, checked, checked,
+			now.UnixMilli()))
+		if errors.Is(err, ErrNotFound) { // subscribed, and left as it is
+			show, err = scanShow(tx.QueryRowContext(ctx, "SELECT "+showColumns+" FROM show WHERE extractor = ? AND source_id = ?",
+				about.Extractor, about.SourceID()))
+		}
+		if err != nil {
+			return err
+		}
+		tally, err = s.addEntries(ctx, tx, show, request.Entries, request.Route, request.ProfileID, PriorityBackfill)
+		return err
+	})
+	if err != nil {
+		return show, tally, fmt.Errorf("adding %q: %w", about.Title, err)
+	}
+	return show, tally, nil
+}
+
+// addEntries notes entries and queues the wanted ones that dlish does not know.
+func (s *Store) addEntries(ctx context.Context, tx *sql.Tx, show Show, entries []Entry, route Route, profileID int64, priority int) (Tally, error) {
+	var tally Tally
+	listed := make([]model.ListingEntry, len(entries))
+	for i, entry := range entries {
+		listed[i] = entry.ListingEntry
+	}
+	known, err := knownEntries(ctx, tx, listed)
+	if err != nil {
+		return tally, err
+	}
+	for _, entry := range entries {
+		found, isKnown := known[entry.Key()]
+		switch {
+		case !entry.Wanted:
+		case !isKnown:
+			if found.ItemID, err = s.addListed(ctx, tx, show, entry, route, profileID, priority); err != nil {
+				return tally, fmt.Errorf("%s: %w", entry.Key(), err)
+			}
+			tally.Added = append(tally.Added, found.ItemID)
+		case found.State == model.ItemHave:
+			tally.Have++
+		case found.Open:
+			tally.Queued++
+			// Wanted twice, so the wish without a limit counts.
+			if entry.NotBefore.IsZero() {
+				if _, err := tx.ExecContext(ctx, "UPDATE item SET not_before = NULL WHERE id = ?", found.ItemID); err != nil {
+					return tally, err
+				}
+			}
+		default:
+			tally.Removed++
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO show_entry (show_id, entry_key, item_id) VALUES (?, ?, ?)
+			ON CONFLICT (show_id, entry_key) DO UPDATE SET item_id = COALESCE(item_id, excluded.item_id)`,
+			show.ID, entry.Key(), nullID(found.ItemID)); err != nil {
+			return tally, err
+		}
+	}
+	return tally, nil
+}
+
+// addListed creates an item from a listing's few facts, and its job.
+func (s *Store) addListed(ctx context.Context, tx *sql.Tx, show Show, entry Entry, route Route, profileID int64, priority int) (int64, error) {
+	media := model.Media{Extractor: entry.Extractor, ID: entry.ID, URL: entry.URL, Site: show.Listing.Site, Title: entry.Title,
+		Channel: show.Listing.Channel, ChannelID: show.Listing.ChannelID, Duration: entry.Duration, Kind: model.KindVideo,
+		LiveStatus: model.LiveNone, Thumbnail: entry.Thumbnail, Season: entry.Season, Episode: entry.Episode}
+	if !entry.IsRough {
+		media.PublishedAt = entry.PublishedAt
+	}
+	encoded, err := toJSON(media)
+	if err != nil {
+		return 0, err
+	}
+	now := s.now().UnixMilli()
+	id, err := insert(ctx, tx, `INSERT INTO item
+		(extractor, video_id, title, channel, published_at, live_status, media_json, state, library_id, rule_id, route_reason, show_id,
+			detailed, not_before, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 'wanted', ?, ?, ?, ?, 0, ?, ?, ?)`,
+		media.Extractor, media.ID, media.Title, media.Channel, millis(media.PublishedAt), media.LiveStatus, encoded,
+		nullID(route.LibraryID), nullID(route.RuleID), route.Reason, show.ID, millis(entry.NotBefore), now, now)
+	if err != nil {
+		return 0, err
+	}
+	_, err = insertJob(ctx, tx, NewJob{ItemID: id, Priority: priority, Site: entry.JobSite, ProfileID: profileID}, now, now)
+	return id, err
+}
+
+// LeaveOut ends a running job whose video turned out to be one dlish knows under another identity
+// (instead), or older than wanted (instead is zero). The item goes, because it never was anything but
+// a line in a listing. Listings that named it point to the other one, or note it as not chosen.
+func (s *Store) LeaveOut(ctx context.Context, job Job, instead int64) error {
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		if err := s.changeLeased(ctx, tx, job, "state = 'cancelled', lease_token = NULL, lease_until = NULL"); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE show_entry SET item_id = ? WHERE item_id = ?", nullID(instead), job.ItemID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM job WHERE item_id = ?", job.ItemID); err != nil {
+			return err
+		}
+		return execOne(ctx, tx, "DELETE FROM item WHERE id = ? AND detailed = 0", job.ItemID)
+	})
+	if err != nil {
+		return fmt.Errorf("leaving out item %d: %w", job.ItemID, err)
+	}
+	return nil
+}
+
+// ---- Checking ----
+
+// DueShows returns the subscriptions whose time to look for new videos has come, longest waiting first.
+func (s *Store) DueShows(ctx context.Context) ([]Show, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT "+showColumns+` FROM show WHERE subscribed = 1 AND paused = 0 AND next_check_at <= ?
+		ORDER BY next_check_at`, s.now().UnixMilli())
+	shows, err := collect(rows, err, scanShow)
+	if err != nil {
+		return nil, fmt.Errorf("looking for subscriptions to check: %w", err)
+	}
+	return shows, nil
+}
+
+// SeenEntries returns the keys of everything a show has listed so far.
+func (s *Store) SeenEntries(ctx context.Context, showID int64) (map[string]bool, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT entry_key FROM show_entry WHERE show_id = ?", showID)
+	seen := map[string]bool{}
+	_, err = collect(rows, err, func(row scanner) (key string, err error) {
+		err = row.Scan(&key)
+		seen[key] = true
+		return key, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("reading what a show listed: %w", err)
+	}
+	return seen, nil
+}
+
+// Check is the result of looking for new videos.
+type Check struct {
+	Entries []Entry // those not seen before
+	Listed  bool    // it read a listing, not only a feed
+	Problem string  // why it failed; empty if it worked
+	Next    time.Time
+}
+
+// RecordCheck saves a check and queues what it found, all or nothing. If the subscription was paused
+// or ended meanwhile it changes nothing.
+func (s *Store) RecordCheck(ctx context.Context, showID int64, check Check, route func(Show) Route) (Tally, error) {
+	var tally Tally
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		// Read again, as someone may have chosen another library while the site was answering.
+		show, err := scanShow(tx.QueryRowContext(ctx, "SELECT "+showColumns+" FROM show WHERE id = ? AND subscribed = 1 AND paused = 0", showID))
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if check.Problem != "" {
+			return execOne(ctx, tx, "UPDATE show SET problem = ?, next_check_at = ? WHERE id = ?", check.Problem, millis(check.Next), showID)
+		}
+		if tally, err = s.addEntries(ctx, tx, show, check.Entries, route(show), show.ProfileID, PriorityNew); err != nil {
+			return err
+		}
+		now := s.now().UnixMilli()
+		return execOne(ctx, tx, `UPDATE show SET problem = '', next_check_at = ?, checked_at = ?, listed_at = CASE WHEN ? THEN ? ELSE listed_at END
+			WHERE id = ?`, millis(check.Next), now, check.Listed, now, showID)
+	})
+	if err != nil {
+		return tally, fmt.Errorf("recording a check of show %d: %w", showID, err)
+	}
+	return tally, nil
+}
+
+// ---- What a person sees and changes ----
+
+// ShowTotals is what dlish has of a show and still has to fetch.
+type ShowTotals struct {
+	Items, Waiting, Recent int // Recent ones arrived in the last day
+	Bytes                  int64
+}
+
+// GetShow returns one show, subscribed or not.
+func (s *Store) GetShow(ctx context.Context, id int64) (Show, error) {
+	show, err := scanShow(s.db.QueryRowContext(ctx, "SELECT "+showColumns+" FROM show WHERE id = ?", id))
+	if err != nil {
+		return show, fmt.Errorf("reading show %d: %w", id, err)
+	}
+	return show, nil
+}
+
+// FindShow returns the show of a listing, or ErrNotFound.
+func (s *Store) FindShow(ctx context.Context, listing model.Listing) (Show, error) {
+	show, err := scanShow(s.db.QueryRowContext(ctx, "SELECT "+showColumns+" FROM show WHERE extractor = ? AND source_id = ?",
+		listing.Extractor, listing.SourceID()))
+	if err != nil {
+		return show, fmt.Errorf("finding the show %q: %w", listing.Title, err)
+	}
+	return show, nil
+}
+
+// ListSubscriptions returns the subscribed shows by title.
+func (s *Store) ListSubscriptions(ctx context.Context) ([]Show, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT "+showColumns+" FROM show WHERE subscribed = 1 ORDER BY title COLLATE NOCASE, id")
+	shows, err := collect(rows, err, scanShow)
+	if err != nil {
+		return nil, fmt.Errorf("listing subscriptions: %w", err)
+	}
+	return shows, nil
+}
+
+// TotalsByShow counts the videos of every subscription.
+func (s *Store) TotalsByShow(ctx context.Context) (map[int64]ShowTotals, error) {
+	totals := map[int64]ShowTotals{}
+	rows, err := s.db.QueryContext(ctx, `SELECT show_entry.show_id, COUNT(CASE WHEN item.state = 'have' THEN 1 END),
+			COUNT(CASE WHEN item.state = 'wanted' AND EXISTS (SELECT 1 FROM job
+				WHERE job.item_id = item.id AND job.state IN ('queued', 'running', 'waiting', 'needs_user')) THEN 1 END),
+			COUNT(CASE WHEN item.state = 'have' AND item.updated_at > ? THEN 1 END),
+			COALESCE(SUM((SELECT SUM(size) FROM file WHERE file.item_id = item.id)), 0)
+		FROM show_entry JOIN show ON show.id = show_entry.show_id AND show.subscribed = 1 JOIN item ON item.id = show_entry.item_id
+		GROUP BY show_entry.show_id`, s.now().Add(-24*time.Hour).UnixMilli())
+	_, err = collect(rows, err, func(row scanner) (id int64, err error) {
+		var total ShowTotals
+		err = row.Scan(&id, &total.Items, &total.Waiting, &total.Recent, &total.Bytes)
+		totals[id] = total
+		return id, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("adding up subscriptions: %w", err)
+	}
+	return totals, nil
+}
+
+// SaveSubscription changes where a subscription's new videos go, and whether it is paused. One that
+// is taken up again is checked at once.
+func (s *Store) SaveSubscription(ctx context.Context, show Show) error {
+	if err := execOne(ctx, s.db, `UPDATE show SET library_id = ?, profile_id = ?,
+			next_check_at = CASE WHEN paused = 1 AND ? = 0 THEN ? ELSE next_check_at END, paused = ?
+			WHERE id = ? AND subscribed = 1`, nullID(show.LibraryID), nullID(show.ProfileID), show.Paused, s.now().UnixMilli(), show.Paused,
+		show.ID); err != nil {
+		return fmt.Errorf("changing subscription %d: %w", show.ID, err)
+	}
+	return nil
+}
+
+// HurryCheck makes a subscription due now, for a look at its whole listing.
+func (s *Store) HurryCheck(ctx context.Context, id int64) error {
+	if err := execOne(ctx, s.db, "UPDATE show SET next_check_at = ?, listed_at = NULL WHERE id = ? AND subscribed = 1",
+		s.now().UnixMilli(), id); err != nil {
+		return fmt.Errorf("hurrying the check of subscription %d: %w", id, err)
+	}
+	return nil
+}
+
+// Unsubscribe ends the checks. Files, videos and what is queued stay.
+func (s *Store) Unsubscribe(ctx context.Context, id int64) error {
+	if err := execOne(ctx, s.db, "UPDATE show SET subscribed = 0, paused = 0, next_check_at = NULL, problem = '' WHERE id = ? AND subscribed = 1", id); err != nil {
+		return fmt.Errorf("unsubscribing from %d: %w", id, err)
+	}
+	return nil
+}

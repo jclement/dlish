@@ -37,7 +37,7 @@ func TestFilingSurvivesALostWorker(t *testing.T) {
 	item, _, err := s.AddItem(ctx, media, store.Route{LibraryID: shows.ID})
 	check(err)
 	req := filing.Request{Library: shows, Media: media, AddedAt: item.CreatedAt}
-	items, err := s.AllocateEpisodes(ctx, req.SeriesKey(), []int64{item.ID})
+	items, err := s.AllocateEpisodes(ctx, req.SeriesKey(), false, []int64{item.ID})
 	check(err)
 	req.Season, req.Episode = items[0].Season, items[0].Episode
 	req.ShowFolder, err = s.ClaimShowFolder(ctx, shows.ID, req.SeriesKey(), []string{"Copper Kettle [UCxxxx]"})

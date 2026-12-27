@@ -3,6 +3,7 @@
 package model
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"net/url"
@@ -57,14 +58,16 @@ type Media struct {
 	Album       string
 	Track       string
 	TrackNumber int
-	Tags        []string
-	Duration    time.Duration // zero when unknown, as for a live stream
-	PublishedAt time.Time     // UTC; zero when the site gives no date
-	Kind        Kind
-	LiveStatus  LiveStatus
-	StartsAt    time.Time // scheduled start of an upcoming stream; zero otherwise
-	Thumbnail   string
-	SizeBytes   int64 // estimate; zero when unknown
+	// Season and Episode are the site's own numbers; zero when it gives none.
+	Season, Episode int
+	Tags            []string
+	Duration        time.Duration // zero when unknown, as for a live stream
+	PublishedAt     time.Time     // UTC; zero when the site gives no date
+	Kind            Kind
+	LiveStatus      LiveStatus
+	StartsAt        time.Time // scheduled start of an upcoming stream; zero otherwise
+	Thumbnail       string
+	SizeBytes       int64 // estimate; zero when unknown
 	// AudioExt is the file type an audio-only download would have, such as "opus". Empty when unknown.
 	AudioExt string
 }
@@ -90,7 +93,20 @@ type ListingEntry struct {
 	URL       string
 	Title     string
 	Duration  time.Duration
+	Thumbnail string
+	// PublishedAt is zero when the listing gives no date. IsRough marks one worked out from words such
+	// as "2 months ago": the video is at least that old, but may be up to a month or a year older.
+	PublishedAt time.Time
+	IsRough     bool
+	// Season and Episode are the site's own numbers; zero when it gives none.
+	Season, Episode int
 }
+
+// Key is what tells the entries of listings apart.
+func (e ListingEntry) Key() string { return e.Extractor + " " + e.ID }
+
+// SourceID is what tells listings of one extractor apart: the site's ID, or the address without one.
+func (l Listing) SourceID() string { return cmp.Or(l.ID, l.URL) }
 
 // Probe is the answer to "what is this link?". Exactly one field is set.
 type Probe struct {

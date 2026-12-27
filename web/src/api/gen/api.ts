@@ -103,6 +103,35 @@ export interface LookupRequest {
  */
 export interface PreviewRequest {
   library_id: number /* int64 */;
+  /**
+   * Pick asks what a choice of videos from a listing would come to.
+   */
+  pick?: Pick;
+}
+/**
+ * Pick is a choice of videos from a listing.
+ */
+export interface Pick {
+  /**
+   * What is "all", "newest", "since", "chosen", or "none" to subscribe to new videos only.
+   */
+  what: string;
+  newest?: number /* int */;
+  since?: string; // a day, such as 2026-12-27
+  entries?: number /* int */[]; // for "chosen": ListingEntry.Index
+}
+/**
+ * PickCount is what a choice comes to, so that a button can say it.
+ */
+export interface PickCount {
+  new: number /* int */; // to download
+  /**
+   * IsLimit means it may be fewer, as some videos show their date only on their own page.
+   */
+  is_limit: boolean;
+  have: number /* int */;
+  queued: number /* int */;
+  removed: number /* int */; // deleted or skipped before; they stay that way
 }
 /**
  * Lookup is the answer. Exactly one of Media and Listing is set.
@@ -116,13 +145,17 @@ export interface Lookup {
   listing?: Listing;
   decision: Decision;
   /**
-   * Destination is where it would be filed. It is absent for a listing.
+   * Destination is where it would be filed. For a listing it is an example, with a guessed date.
    */
   destination?: Destination;
   /**
    * Existing is set when dlish already knows this video.
    */
   existing?: Item;
+  /**
+   * Picked answers PreviewRequest.Pick.
+   */
+  picked?: PickCount;
 }
 /**
  * Media is one video or track.
@@ -147,7 +180,7 @@ export interface Media {
   thumbnail?: string;
 }
 /**
- * Listing is a playlist or channel. In step 1 it can be looked at but not downloaded.
+ * Listing is a playlist or channel.
  */
 export interface Listing {
   url: string;
@@ -156,16 +189,25 @@ export interface Listing {
   channel: string;
   source: model.Source;
   count: number /* int */;
-  entries: ListingEntry[]; // at most the first 50
+  entries: ListingEntry[]; // the first page of them; see GET /lookup/{id}/entries
   thumbnail?: string;
+  /**
+   * SubscriptionID is set when someone subscribed to it already.
+   */
+  subscription_id?: number /* int64 */;
 }
 /**
  * ListingEntry is one row of a listing.
  */
 export interface ListingEntry {
+  index: number /* int */; // its place in the listing, from 0
   title: string;
   url: string;
   duration_seconds: number /* int64 */;
+  /**
+   * Known is empty for a video dlish does not know, else "have", "queued" or "removed".
+   */
+  known?: string;
 }
 /**
  * Decision explains where something goes. Overridden means a person chose the library.
@@ -205,6 +247,63 @@ export interface AddRequest {
    * Again confirms downloading a video that was deleted or went missing.
    */
   again?: boolean;
+}
+/**
+ * AddShowRequest downloads videos of a listing that was looked up, and may subscribe to it.
+ */
+export interface AddShowRequest {
+  lookup_id: string;
+  library_id?: number /* int64 */; // zero follows the rules
+  profile_id?: number /* int64 */; // zero uses the library's
+  subscribe: boolean;
+  pick: Pick;
+}
+/**
+ * AddedShow is what came of it.
+ */
+export interface AddedShow {
+  subscription_id?: number /* int64 */; // zero unless subscribed
+  counts: PickCount;
+}
+/**
+ * Subscription is a channel or playlist dlish checks for new videos.
+ */
+export interface Subscription {
+  id: number /* int64 */;
+  title: string;
+  source: model.Source;
+  site: string;
+  url: string;
+  library_id: number /* int64 */; // for new videos; zero if that library is gone
+  profile_id: number /* int64 */; // zero uses the library's
+  paused: boolean;
+  checking: boolean; // now
+  checked_at?: string;
+  next_check_at?: string;
+  /**
+   * EveryHours is how often it is checked.
+   */
+  every_hours: number /* int */;
+  /**
+   * Problem is a sentence when the last check failed.
+   */
+  problem?: string;
+  item_count: number /* int */;
+  waiting_count: number /* int */;
+  new_count: number /* int */; // arrived in the last day
+  size_bytes: number /* int64 */;
+  /**
+   * Latest are its videos with the latest news first: 2 in the list, more for one subscription.
+   */
+  latest: Item[];
+}
+/**
+ * SubscriptionChange is what can be changed about a subscription. Videos already filed stay put.
+ */
+export interface SubscriptionChange {
+  library_id: number /* int64 */;
+  profile_id: number /* int64 */;
+  paused: boolean;
 }
 /**
  * Item is a video dlish knows, with its unfinished job if there is one.
@@ -258,15 +357,16 @@ export interface Progress {
 export interface Home {
   needs_you: Item[];
   downloading: Item[];
-  waiting: Item[];
+  waiting: Item[]; // the next ones, in the order they run
+  queued_count: number /* int */; // all that wait their turn, shown or not
   arrived: Item[]; // newest first
 }
 /**
  * Event is one server-sent message. Only the field named by Type is set. After "resync" the app
- * reloads what it shows.
+ * reloads what it shows, and after "subscriptions" those.
  */
 export interface Event {
-  type: string; // item, status or resync
+  type: string; // item, status, subscriptions or resync
   item?: Item;
   status?: Status;
 }

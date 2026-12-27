@@ -29,6 +29,13 @@ var (
 // JobDownload is the only kind of job so far.
 const JobDownload = "download"
 
+// Priorities. Whatever a person pasted goes first, and nothing waits for an old channel to be fetched.
+const (
+	PriorityPasted   = 0
+	PriorityNew      = -1 // found by a check
+	PriorityBackfill = -2 // chosen together, when a show was added
+)
+
 // Job is one download, waiting, running or finished. Finished jobs are the history.
 type Job struct {
 	ID       int64
@@ -101,10 +108,7 @@ func (s *Store) EnqueueJob(ctx context.Context, request NewJob) (job Job, create
 		if runAfter.IsZero() {
 			runAfter = now
 		}
-		id, err := insert(ctx, tx, `INSERT INTO job
-			(item_id, kind, state, priority, site, attempt, run_after, profile_id, error_class, error_text, error_detail, ytdlp_version, created_at, updated_at)
-			VALUES (?, ?, 'queued', ?, ?, 0, ?, ?, '', '', '', '', ?, ?)`,
-			request.ItemID, JobDownload, request.Priority, request.Site, runAfter.UnixMilli(), nullID(request.ProfileID), now.UnixMilli(), now.UnixMilli())
+		id, err := insertJob(ctx, tx, request, runAfter.UnixMilli(), now.UnixMilli())
 		if err != nil {
 			return err
 		}
@@ -116,6 +120,14 @@ func (s *Store) EnqueueJob(ctx context.Context, request NewJob) (job Job, create
 		return job, false, fmt.Errorf("queueing item %d: %w", request.ItemID, err)
 	}
 	return job, created, nil
+}
+
+// insertJob takes both times in milliseconds.
+func insertJob(ctx context.Context, q querier, request NewJob, runAfter, now int64) (int64, error) {
+	return insert(ctx, q, `INSERT INTO job
+		(item_id, kind, state, priority, site, attempt, run_after, profile_id, error_class, error_text, error_detail, ytdlp_version, created_at, updated_at)
+		VALUES (?, ?, 'queued', ?, ?, 0, ?, ?, '', '', '', '', ?, ?)`,
+		request.ItemID, JobDownload, request.Priority, request.Site, runAfter, nullID(request.ProfileID), now, now)
 }
 
 // GetJob returns one job.
@@ -160,6 +172,30 @@ func (s *Store) ListJobs(ctx context.Context, limit int, states ...model.JobStat
 		return nil, fmt.Errorf("listing jobs: %w", err)
 	}
 	return jobs, nil
+}
+
+// NextJobs returns jobs in any of the given states, in the order they will run.
+func (s *Store) NextJobs(ctx context.Context, limit int, states ...model.JobState) ([]Job, error) {
+	args := []any{}
+	for _, state := range states {
+		args = append(args, state)
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT "+jobColumns+" FROM job WHERE state IN ("+placeholders(len(states))+
+		") ORDER BY priority DESC, id LIMIT ?", append(args, limit)...)
+	jobs, err := collect(rows, err, scanJob)
+	if err != nil {
+		return nil, fmt.Errorf("listing the next jobs: %w", err)
+	}
+	return jobs, nil
+}
+
+// CountJobs says how many jobs are in a state.
+func (s *Store) CountJobs(ctx context.Context, state model.JobState) (int, error) {
+	var count int
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM job WHERE state = ?", state).Scan(&count); err != nil {
+		return 0, fmt.Errorf("counting jobs: %w", err)
+	}
+	return count, nil
 }
 
 // ---- Running ----

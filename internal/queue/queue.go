@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jclement/dlish/internal/feed"
 	"github.com/jclement/dlish/internal/model"
 	"github.com/jclement/dlish/internal/store"
 	"github.com/jclement/dlish/internal/updater"
@@ -70,9 +71,10 @@ type Queue struct {
 
 	// control serialises claiming, pausing, retrying and cancelling, so that none of them sees a job
 	// that another is halfway through changing.
-	control sync.Mutex
-	wake    chan struct{}
-	workers sync.WaitGroup
+	control    sync.Mutex
+	wake       chan struct{}
+	wakeChecks chan struct{}
+	workers    sync.WaitGroup
 
 	mu       sync.Mutex // guards the fields below
 	runs     map[int64]*run
@@ -80,7 +82,9 @@ type Queue struct {
 	paused   bool
 	hold     *diskHold
 	stopping bool
+	checking int64 // the subscription being checked, or zero
 
+	readFeed func(ctx context.Context, channelID string) ([]model.ListingEntry, error)
 	trial    trial
 	updates  updates
 	health   health
@@ -94,10 +98,15 @@ func New(ctx context.Context, cfg Config) (*Queue, error) {
 		cfg.Gap = func() time.Duration { return 5*time.Second + rand.N(5*time.Second) }
 	}
 	q := &Queue{
-		Config: cfg, Changes: newChanges(), wake: make(chan struct{}, 1),
+		Config: cfg, Changes: newChanges(), wake: make(chan struct{}, 1), wakeChecks: make(chan struct{}, 1),
 		runs: map[int64]*run{}, siteFree: map[string]time.Time{},
 		crashAt: func(string) {}, schedule: defaultSchedule,
 	}
+	feeds, err := feed.New(cfg.Runner.ProxyURL)
+	if err != nil {
+		return nil, err
+	}
+	q.readFeed = feeds.Read
 	paused, err := cfg.Store.GetSetting(ctx, settingPaused, "false")
 	if err != nil {
 		return nil, err
@@ -128,6 +137,7 @@ func (q *Queue) Run(ctx context.Context) error {
 	q.updates.start(background)
 	q.workers.Go(func() { q.watchLibraries(background) })
 	q.workers.Go(func() { q.updateDaily(background) })
+	q.workers.Go(func() { q.checkShows(background) })
 	for ctx.Err() == nil {
 		next := q.fill(ctx)
 		select {

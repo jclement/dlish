@@ -1,0 +1,290 @@
+package store
+
+import (
+	"database/sql"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/jclement/dlish/internal/model"
+)
+
+var films = model.Listing{Extractor: "youtubetab", ID: "UCfilms", URL: "https://youtube.com/@films", Site: "youtube.com",
+	Title: "Films", Channel: "Films", ChannelID: "UCfilms", Source: model.SourceChannel}
+
+// listed returns wanted entries with the given IDs.
+func listed(ids ...string) []Entry {
+	entries := make([]Entry, len(ids))
+	for i, id := range ids {
+		entries[i] = Entry{Wanted: true, JobSite: "youtube.com", ListingEntry: model.ListingEntry{Extractor: "youtube", ID: id,
+			Title: "Video " + id, URL: "https://youtube.com/watch?v=" + id}}
+	}
+	return entries
+}
+
+func addShow(t *testing.T, s *Store, listing model.Listing, subscribe bool, entries []Entry) (Show, Tally) {
+	t.Helper()
+	show, tally, err := s.AddShow(t.Context(), NewShow{Listing: listing, Entries: entries, Route: Route{LibraryID: 2, Reason: "test"},
+		Subscribe: subscribe, NextCheck: s.now().Add(time.Hour)})
+	must(t, err)
+	return show, tally
+}
+
+// step1 is what a server in use has after version 1: a filed episode, a deleted video, and a waiting
+// download. Libraries, qualities and rules are left out where nothing here needs them.
+const step1 = `
+	INSERT INTO profile VALUES (1, 'Best', 0, 0, '[]', 0, 0, '[]');
+	INSERT INTO library VALUES (1, 'Shows', '/media/shows', 'show', '', 1, '', 1), (2, 'Kids', '/media/kids', 'show', '', 1, '', 0);
+	INSERT INTO item VALUES
+		(1, 'youtube', 'one', 'One', 'Films', 1766750400000, 'none', '{"Extractor":"youtube","ID":"one","Title":"One"}', 'have', 1, NULL, 'x',
+			'youtube:channel:UCfilms', 2025, 122601, 1, 2),
+		(2, 'youtube', 'two', 'Two', 'Films', NULL, 'none', '{"Extractor":"youtube","ID":"two","Title":"Two"}', 'deleted', 1, NULL, 'x', NULL, NULL, NULL, 1, 2),
+		(3, 'youtube', 'three', 'Three', 'Films', NULL, 'none', '{"Extractor":"youtube","ID":"three","Title":"Three"}', 'wanted', 1, NULL, 'x', NULL, NULL, NULL, 1, 2);
+	INSERT INTO file VALUES (1, 1, 1, 'Films/one.mkv', 'media', 10, 1);
+	INSERT INTO job VALUES (1, 3, 'download', 'queued', 0, 'youtube.com', 0, 0, NULL, NULL, NULL, '', '', '', '', 1, 1);
+	PRAGMA user_version = 1;`
+
+func TestMigrationKeepsStep1(t *testing.T) {
+	ctx, path := t.Context(), filepath.Join(t.TempDir(), "dlish.db")
+	schema, err := migrationFiles.ReadFile("migrations/0001_init.sql")
+	must(t, err)
+	db, err := sql.Open("sqlite", path)
+	must(t, err)
+	_, err = db.Exec(string(schema) + step1)
+	must(t, err)
+	must(t, db.Close())
+
+	s, err := Open(ctx, path, "/media")
+	must(t, err)
+	defer func() { must(t, s.Close()) }()
+	libraries, err := s.ListLibraries(ctx)
+	must(t, err)
+	items, err := s.ListItems(ctx, ItemQuery{Limit: 10})
+	must(t, err)
+	files, err := s.ListFiles(ctx, 1)
+	must(t, err)
+	if len(libraries) != 2 || len(items) != 3 || len(files) != 1 {
+		t.Fatalf("%d libraries, %d items, %d files", len(libraries), len(items), len(files))
+	}
+	for _, item := range items {
+		if !item.Detailed || item.ShowID != 0 || !item.NotBefore.IsZero() {
+			t.Errorf("item: %+v", item)
+		}
+	}
+	// The old series keeps numbering by date, and a show made now knows the old videos.
+	season, episode, err := s.PreviewEpisode(ctx, "youtube:channel:UCfilms", true, model.Media{Season: 1, Episode: 1}, boxingDay)
+	if err != nil || season != 2026 || episode != 122601 {
+		t.Errorf("next number: S%dE%d, %v", season, episode, err)
+	}
+	if _, tally := addShow(t, s, films, true, listed("one", "two", "three", "four")); tally.Have != 1 || tally.Removed != 1 ||
+		tally.Queued != 1 || len(tally.Added) != 1 {
+		t.Errorf("tally: %+v", tally)
+	}
+}
+
+func TestAddShow(t *testing.T) {
+	s, _ := openTest(t)
+	ctx := t.Context()
+	addItem(t, s, "have", boxingDay)
+	_, err := s.db.Exec("UPDATE item SET state = 'have'")
+	must(t, err)
+	gone := addItem(t, s, "gone", boxingDay)
+	_, err = s.db.Exec("UPDATE item SET state = 'deleted' WHERE id = ?", gone.ID)
+	must(t, err)
+
+	entries := append(listed("new1", "have", "gone", "new2"), Entry{ListingEntry: listed("not wanted")[0].ListingEntry})
+	show, tally := addShow(t, s, films, true, entries)
+	if len(tally.Added) != 2 || tally.Have != 1 || tally.Removed != 1 || tally.Queued != 0 {
+		t.Errorf("tally: %+v", tally)
+	}
+	item, err := s.GetItem(ctx, tally.Added[0])
+	must(t, err)
+	if item.Detailed || item.ShowID != show.ID || item.Media.ID != "new1" || item.Route.LibraryID != 2 || item.State != model.ItemWanted {
+		t.Errorf("item: %+v", item)
+	}
+	// A link pasted afterwards is not kept waiting by the rest of the show.
+	pasted := enqueue(t, s, addItem(t, s, "pasted", boxingDay).ID, "youtube.com")
+	next, err := s.NextJobs(ctx, 10, model.JobQueued)
+	must(t, err)
+	if len(next) != 3 || next[0].ID != pasted.ID || next[1].ItemID != tally.Added[0] {
+		t.Errorf("order: %+v", next)
+	}
+
+	// The same again changes nothing, and "download once" does not end a subscription.
+	again, tally := addShow(t, s, films, false, entries)
+	if again.ID != show.ID || !again.Subscribed || len(tally.Added) != 0 || tally.Queued != 2 {
+		t.Errorf("again: %+v, %+v", again, tally)
+	}
+	seen, err := s.SeenEntries(ctx, show.ID)
+	must(t, err)
+	if len(seen) != 5 || !seen["youtube not wanted"] {
+		t.Errorf("seen: %v", seen)
+	}
+}
+
+func TestVideoInTwoShows(t *testing.T) {
+	s, _ := openTest(t)
+	first, tally := addShow(t, s, films, true, listed("a", "b"))
+	other := films
+	other.ID, other.Source = "PL1", model.SourcePlaylist
+	second, tallyOther := addShow(t, s, other, true, listed("b", "c"))
+	if len(tallyOther.Added) != 1 || tallyOther.Queued != 1 {
+		t.Errorf("tally: %+v", tallyOther)
+	}
+	shared, err := s.GetItem(t.Context(), tally.Added[1])
+	must(t, err)
+	if shared.ShowID != first.ID {
+		t.Error("the first show no longer files the video")
+	}
+	items, err := s.ListItems(t.Context(), ItemQuery{ShowID: second.ID, Limit: 10})
+	must(t, err)
+	totals, err := s.TotalsByShow(t.Context())
+	must(t, err)
+	if len(items) != 2 || totals[second.ID].Waiting != 2 || totals[first.ID].Waiting != 2 {
+		t.Errorf("%d items, totals %+v", len(items), totals)
+	}
+}
+
+func TestLongShow(t *testing.T) {
+	s, _ := openTest(t)
+	ids := make([]string, 2000)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("v%04d", i)
+	}
+	started := time.Now()
+	show, tally := addShow(t, s, films, true, listed(ids...))
+	if len(tally.Added) != len(ids) {
+		t.Fatalf("added %d", len(tally.Added))
+	}
+	if _, tally = addShow(t, s, films, true, listed(ids...)); tally.Queued != len(ids) {
+		t.Errorf("again: %+v", tally)
+	}
+	totals, err := s.TotalsByShow(t.Context())
+	must(t, err)
+	if totals[show.ID].Waiting != len(ids) {
+		t.Errorf("totals: %+v", totals)
+	}
+	if took := time.Since(started); took > 20*time.Second {
+		t.Errorf("took %s", took)
+	}
+}
+
+func TestLeaveOut(t *testing.T) {
+	s, _ := openTest(t)
+	ctx := t.Context()
+	known := addItem(t, s, "real", boxingDay)
+	show, tally := addShow(t, s, films, true, listed("old", "alias", "fine"))
+	for _, instead := range []int64{0, known.ID} {
+		job, err := s.ClaimJob(ctx, time.Minute, "")
+		must(t, err)
+		must(t, s.LeaveOut(ctx, job, instead))
+		_, err = s.GetItem(ctx, job.ItemID)
+		wantErr(t, err, ErrNotFound)
+		wantErr(t, s.LeaveOut(ctx, job, instead), ErrLeaseLost)
+	}
+	seen, err := s.SeenEntries(ctx, show.ID)
+	must(t, err)
+	knownNow, err := s.KnownEntries(ctx, []model.ListingEntry{{Extractor: "youtube", ID: "old"}, {Extractor: "youtube", ID: "alias"}})
+	must(t, err)
+	if len(seen) != 3 || len(knownNow) != 1 || knownNow["youtube alias"].ItemID != known.ID {
+		t.Errorf("seen %v, known %+v", seen, knownNow)
+	}
+
+	// Once its own page was read, an item is a video in its own right.
+	fine, err := s.GetItem(ctx, tally.Added[2])
+	must(t, err)
+	fine.Media.ID = "fine, really"
+	must(t, s.UpdateItemMedia(ctx, fine.ID, fine.Media))
+	fine.Media.ID = "another"
+	wantErr(t, s.UpdateItemMedia(ctx, fine.ID, fine.Media), ErrNotFound)
+	job, err := s.ClaimJob(ctx, time.Minute, "")
+	must(t, err)
+	if err := s.LeaveOut(ctx, job, 0); err == nil {
+		t.Error("left out a video whose page was read")
+	}
+}
+
+func TestRecordCheck(t *testing.T) {
+	s, clock := openTest(t)
+	ctx := t.Context()
+	show, _ := addShow(t, s, films, true, listed("a"))
+	route := func(show Show) Route { return Route{LibraryID: show.LibraryID, Reason: "subscribed"} }
+	due := func() int {
+		t.Helper()
+		shows, err := s.DueShows(ctx)
+		must(t, err)
+		return len(shows)
+	}
+	if due() != 0 {
+		t.Error("due at once")
+	}
+	clock.advance(2 * time.Hour)
+	if due() != 1 {
+		t.Error("not due after two hours")
+	}
+	later := clock.read().Add(time.Hour)
+	_, err := s.RecordCheck(ctx, show.ID, Check{Problem: "The site is down.", Next: later}, route)
+	must(t, err)
+	got, err := s.GetShow(ctx, show.ID)
+	must(t, err)
+	if got.Problem == "" || !got.CheckedAt.Equal(show.CheckedAt) || due() != 0 {
+		t.Errorf("after a failure: %+v", got)
+	}
+
+	// Moved to another library while the site was answering.
+	got.LibraryID = 3
+	must(t, s.SaveSubscription(ctx, got))
+	tally, err := s.RecordCheck(ctx, show.ID, Check{Entries: listed("b"), Next: later}, route)
+	must(t, err)
+	item, err := s.GetItem(ctx, tally.Added[0])
+	must(t, err)
+	if got, err = s.GetShow(ctx, show.ID); err != nil || item.Route.LibraryID != 3 || got.Problem != "" || !got.CheckedAt.Equal(clock.read()) {
+		t.Errorf("after a success: %+v, item in %d, %v", got, item.Route.LibraryID, err)
+	}
+
+	wantErr(t, s.DeleteLibrary(ctx, 3), ErrInUse)
+	got.Paused = true
+	must(t, s.SaveSubscription(ctx, got))
+	for _, end := range []func() error{func() error { return nil }, func() error { return s.Unsubscribe(ctx, show.ID) }} {
+		must(t, end())
+		if tally, err = s.RecordCheck(ctx, show.ID, Check{Entries: listed("c"), Next: later}, route); err != nil || len(tally.Added) != 0 {
+			t.Errorf("recorded for nobody: %+v, %v", tally, err)
+		}
+	}
+	if _, err := s.GetItem(ctx, item.ID); err != nil {
+		t.Errorf("unsubscribing lost a video: %v", err)
+	}
+	wantErr(t, s.Unsubscribe(ctx, show.ID), ErrNotFound)
+}
+
+func TestSiteNumbers(t *testing.T) {
+	s, _ := openTest(t)
+	add := func(id string, season, episode int) int64 {
+		t.Helper()
+		item, _, err := s.AddItem(t.Context(), model.Media{Extractor: "x", ID: id, Title: id, Season: season, Episode: episode,
+			PublishedAt: boxingDay}, Route{LibraryID: 1})
+		must(t, err)
+		return item.ID
+	}
+	numbers := func(key string, ids ...int64) (got []string) {
+		t.Helper()
+		items, err := s.AllocateEpisodes(t.Context(), key, true, ids)
+		must(t, err)
+		for _, item := range items {
+			got = append(got, fmt.Sprintf("S%dE%d", item.Season, item.Episode))
+		}
+		return got
+	}
+	// Taken, missing and partly missing numbers continue a season. They never become dates.
+	got := numbers("series", add("a", 1, 4), add("b", 1, 4), add("c", 2, 1), add("d", 0, 0), add("e", 1, 0), add("f", 1, 2))
+	if want := []string{"S1E4", "S1E5", "S2E1", "S2E2", "S1E6", "S1E2"}; !slices.Equal(got, want) {
+		t.Errorf("by the site: %v, want %v", got, want)
+	}
+	// A series that began with dates stays with them.
+	got = numbers("dated", add("g", 0, 0), add("h", 1, 1))
+	if want := []string{"S2026E122601", "S2026E122602"}; !slices.Equal(got, want) {
+		t.Errorf("by date: %v, want %v", got, want)
+	}
+}

@@ -8,6 +8,8 @@ type Changes struct {
 	mu     sync.Mutex
 	items  map[int64]bool
 	status bool
+	shows  bool
+	reload bool
 	signal chan struct{}
 }
 
@@ -31,6 +33,22 @@ func (c *Changes) Status() {
 	c.ring()
 }
 
+// Shows records that subscriptions changed.
+func (c *Changes) Shows() {
+	c.mu.Lock()
+	c.shows = true
+	c.mu.Unlock()
+	c.ring()
+}
+
+// Reload records a change that only reading everything again can show, such as an item that is gone.
+func (c *Changes) Reload() {
+	c.mu.Lock()
+	c.reload = true
+	c.mu.Unlock()
+	c.ring()
+}
+
 func (c *Changes) ring() {
 	select {
 	case c.signal <- struct{}{}:
@@ -41,15 +59,21 @@ func (c *Changes) ring() {
 // Ready is signalled when there is something to Take.
 func (c *Changes) Ready() <-chan struct{} { return c.signal }
 
+// Changed is what to look at again.
+type Changed struct {
+	Items                 []int64
+	Status, Shows, Reload bool
+}
+
 // Take returns and forgets what changed since the last call.
-func (c *Changes) Take() (items []int64, status bool) {
+func (c *Changes) Take() Changed {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	taken := Changed{Status: c.status, Shows: c.shows, Reload: c.reload}
 	for id := range c.items {
-		items = append(items, id)
+		taken.Items = append(taken.Items, id)
 	}
-	status = c.status
 	clear(c.items)
-	c.status = false
-	return items, status
+	c.status, c.shows, c.reload = false, false, false
+	return taken
 }

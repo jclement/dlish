@@ -142,6 +142,25 @@ const channelJSON = `{"_type": "playlist", "extractor_key": "YoutubeTab", "id": 
 			{"_type": "url", "ie_key": "Youtube", "id": "a", "url": "https://www.youtube.com/watch?v=a", "title": "A"},
 			{"_type": "url", "ie_key": "Youtube", "id": "x", "url": "file:///etc/passwd"}, null]}]}`
 
+func TestListingEntryDetails(t *testing.T) {
+	stamp := time.Unix(1766750400, 0).UTC()
+	for _, test := range []struct {
+		json    string
+		rough   bool
+		season  int
+		episode int
+	}{
+		{`{"_type": "url", "ie_key": "Youtube", "id": "a", "url": "https://www.youtube.com/watch?v=a", "timestamp": 1766750400}`, true, 0, 0},
+		{`{"_type": "url", "ie_key": "Series", "id": "a", "url": "https://series.test/a", "timestamp": 1766750400, "season_number": 2, "episode_number": 7}`, false, 2, 7},
+		{`{"_type": "url", "ie_key": "Series", "id": "a", "url": "https://series.test/a", "timestamp": 1766750400, "season_number": -1, "episode_number": 1e9}`, false, 0, 0},
+	} {
+		got := mustParse(t, test.json).listingEntry()
+		if !got.PublishedAt.Equal(stamp) || got.IsRough != test.rough || got.Season != test.season || got.Episode != test.episode {
+			t.Errorf("%s: %+v", test.json, got)
+		}
+	}
+}
+
 func TestChannelListing(t *testing.T) {
 	asked, _ := ParseURL("https://www.youtube.com/@kettle")
 	got := mustParse(t, channelJSON).listing(asked)

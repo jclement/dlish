@@ -10,6 +10,7 @@ someone changing the code. Keep it true: a change that moves a boundary edits th
 | `internal/model` | Shared types, no logic | nothing of ours |
 | `internal/ytdlp` | Build arguments, run yt-dlp, parse progress and info JSON, classify errors | `model` |
 | `internal/egress` | Loopback proxy that refuses private addresses | nothing of ours |
+| `internal/feed` | Read a YouTube channel's public feed, through the egress proxy | `model` |
 | `internal/updater` | Install, verify, test, switch and roll back yt-dlp versions | `ytdlp`, `model` |
 | `internal/routing` | Pure rule evaluation, with a reason for every rule | `model` |
 | `internal/filing` | Templates, safe names, sidecars, and moving files into place | `model` |
@@ -71,6 +72,31 @@ out, which is what makes taking over at once safe.
   its one retry from the version before. If that works it is a vote against the current version; two
   votes from one site, with no success of the current version there in between, roll it back. Update
   checks run first, so a newer version always gets its chance.
+
+## How a whole show works
+
+A *show* is a channel or playlist someone added, once or as a subscription (`store/shows.go`,
+`queue/shows.go`, `queue/check.go`). `show_entry` holds everything its site ever listed, also what
+nobody wanted, because that is how a check knows what is new.
+
+- **Adding asks the site once.** All entries and jobs are stored in one transaction, from the listing
+  alone, so a restart leaves all of them or none. Each video's own page is read when its turn comes.
+  Only then are its date and true identity certain: one that is older than asked for, or that dlish
+  already has under another ID, is dropped before anything downloads.
+- **A video exists once.** The first show that lists it files it. Others only point to it.
+- **A check only adds.** An empty listing, another list behind the same link or an error is written
+  down as a problem and changes nothing else. A shorter listing changes nothing. So nothing a site
+  answers can mark a video as removed, and no check touches a file.
+- **Old is not new.** A video that appears in a channel's listing for the first time but was published
+  before the subscription began is noted and left alone. YouTube's lists give only rough dates, such
+  as "2 months ago", so a doubtful one is decided by its own page.
+- **How often.** YouTube channels: their feed every hour, and the newest 50 of each tab every day or
+  when all 15 videos of the feed are new. Everything else: the whole listing every 6 hours. Times vary
+  by a tenth. A check waits while its site has asked for calm or its library is not there.
+- **Order.** Pasted links, then new videos from checks, then the rest of a show that was added.
+- **Numbers** are `S{year}E{MMDD}{NN}`, in the order videos are filed. A playlist whose first filed
+  video has the site's own season and episode uses those. `series` keeps the choice for good, and a
+  taken or missing number gets the next free one of its season.
 
 ## What the API protects
 

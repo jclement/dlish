@@ -48,6 +48,14 @@ export interface Media {
   Album: string;
   Track: string;
   TrackNumber: number /* int */;
+  /**
+   * Season and Episode are the site's own numbers; zero when it gives none.
+   */
+  Season: number /* int */;
+  /**
+   * Season and Episode are the site's own numbers; zero when it gives none.
+   */
+  Episode: number /* int */;
   Tags: string[];
   Duration: number; // zero when unknown, as for a live stream
   PublishedAt: string; // UTC; zero when the site gives no date
@@ -85,6 +93,21 @@ export interface ListingEntry {
   URL: string;
   Title: string;
   Duration: number;
+  Thumbnail: string;
+  /**
+   * PublishedAt is zero when the listing gives no date. IsRough marks one worked out from words such
+   * as "2 months ago": the video is at least that old, but may be up to a month or a year older.
+   */
+  PublishedAt: string;
+  IsRough: boolean;
+  /**
+   * Season and Episode are the site's own numbers; zero when it gives none.
+   */
+  Season: number /* int */;
+  /**
+   * Season and Episode are the site's own numbers; zero when it gives none.
+   */
+  Episode: number /* int */;
 }
 /**
  * Probe is the answer to "what is this link?". Exactly one field is set.
