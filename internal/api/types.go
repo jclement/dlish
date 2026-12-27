@@ -1,0 +1,291 @@
+// Package api serves the HTTP interface and the embedded web app.
+//
+// This file is the contract with the web app: the TypeScript types are generated from it with
+// `mise run gen`. Routes are listed in docs/api.md. Times are RFC 3339 in UTC, durations are whole
+// seconds, and lists are never null.
+package api
+
+import (
+	"time"
+
+	"github.com/jclement/dlish/internal/model"
+)
+
+// ---- Envelope ----
+
+// Error is the body of every failed request, inside {"error": ...}. Message is written for the
+// person using dlish and is shown as it is.
+type Error struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+	// Class is set when a link could not be looked up, so the page can offer the right action.
+	Class model.ErrorClass `json:"class,omitempty"`
+	// Detail is yt-dlp's own text, folded away in the interface.
+	Detail string `json:"detail,omitempty"`
+}
+
+// ---- Session ----
+
+// Session tells the web app which of its three front doors to show.
+type Session struct {
+	SetupNeeded bool   `json:"setup_needed"` // no account yet: first run
+	SignedIn    bool   `json:"signed_in"`
+	Username    string `json:"username,omitempty"`
+}
+
+// Credentials signs in, or creates the only account on first run.
+type Credentials struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
+// ---- Status ----
+
+// Status is the strip at the top of every page, and what Home needs to explain trouble.
+type Status struct {
+	Version   string          `json:"version"`
+	Paused    bool            `json:"paused"`
+	Ytdlp     YtdlpStatus     `json:"ytdlp"`
+	Libraries []LibraryHealth `json:"libraries"`
+}
+
+// YtdlpStatus describes the downloader dlish keeps up to date.
+type YtdlpStatus struct {
+	Current  string `json:"current"`
+	Channel  string `json:"channel"`
+	Pinned   bool   `json:"pinned"`
+	Updating bool   `json:"updating"`
+	// Problem is a sentence when the last update or roll back needs explaining.
+	Problem string `json:"problem,omitempty"`
+}
+
+// LibraryHealth says whether dlish can write to a library now, and how full its disk is.
+type LibraryHealth struct {
+	LibraryID  int64  `json:"library_id"`
+	Problem    string `json:"problem,omitempty"`
+	FreeBytes  int64  `json:"free_bytes"`
+	TotalBytes int64  `json:"total_bytes"`
+}
+
+// ---- Looking a link up ----
+
+// LookupRequest asks what a link is and where it would go. Nothing is stored.
+type LookupRequest struct {
+	URL string `json:"url"`
+	// LibraryID previews a different library from the one the rules choose. Zero follows the rules.
+	LibraryID int64 `json:"library_id,omitempty"`
+}
+
+// Lookup is the answer. Exactly one of Media and Listing is set.
+type Lookup struct {
+	// ID identifies this answer for a few minutes, so adding it needs no second probe.
+	ID       string   `json:"id"`
+	Media    *Media   `json:"media,omitempty"`
+	Listing  *Listing `json:"listing,omitempty"`
+	Decision Decision `json:"decision"`
+	// Destination is where it would be filed. It is absent for a listing.
+	Destination *Destination `json:"destination,omitempty"`
+	// Existing is set when dlish already knows this video.
+	Existing *Item `json:"existing,omitempty"`
+}
+
+// Media is one video or track.
+type Media struct {
+	Extractor       string           `json:"extractor"`
+	VideoID         string           `json:"video_id"`
+	URL             string           `json:"url"`
+	Site            string           `json:"site"`
+	Title           string           `json:"title"`
+	Description     string           `json:"description"`
+	Channel         string           `json:"channel"`
+	ChannelID       string           `json:"channel_id"`
+	DurationSeconds int64            `json:"duration_seconds"` // zero when unknown
+	PublishedAt     *time.Time       `json:"published_at"`
+	Kind            model.Kind       `json:"kind"`
+	LiveStatus      model.LiveStatus `json:"live_status"`
+	SizeBytes       int64            `json:"size_bytes"` // estimate; zero when unknown
+	// Thumbnail is a path on this server, so the browser never contacts the site.
+	Thumbnail string `json:"thumbnail,omitempty"`
+}
+
+// Listing is a playlist or channel. In step 1 it can be looked at but not downloaded.
+type Listing struct {
+	URL       string         `json:"url"`
+	Site      string         `json:"site"`
+	Title     string         `json:"title"`
+	Channel   string         `json:"channel"`
+	Source    model.Source   `json:"source"`
+	Count     int            `json:"count"`
+	Entries   []ListingEntry `json:"entries"` // at most the first 50
+	Thumbnail string         `json:"thumbnail,omitempty"`
+}
+
+// ListingEntry is one row of a listing.
+type ListingEntry struct {
+	Title           string `json:"title"`
+	URL             string `json:"url"`
+	DurationSeconds int64  `json:"duration_seconds"`
+}
+
+// Decision explains where something goes. Overridden means a person chose the library.
+type Decision struct {
+	LibraryID  int64     `json:"library_id"`
+	RuleID     int64     `json:"rule_id,omitempty"` // zero: no rule fitted, or overridden
+	Overridden bool      `json:"overridden"`
+	Text       string    `json:"text"`
+	Verdicts   []Verdict `json:"verdicts"` // one per rule, in order
+}
+
+// Verdict is what one rule said.
+type Verdict struct {
+	RuleID    int64  `json:"rule_id"`
+	LibraryID int64  `json:"library_id"`
+	Outcome   string `json:"outcome"` // see routing.Outcome
+	Text      string `json:"text"`
+}
+
+// Destination is a full path, split where the interface breaks the lines.
+type Destination struct {
+	Root     string   `json:"root"`    // the library's folder
+	Folders  []string `json:"folders"` // below Root
+	FileName string   `json:"file_name"`
+}
+
+// AddRequest downloads a lookup.
+type AddRequest struct {
+	LookupID  string `json:"lookup_id"`
+	LibraryID int64  `json:"library_id,omitempty"` // zero follows the rules
+	ProfileID int64  `json:"profile_id,omitempty"` // zero uses the library's
+	// Again confirms downloading a video that was deleted or went missing.
+	Again bool `json:"again,omitempty"`
+}
+
+// ---- Items and jobs ----
+
+// Item is a video dlish knows, with its unfinished job if there is one.
+type Item struct {
+	ID          int64           `json:"id"`
+	Media       Media           `json:"media"`
+	State       model.ItemState `json:"state"`
+	LibraryID   int64           `json:"library_id"`
+	RouteReason string          `json:"route_reason"`
+	AddedAt     time.Time       `json:"added_at"`
+	Files       []File          `json:"files"`
+	Job         *Job            `json:"job,omitempty"`
+}
+
+// File is one file on disk, as an absolute path in the container.
+type File struct {
+	Path      string `json:"path"`
+	Kind      string `json:"kind"`
+	SizeBytes int64  `json:"size_bytes"`
+}
+
+// Job is a download in progress, waiting or stuck.
+type Job struct {
+	ID       int64            `json:"id"`
+	ItemID   int64            `json:"item_id"`
+	State    model.JobState   `json:"state"`
+	Attempt  int              `json:"attempt"`
+	RunAfter *time.Time       `json:"run_after,omitempty"`
+	Class    model.ErrorClass `json:"error_class,omitempty"`
+	Error    string           `json:"error,omitempty"`  // a sentence for a person
+	Detail   string           `json:"detail,omitempty"` // yt-dlp's own text
+	Progress *Progress        `json:"progress,omitempty"`
+}
+
+// Progress is live. It is not stored.
+type Progress struct {
+	Stage           string  `json:"stage"` // download, merge or file
+	DownloadedBytes int64   `json:"downloaded_bytes"`
+	TotalBytes      int64   `json:"total_bytes"` // zero when unknown
+	Percent         float64 `json:"percent"`     // never goes backwards within one attempt
+	BytesPerSecond  float64 `json:"bytes_per_second"`
+	ETASeconds      int64   `json:"eta_seconds"`
+}
+
+// Home is everything the first page shows.
+type Home struct {
+	NeedsYou    []Item `json:"needs_you"`
+	Downloading []Item `json:"downloading"`
+	Waiting     []Item `json:"waiting"`
+	Arrived     []Item `json:"arrived"` // newest first
+}
+
+// Event is one server-sent message. Only the field named by Type is set. After "resync" the app
+// reloads what it shows.
+type Event struct {
+	Type   string  `json:"type"` // item, status or resync
+	Item   *Item   `json:"item,omitempty"`
+	Status *Status `json:"status,omitempty"`
+}
+
+// ---- Libraries, rules and profiles ----
+
+// Library is a named destination.
+type Library struct {
+	ID           int64        `json:"id"`
+	Name         string       `json:"name"`
+	Path         string       `json:"path"`
+	Layout       model.Layout `json:"layout"`
+	Template     string       `json:"template"` // empty: the layout's default
+	ProfileID    int64        `json:"profile_id"`
+	JellyfinPath string       `json:"jellyfin_path"`
+	IsDefault    bool         `json:"is_default"`
+	ItemCount    int          `json:"item_count"`
+	SizeBytes    int64        `json:"size_bytes"`
+}
+
+// Rule sends matching links to a library.
+type Rule struct {
+	ID        int64 `json:"id"`
+	LibraryID int64 `json:"library_id"`
+	Match     Match `json:"match"`
+	// UnreachableBecause is a sentence when an earlier rule always wins.
+	UnreachableBecause string `json:"unreachable_because,omitempty"`
+}
+
+// Match mirrors model.Match with durations in seconds.
+type Match struct {
+	Kinds              []model.Kind    `json:"kinds,omitempty"`
+	Sources            []model.Source  `json:"sources,omitempty"`
+	Sites              []string        `json:"sites,omitempty"`
+	Channels           []model.NamedID `json:"channels,omitempty"`
+	Playlists          []model.NamedID `json:"playlists,omitempty"`
+	URLContains        []string        `json:"url_contains,omitempty"`
+	LongerThanSeconds  int64           `json:"longer_than_seconds,omitempty"`
+	ShorterThanSeconds int64           `json:"shorter_than_seconds,omitempty"`
+}
+
+// RuleOrder lists every rule ID in its new order.
+type RuleOrder struct {
+	IDs []int64 `json:"ids"`
+}
+
+// Profile is a quality choice.
+type Profile struct {
+	ID           int64    `json:"id"`
+	Name         string   `json:"name"`
+	AudioOnly    bool     `json:"audio_only"`
+	MaxHeight    int      `json:"max_height"` // zero: best available
+	SubLangs     []string `json:"sub_langs"`
+	AutoSubs     bool     `json:"auto_subs"`
+	SponsorBlock bool     `json:"sponsorblock"`
+	ExtraArgs    []string `json:"extra_args"`
+}
+
+// ---- Settings ----
+
+// Settings is the single settings page.
+type Settings struct {
+	YtdlpChannel string   `json:"ytdlp_channel"` // nightly or stable
+	AutoUpdate   bool     `json:"auto_update"`
+	MaxDownloads int      `json:"max_downloads"`
+	AllowedLAN   []string `json:"allowed_lan"` // networks downloads may reach despite being private
+}
+
+// Cookies describes the stored cookies for one site. Their content is never returned.
+type Cookies struct {
+	Site     string     `json:"site"`
+	LastOKAt *time.Time `json:"last_ok_at"`
+}
