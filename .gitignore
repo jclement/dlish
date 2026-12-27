@@ -1,0 +1,9 @@
+.DS_Store
+mise.local.toml
+.env
+.data/
+/dlish
+dist/
+node_modules/
+web/dist/
+*.log

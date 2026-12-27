@@ -3,7 +3,17 @@
 dlish is a self-hosted container that downloads web video with yt-dlp, files it by rules you can
 read, and leaves an archive that Jellyfin understands without a plugin.
 
-Status: proposed. Nothing is built.
+Status: accepted by Jeff on 2026-12-27. Building step 1.
+
+Accepted as recommended:
+
+- **Live:** v1 records a live link you paste. Subscriptions fetch the replay after a stream ends.
+  Recording a channel automatically whenever it goes live comes after v1.
+- **Brand:** tape and marker.
+- **yt-dlp:** nightly builds, updated unattended with the checks in `01` section 4.
+- **Rules:** edited only in the UI, with a read-only YAML export.
+
+The other "Decisions for Jeff" in each document follow their recommendation unless he says otherwise.
 
 | Document | Owns |
 |---|---|
@@ -23,6 +33,7 @@ Status: proposed. Nothing is built.
 | Is each video of a subscription routed, or the subscription as a whole? | As a whole, once, when you subscribe | A series must not scatter. Length and live rules apply to one-off links only, so the "long streams" example in `02` does too |
 | How much does a new subscription download? | Channels: new videos only. Playlists: everything | People add a playlist because they want what is in it. The button shows the count |
 | Settings backup: nightly JSON or YAML on change? | One read-only YAML export on each change: libraries, rules, subscriptions and tombstones; never cookies or keys | One format, always current |
+| Sign-in: passkeys or a password? | One local account with a password | Passkeys need HTTPS, and many home servers are reached at plain `http://nas:8080`. Passkeys can come later |
 | `PUID`/`PGID`, or a non-root container? | Compose `user: "1000:1000"`; no `PUID`/`PGID` | Those variables need a root start and extra capabilities. The startup check explains permission errors |
 
 The sketch in `01` section 6 also needs: `library.layout`, `library.jellyfin_path`, and a permanent
