@@ -74,6 +74,32 @@ arrive "$(api POST /items "$(jq -c --argjson library "$shows" '{lookup_id: .data
 episode_nfo=$(find "$work/media/shows" -name '*.nfo' ! -name tvshow.nfo | head -1)
 [ -s "$episode_nfo" ] && [ -s "${episode_nfo%.nfo}.mkv" ]
 
+echo "== it plays, in every way"
+plays() { # plays <path>: fetches one address of the video and says how much came
+  curl -sS --fail -b "$work/jar" "$base$1" | wc -c
+}
+playback=$(api GET "/items/$item/playback")
+jq -c '.data | {ways: [.ways[] | {kind, type}], seconds: .video.duration_seconds}' <<<"$playback"
+jq -e '[.data.ways[].kind] | index("convert")' <<<"$playback" >/dev/null
+while read -r kind url; do
+  url=${url/\{viewer\}/smoke-viewer}; url=${url/\{at\}/20}
+  if [ "$kind" = file ]; then
+    [ "$(plays "$url")" = "$(stat -c %s "$video")" ] || { echo "the file did not arrive whole"; exit 1; }
+    continue
+  fi
+  folder_url=${url%/*}
+  list=$(curl -sS --fail -b "$work/jar" "$base$url")
+  last=$(grep -c '^#EXTINF' <<<"$list")
+  middle=$((last / 2))
+  header=$(plays "$folder_url/header.mp4?from=$middle") piece=$(plays "$folder_url/$middle.m4s")
+  echo "$kind: $last pieces, header $header bytes, piece $middle $piece bytes"
+  [ "$header" -gt 500 ] && [ "$piece" -gt 1000 ] || exit 1
+done < <(jq -r '.data.ways[] | .kind + " " + .url' <<<"$playback")
+# ffmpeg must be gone soon after the viewer is, although there was more to convert.
+api DELETE "/items/$item/convert/smoke-viewer" >/dev/null
+sleep 2
+docker top "$network-app" | grep -i '[f]fmpeg' && { echo "ffmpeg still runs"; exit 1; }
+
 echo "== the tools inside"
 docker exec "$network-app" sh -c 'yt-dlp --version; deno --version | head -1; ffmpeg -version | head -1; id'
 
