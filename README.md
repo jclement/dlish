@@ -32,6 +32,9 @@ Make this first account by the server's address, `localhost`, or a local name su
 `nas.local`, even if you give dlish a public name. Under a public name dlish refuses to make it, which
 keeps web pages from claiming your new install. Afterwards every name works.
 
+If you enable IPv6 for Docker, block the container from your home's IPv6 network in your firewall:
+devices there usually have public addresses, which dlish cannot tell from the internet.
+
 Locked out? `docker compose exec dlish dlish reset-password`
 
 ### Jellyfin
