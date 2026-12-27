@@ -296,3 +296,27 @@ func TestWaitingTriesDoNotResetTheLimit(t *testing.T) {
 		t.Errorf("the right password: %d, %d tries kept", code, kept(owner))
 	}
 }
+
+// Whoever has one IPv6 /48 has 65,536 networks of the size that counts as one address.
+func TestOneSiteLeavesWaitingPlaces(t *testing.T) {
+	t.Parallel()
+	limit := newLoginLimit()
+	taken := 0
+	for i := range 40 {
+		if limit.takePlace(addressKey(fmt.Sprintf("[2001:db8:1:%x::1]:1", i))) {
+			taken++
+		}
+	}
+	if taken != 4 {
+		t.Errorf("one /48 took %d places, want 4", taken)
+	}
+	for _, other := range []string{"[2001:db8:2::1]:1", "192.0.2.1:1", "192.0.2.2:1", "192.0.2.3:1", "192.0.2.4:1", "192.0.2.5:1"} {
+		if !limit.takePlace(addressKey(other)) {
+			t.Errorf("no place for %s", other)
+		}
+	}
+	limit.leavePlace(addressKey("[2001:db8:1::1]:1"))
+	if !limit.takePlace(addressKey("[2001:db8:1:99::1]:1")) {
+		t.Error("a place that was left is not free")
+	}
+}

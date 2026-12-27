@@ -185,6 +185,8 @@ const (
 	loginWaiting = 32
 	// loginWaitingEach leaves room for the owner when one address sends many tries at once.
 	loginWaitingEach = 2
+	// loginWaitingSite does the same for one IPv6 /48, which a single person can have.
+	loginWaitingSite = 4
 )
 
 // loginLimit counts recent wrong passwords by address.
@@ -220,11 +222,14 @@ func (l *loginLimit) wait(ctx context.Context, remote string) error {
 func (l *loginLimit) takePlace(key netip.Prefix) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	total := 0
-	for _, count := range l.waiting {
+	total, site := 0, 0
+	for other, count := range l.waiting {
 		total += count
+		if siteOf(other) == siteOf(key) {
+			site += count
+		}
 	}
-	if total >= loginWaiting || l.waiting[key] >= loginWaitingEach {
+	if total >= loginWaiting || site >= loginWaitingSite || l.waiting[key] >= loginWaitingEach {
 		if times := l.tries[key]; len(times) > 0 {
 			l.tries[key] = times[:len(times)-1]
 		}
@@ -232,6 +237,14 @@ func (l *loginLimit) takePlace(key netip.Prefix) bool {
 	}
 	l.waiting[key]++
 	return true
+}
+
+// siteOf widens an IPv6 network to its /48. An IPv4 address stands for itself.
+func siteOf(key netip.Prefix) netip.Prefix {
+	if !key.Addr().Is6() {
+		return key
+	}
+	return netip.PrefixFrom(key.Addr(), 48).Masked()
 }
 
 func (l *loginLimit) leavePlace(key netip.Prefix) {
