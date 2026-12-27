@@ -1,0 +1,348 @@
+// Videos and their downloads.
+package api
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"net/http"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jclement/dlish/internal/model"
+	"github.com/jclement/dlish/internal/queue"
+	"github.com/jclement/dlish/internal/store"
+)
+
+const (
+	itemsPerPage = 50
+	homeJobs     = 200 // of each kind
+	homeArrived  = 12
+)
+
+// ---- Showing ----
+
+// view turns stored items into what the interface shows, with the facts they share read once.
+type view struct {
+	server    *Server
+	libraries map[int64]model.Library
+	pauses    map[string]time.Time
+}
+
+func (s *Server) newView(ctx context.Context) (*view, error) {
+	libraries, err := s.Store.ListLibraries(ctx)
+	if err != nil {
+		return nil, err
+	}
+	pauses, err := s.Store.SitePauses(ctx)
+	if err != nil {
+		return nil, err
+	}
+	v := &view{server: s, libraries: map[int64]model.Library{}, pauses: pauses}
+	for _, library := range libraries {
+		v.libraries[library.ID] = library
+	}
+	return v, nil
+}
+
+func (v *view) item(ctx context.Context, item store.Item) (Item, error) {
+	shown := Item{
+		ID: item.ID, Media: showMedia(item.Media, prefix+"/thumbnails/"+strconv.FormatInt(item.ID, 10)), State: item.State,
+		LibraryID: item.Route.LibraryID, RouteReason: item.Route.Reason, AddedAt: item.CreatedAt, Files: []File{},
+	}
+	files, err := v.server.Store.ListFiles(ctx, item.ID)
+	if err != nil {
+		return shown, err
+	}
+	for _, file := range files {
+		shown.Files = append(shown.Files, File{
+			Path: filepath.Join(v.libraries[file.LibraryID].Path, filepath.FromSlash(file.Path)), Kind: file.Kind, SizeBytes: file.Size})
+	}
+	job, err := v.server.Store.OpenJob(ctx, item.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		return shown, nil
+	}
+	shown.Job = v.job(job)
+	return shown, err
+}
+
+func (v *view) job(job store.Job) *Job {
+	shown := &Job{ID: job.ID, ItemID: job.ItemID, State: job.State, Attempt: job.Attempt,
+		Class: job.ErrorClass, Error: job.ErrorText, Detail: job.ErrorDetail}
+	if job.State == model.JobQueued || job.State == model.JobWaiting {
+		next := job.RunAfter
+		if pause := v.pauses[job.Site]; pause.After(next) {
+			next = pause
+		}
+		if next.After(time.Now()) {
+			shown.RunAfter = &next
+		}
+	}
+	if progress, running := v.server.Queue.Progress(job.ID); running && job.State == model.JobRunning {
+		shown.Progress = &Progress{
+			Stage: progress.Stage, DownloadedBytes: progress.Downloaded, TotalBytes: progress.Total, Percent: progress.Percent,
+			BytesPerSecond: progress.BytesPerSecond, ETASeconds: int64(progress.ETA.Seconds()),
+		}
+	}
+	return shown
+}
+
+func (s *Server) showItem(ctx context.Context, item store.Item) (Item, error) {
+	v, err := s.newView(ctx)
+	if err != nil {
+		return Item{}, err
+	}
+	return v.item(ctx, item)
+}
+
+func (s *Server) itemByID(ctx context.Context, id int64) (any, error) {
+	item, err := s.Store.GetItem(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return s.showItem(ctx, item)
+}
+
+func showMedia(media model.Media, thumbnail string) Media {
+	shown := Media{
+		Extractor: media.Extractor, VideoID: media.ID, URL: media.URL, Site: media.Site, Title: media.Title,
+		Description: media.Description, Channel: media.Channel, ChannelID: media.ChannelID,
+		DurationSeconds: int64(media.Duration.Seconds()), Kind: media.Kind, LiveStatus: media.LiveStatus, SizeBytes: media.SizeBytes,
+	}
+	if !media.PublishedAt.IsZero() {
+		shown.PublishedAt = &media.PublishedAt
+	}
+	if media.Thumbnail != "" {
+		shown.Thumbnail = thumbnail
+	}
+	return shown
+}
+
+// ---- Handlers ----
+
+func (s *Server) getHome(_ http.ResponseWriter, r *http.Request) (any, error) {
+	v, err := s.newView(r.Context())
+	if err != nil {
+		return nil, err
+	}
+	home := Home{NeedsYou: []Item{}, Downloading: []Item{}, Waiting: []Item{}, Arrived: []Item{}}
+	for list, states := range map[*[]Item][]model.JobState{
+		&home.NeedsYou:    {model.JobNeedsUser},
+		&home.Downloading: {model.JobRunning},
+		&home.Waiting:     {model.JobQueued, model.JobWaiting},
+	} {
+		if *list, err = v.jobs(r.Context(), states...); err != nil {
+			return nil, err
+		}
+	}
+	arrived, err := s.Store.ListItems(r.Context(), store.ItemQuery{
+		States: []model.ItemState{model.ItemHave}, LastChanged: true, Limit: homeArrived})
+	if err != nil {
+		return nil, err
+	}
+	home.Arrived, err = v.items(r.Context(), arrived)
+	return home, err
+}
+
+// jobs returns the items with a job in one of the states, in the order they run.
+func (v *view) jobs(ctx context.Context, states ...model.JobState) ([]Item, error) {
+	jobs, err := v.server.Store.ListJobs(ctx, homeJobs, states...)
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(jobs, func(a, b store.Job) int {
+		return cmp.Or(cmp.Compare(b.Priority, a.Priority), cmp.Compare(a.ID, b.ID))
+	})
+	items := make([]store.Item, 0, len(jobs))
+	for _, job := range jobs {
+		item, err := v.server.Store.GetItem(ctx, job.ItemID)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return v.items(ctx, items)
+}
+
+func (v *view) items(ctx context.Context, items []store.Item) ([]Item, error) {
+	shown := make([]Item, 0, len(items))
+	for _, item := range items {
+		one, err := v.item(ctx, item)
+		if err != nil {
+			return nil, err
+		}
+		shown = append(shown, one)
+	}
+	return shown, nil
+}
+
+func (s *Server) getItems(_ http.ResponseWriter, r *http.Request) (any, error) {
+	query, number, err := readItemQuery(r)
+	if err != nil {
+		return nil, err
+	}
+	total, err := s.Store.CountItems(r.Context(), query)
+	if err != nil {
+		return nil, err
+	}
+	items, err := s.Store.ListItems(r.Context(), query)
+	if err != nil {
+		return nil, err
+	}
+	v, err := s.newView(r.Context())
+	if err != nil {
+		return nil, err
+	}
+	shown, err := v.items(r.Context(), items)
+	return page{shown, Meta{Total: total, Page: number, PerPage: itemsPerPage}}, err
+}
+
+func readItemQuery(r *http.Request) (query store.ItemQuery, number int, err error) {
+	asked := r.URL.Query()
+	query = store.ItemQuery{Search: strings.TrimSpace(asked.Get("q")), Limit: itemsPerPage}
+	if states := asked.Get("state"); states != "" {
+		for state := range strings.SplitSeq(states, ",") {
+			query.States = append(query.States, model.ItemState(state))
+		}
+	}
+	if library := asked.Get("library"); library != "" {
+		if query.LibraryID, err = strconv.ParseInt(library, 10, 64); err != nil {
+			return query, 0, invalid("The library must be a number.")
+		}
+	}
+	number = 1
+	if text := asked.Get("page"); text != "" {
+		if number, err = strconv.Atoi(text); err != nil || number < 1 || number > 1_000_000 {
+			return query, 0, invalid("The page must be a number from 1.")
+		}
+	}
+	query.Offset = (number - 1) * itemsPerPage
+	return query, number, nil
+}
+
+func (s *Server) getItem(_ http.ResponseWriter, r *http.Request) (any, error) {
+	id, err := pathID(r)
+	if err != nil {
+		return nil, err
+	}
+	return s.itemByID(r.Context(), id)
+}
+
+func (s *Server) postItem(_ http.ResponseWriter, r *http.Request) (any, error) {
+	wanted, err := decode[AddRequest](r)
+	if err != nil {
+		return nil, err
+	}
+	found, err := s.recall(wanted.LookupID)
+	if err != nil {
+		return nil, err
+	}
+	if found.probe.Media == nil {
+		return nil, invalid("Downloading whole playlists and channels comes in a later version. Paste the link of one video.")
+	}
+	decision, _, err := s.decide(r.Context(), found.probe, wanted.LibraryID)
+	if err != nil {
+		return nil, err
+	}
+	if wanted.ProfileID != 0 {
+		if _, err := s.Store.GetProfile(r.Context(), wanted.ProfileID); errors.Is(err, store.ErrNotFound) {
+			return nil, invalid("That quality does not exist any more. Choose another one.")
+		} else if err != nil {
+			return nil, err
+		}
+	}
+	route := store.Route{LibraryID: decision.LibraryID, RuleID: decision.RuleID, Reason: decision.Text}
+	item, err := s.Queue.Add(r.Context(), *found.probe.Media, route, wanted.ProfileID, wanted.Again)
+	if err != nil {
+		return nil, err
+	}
+	return s.showItem(r.Context(), item)
+}
+
+func (s *Server) postRetry(_ http.ResponseWriter, r *http.Request) (any, error) {
+	return s.changeJob(r, s.Queue.Retry)
+}
+
+func (s *Server) postCancel(_ http.ResponseWriter, r *http.Request) (any, error) {
+	return s.changeJob(r, s.Queue.Cancel)
+}
+
+func (s *Server) changeJob(r *http.Request, change func(context.Context, int64) error) (any, error) {
+	id, err := pathID(r)
+	if err != nil {
+		return nil, err
+	}
+	// Once begun it is finished, even if the browser leaves.
+	ctx := context.WithoutCancel(r.Context())
+	if err := change(ctx, id); err != nil {
+		return nil, err
+	}
+	job, err := s.Store.GetJob(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return s.itemByID(ctx, job.ItemID)
+}
+
+// ---- Status and the queue ----
+
+func (s *Server) getStatus(_ http.ResponseWriter, r *http.Request) (any, error) {
+	return s.status(r.Context())
+}
+
+func (s *Server) status(ctx context.Context) (Status, error) {
+	libraries, err := s.Store.ListLibraries(ctx)
+	if err != nil {
+		return Status{}, err
+	}
+	versions := s.Versions.Status()
+	updating, problem := s.Queue.UpdateStatus()
+	status := Status{
+		Version: s.Version, Paused: s.Queue.Paused(), Libraries: []LibraryHealth{},
+		Ytdlp: YtdlpStatus{Current: versions.Current, Channel: string(versions.Channel), Pinned: versions.Pinned,
+			Updating: updating, Problem: problem},
+	}
+	health := s.Queue.Health()
+	for _, library := range libraries {
+		state := health[library.ID]
+		status.Libraries = append(status.Libraries, LibraryHealth{
+			LibraryID: library.ID, Problem: state.Problem, FreeBytes: state.FreeBytes, TotalBytes: state.TotalBytes})
+	}
+	return status, nil
+}
+
+// thenStatus answers with the status after a change.
+func (s *Server) thenStatus(ctx context.Context, err error) (any, error) {
+	if err != nil {
+		return nil, err
+	}
+	return s.status(ctx)
+}
+
+func (s *Server) postPause(_ http.ResponseWriter, r *http.Request) (any, error) {
+	return s.thenStatus(r.Context(), s.Queue.Pause(r.Context()))
+}
+
+func (s *Server) postResume(_ http.ResponseWriter, r *http.Request) (any, error) {
+	return s.thenStatus(r.Context(), s.Queue.Resume(r.Context()))
+}
+
+func (s *Server) postUpdate(_ http.ResponseWriter, r *http.Request) (any, error) {
+	return s.thenStatus(r.Context(), s.Queue.UpdateNow())
+}
+
+func (s *Server) postRollback(_ http.ResponseWriter, r *http.Request) (any, error) {
+	return s.thenStatus(r.Context(), s.Queue.RollBack(context.WithoutCancel(r.Context())))
+}
+
+// sentences makes the joined errors of a validator readable.
+func sentences(err error) string {
+	lines := strings.Split(err.Error(), "\n")
+	for i, line := range lines {
+		lines[i] = queue.Sentence(errors.New(line))
+	}
+	return strings.Join(lines, " ")
+}

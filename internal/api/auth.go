@@ -1,0 +1,203 @@
+// The one account: first run, signing in and out, and the check every other route makes.
+package api
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	sessionCookie   = "dlish_session"
+	sessionLifetime = 30 * 24 * time.Hour
+
+	minPassword = 8
+	// maxCredential keeps the slow password hash from being fed megabytes.
+	maxCredential = 256
+)
+
+func (s *Server) getHealth(http.ResponseWriter, *http.Request) (any, error) {
+	return Health{Status: "ok", Version: s.Version}, nil
+}
+
+func (s *Server) getSession(_ http.ResponseWriter, r *http.Request) (any, error) {
+	if s.SuppressAuth {
+		return Session{SignedIn: true, Username: "development"}, nil
+	}
+	exists, err := s.Store.HasAccount(r.Context())
+	if err != nil || !exists {
+		return Session{SetupNeeded: !exists}, err
+	}
+	if s.requireSession(r) != nil {
+		return Session{}, nil
+	}
+	return s.signedIn(r.Context())
+}
+
+func (s *Server) signedIn(ctx context.Context) (Session, error) {
+	name, err := s.Store.Username(ctx)
+	return Session{SignedIn: true, Username: name}, err
+}
+
+// PasswordProblem says what is wrong with a new password, for the person choosing it, or nothing.
+func PasswordProblem(password string) string {
+	if len([]rune(password)) < minPassword {
+		return fmt.Sprintf("Use a password of at least %d characters.", minPassword)
+	}
+	if len(password) > maxCredential {
+		return fmt.Sprintf("Use a password of at most %d bytes.", maxCredential)
+	}
+	return ""
+}
+
+// postSetup creates the account. The database accepts only one, so of two requests that race here,
+// one wins and the other is told to sign in.
+func (s *Server) postSetup(w http.ResponseWriter, r *http.Request) (any, error) {
+	given, err := decode[Credentials](r)
+	if err != nil {
+		return nil, err
+	}
+	if exists, err := s.Store.HasAccount(r.Context()); err != nil {
+		return nil, err
+	} else if exists {
+		return nil, conflict("An account already exists. Sign in instead.")
+	}
+	name := strings.TrimSpace(given.Username)
+	if name == "" || len(name) > maxCredential {
+		return nil, invalid("Choose a name to sign in with.")
+	}
+	if problem := PasswordProblem(given.Password); problem != "" {
+		return nil, invalid(problem)
+	}
+	if err := s.Store.CreateAccount(r.Context(), name, given.Password); err != nil {
+		return nil, err
+	}
+	return s.startSession(w, r)
+}
+
+func (s *Server) postSession(w http.ResponseWriter, r *http.Request) (any, error) {
+	given, err := decode[Credentials](r)
+	if err != nil {
+		return nil, err
+	}
+	forget, allowed := s.logins.attempt(r.RemoteAddr, time.Now())
+	if !allowed {
+		return nil, &failure{http.StatusTooManyRequests, Error{Code: codeRateLimited,
+			Message: "That was too many wrong passwords. Wait five minutes, then try again."}}
+	}
+	if len(given.Username) > maxCredential || len(given.Password) > maxCredential {
+		return nil, invalid("That name or password is too long.")
+	}
+	if err := s.Store.CheckLogin(r.Context(), strings.TrimSpace(given.Username), given.Password); err != nil {
+		return nil, err
+	}
+	forget()
+	return s.startSession(w, r)
+}
+
+func (s *Server) startSession(w http.ResponseWriter, r *http.Request) (any, error) {
+	token, err := s.Store.CreateSession(r.Context(), sessionLifetime)
+	if err != nil {
+		return nil, err
+	}
+	http.SetCookie(w, cookieFor(r, token, int(sessionLifetime.Seconds())))
+	return s.signedIn(r.Context())
+}
+
+func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) (any, error) {
+	if cookie, err := r.Cookie(sessionCookie); err == nil {
+		if err := s.Store.DeleteSession(r.Context(), cookie.Value); err != nil {
+			return nil, err
+		}
+	}
+	http.SetCookie(w, cookieFor(r, "", -1))
+	return nil, nil
+}
+
+func cookieFor(r *http.Request, value string, maxAge int) *http.Cookie {
+	return &http.Cookie{
+		Name: sessionCookie, Value: value, Path: "/", MaxAge: maxAge,
+		HttpOnly: true, SameSite: http.SameSiteStrictMode,
+		// A forged header could only make the cookie stricter.
+		Secure: r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+	}
+}
+
+func (s *Server) requireSession(r *http.Request) error {
+	if s.SuppressAuth {
+		return nil
+	}
+	cookie, err := r.Cookie(sessionCookie)
+	if err != nil {
+		return &failure{http.StatusUnauthorized, Error{Code: codeUnauthorized, Message: "Sign in again."}}
+	}
+	return s.Store.CheckSession(r.Context(), cookie.Value)
+}
+
+// ---- Guessing passwords ----
+
+const (
+	// A person retries quickly after a typo, so a window of minutes beats a delay between tries.
+	loginWindow = 5 * time.Minute
+	loginTries  = 10
+	// loginTriesOverall bounds guessing from many addresses, and the processor time it costs.
+	loginTriesOverall = 100
+)
+
+// loginLimit counts recent wrong passwords by address.
+type loginLimit struct {
+	mu    sync.Mutex
+	tries map[netip.Prefix][]time.Time
+}
+
+func newLoginLimit() *loginLimit { return &loginLimit{tries: map[netip.Prefix][]time.Time{}} }
+
+// attempt counts a try before the password is checked, so that parallel guesses cannot slip through.
+// Call forget if it was right.
+func (l *loginLimit) attempt(remote string, now time.Time) (forget func(), allowed bool) {
+	key := addressKey(remote)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	total := 0
+	for address, times := range l.tries {
+		for len(times) > 0 && now.Sub(times[0]) >= loginWindow {
+			times = times[1:]
+		}
+		if l.tries[address] = times; len(times) == 0 {
+			delete(l.tries, address)
+		}
+		total += len(times)
+	}
+	if len(l.tries[key]) >= loginTries || total >= loginTriesOverall {
+		return nil, false
+	}
+	l.tries[key] = append(l.tries[key], now)
+	return func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		delete(l.tries, key)
+	}, true
+}
+
+// addressKey groups IPv6 by network, as one home has billions of addresses. Forwarding headers are
+// not used, because anyone can write them.
+func addressKey(remote string) netip.Prefix {
+	host, _, err := net.SplitHostPort(remote)
+	if err != nil {
+		host = remote
+	}
+	address, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.Prefix{}
+	}
+	bits := 64
+	if address = address.Unmap().WithZone(""); address.Is4() {
+		bits = 32
+	}
+	return netip.PrefixFrom(address, bits).Masked()
+}
