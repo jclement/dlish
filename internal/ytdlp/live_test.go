@@ -5,7 +5,10 @@ package ytdlp
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -86,4 +89,78 @@ func TestLiveRefusalIsBlocked(t *testing.T) {
 		_, err := runner.Probe(ctx, link)
 		_ = wantClass(t, err, model.ErrBlocked)
 	}
+}
+
+// Stops a download part-way, then resumes it in the same folder. The film comes as separate video
+// and audio, so this also covers merging, the thumbnail and sponsor marks.
+func TestLiveCancelResumeAndMerge(t *testing.T) {
+	t.Parallel()
+	runner, ctx := liveRunner(t)
+	request := Request{URL: liveFilm, Dir: t.TempDir(), Profile: model.Profile{
+		MaxHeight: 144, SponsorBlock: true, ExtraArgs: []string{"--limit-rate=2M"},
+	}}
+	first, cancel := context.WithCancel(ctx)
+	defer cancel()
+	_, err := runner.Download(first, request, func(p model.Progress) {
+		if p.Downloaded > 2<<20 {
+			cancel()
+		}
+	})
+	_ = wantClass(t, err, model.ErrCancelled)
+	partial, _ := filepath.Glob(filepath.Join(request.Dir, "*.part"))
+	if len(partial) == 0 {
+		t.Fatal("no partial file was kept")
+	}
+
+	request.Profile.ExtraArgs = nil
+	resumedAt, merged := int64(0), false
+	result, err := runner.Download(ctx, request, func(p model.Progress) {
+		if resumedAt == 0 {
+			resumedAt = p.Downloaded
+		}
+		merged = merged || p.Stage == "merge"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumedAt < 1<<20 || !merged {
+		t.Errorf("resumed at byte %d, merged %v", resumedAt, merged)
+	}
+	wantLiveRoles(t, result, RoleMedia, RoleInfo, RoleThumbnail)
+	streams, err := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-show_entries", "stream=codec_type,height",
+		"-of", "csv=p=0", mediaPath(result)).Output()
+	if err != nil || !strings.Contains(string(streams), "video,144") || !strings.Contains(string(streams), "audio") {
+		t.Errorf("streams %q, %v", streams, err)
+	}
+}
+
+func TestLiveAudioOnly(t *testing.T) {
+	t.Parallel()
+	runner, ctx := liveRunner(t)
+	result, err := runner.Download(ctx, Request{URL: liveTrailer, Dir: t.TempDir(), Profile: model.Profile{AudioOnly: true}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLiveRoles(t, result, RoleMedia, RoleInfo)
+	if extension := filepath.Ext(mediaPath(result)); !slices.Contains(audioExtensions, extension) {
+		t.Errorf("got a %s file, want audio", extension)
+	}
+}
+
+func wantLiveRoles(t *testing.T, result Result, roles ...Role) {
+	t.Helper()
+	for _, role := range roles {
+		if !slices.ContainsFunc(result.Files, func(file File) bool { return file.Role == role }) {
+			t.Errorf("no %s in %+v", role, result.Files)
+		}
+	}
+}
+
+func mediaPath(result Result) string {
+	for _, file := range result.Files {
+		if file.Role == RoleMedia {
+			return file.Path
+		}
+	}
+	return ""
 }
