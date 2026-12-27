@@ -89,7 +89,7 @@ func TestDownloadArgs(t *testing.T) {
 		"--sub-langs en,pt-BR,de.*", "--write-auto-subs", "--sponsorblock-mark", "--ffmpeg-location /opt/ffmpeg",
 		"--no-cache-dir", "--remux-video mkv", "--embed-chapters", "--write-info-json",
 		"--break-match-filters !is_live", "--downloader rtmp:ffmpeg", "--downloader m3u8:native",
-		"--downloader-args ffmpeg_i:-protocol_whitelist http,https,httpproxy,tcp,tls,crypto,data",
+		"--downloader-args ffmpeg_i:-protocol_whitelist http,tcp,crypto,data",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("missing %q in %q", want, joined)
