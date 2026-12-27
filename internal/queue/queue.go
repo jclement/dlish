@@ -1,0 +1,383 @@
+// Package queue runs downloads: it claims jobs from the store, drives yt-dlp and filing, and decides
+// what a failure means. It also owns what surrounds that: looking links up, choosing where something
+// is filed, keeping yt-dlp fresh, and watching library disks.
+//
+// The database is the truth. Everything kept only in memory here can be lost at any moment.
+package queue
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/rand/v2"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/jclement/dlish/internal/model"
+	"github.com/jclement/dlish/internal/store"
+	"github.com/jclement/dlish/internal/updater"
+	"github.com/jclement/dlish/internal/ytdlp"
+)
+
+const (
+	// DefaultMaxDownloads is how many downloads run at once until someone changes it.
+	DefaultMaxDownloads = 3
+	// SettingMaxDownloads and SettingAutoUpdate name settings in the store.
+	SettingMaxDownloads = "max_downloads"
+	SettingAutoUpdate   = "auto_update"
+	settingPaused       = "paused"
+
+	lease = 2 * time.Minute
+	// stopLimit is how long Run waits for work to stop. yt-dlp gets 10 seconds of it to close its
+	// files; the rest lets filing finish. Containers are commonly killed after 30 seconds.
+	stopLimit = 25 * time.Second
+	// recordLimit bounds writing down how a run ended, which happens even during shutdown.
+	recordLimit = 10 * time.Second
+)
+
+// Reasons for stopping a run. They travel as the cause of its context.
+var (
+	errPaused    = errors.New("downloads were paused")
+	errStopping  = errors.New("dlish is stopping")
+	errCancelled = errors.New("the download was cancelled")
+)
+
+// Versions is the part of updater.Updater the queue uses.
+type Versions interface {
+	Use() (updater.Binary, func())
+	UsePrevious() (updater.Binary, func(), bool)
+	Update(ctx context.Context) (updater.Binary, bool, error)
+	Rollback(reason string) (updater.Binary, error)
+	Status() updater.Status
+}
+
+// Config is what a queue needs. Everything but Gap is required.
+type Config struct {
+	Store    *store.Store
+	Versions Versions
+	// Runner says how to run yt-dlp. Its Bin is filled in for each run.
+	Runner ytdlp.Runner
+	// Gap is the pause between two downloads from one site. Nil means 5 to 10 seconds.
+	Gap func() time.Duration
+}
+
+// Queue runs downloads while Run does. Its other methods are safe to call at any time.
+type Queue struct {
+	Config
+	Changes *Changes
+
+	// control serialises claiming, pausing, retrying and cancelling, so that none of them sees a job
+	// that another is halfway through changing.
+	control sync.Mutex
+	wake    chan struct{}
+	workers sync.WaitGroup
+
+	mu       sync.Mutex // guards the fields below
+	runs     map[int64]*run
+	siteFree map[string]time.Time // when a site's next download may start
+	paused   bool
+	hold     *diskHold
+	stopping bool
+
+	trial    trial
+	updates  updates
+	health   health
+	crashAt  func(stage string) // replaced in tests, to die at a chosen moment
+	schedule schedule
+}
+
+// New prepares a queue and reads whether it is paused. Call Run to start it.
+func New(ctx context.Context, cfg Config) (*Queue, error) {
+	if cfg.Gap == nil {
+		cfg.Gap = func() time.Duration { return 5*time.Second + rand.N(5*time.Second) }
+	}
+	q := &Queue{
+		Config: cfg, Changes: newChanges(), wake: make(chan struct{}, 1),
+		runs: map[int64]*run{}, siteFree: map[string]time.Time{},
+		crashAt: func(string) {}, schedule: defaultSchedule,
+	}
+	paused, err := cfg.Store.GetSetting(ctx, settingPaused, "false")
+	if err != nil {
+		return nil, err
+	}
+	q.paused = paused == "true"
+	if err := q.trial.load(ctx, cfg.Store); err != nil {
+		return nil, err
+	}
+	if err := q.updates.load(ctx, cfg.Store); err != nil {
+		return nil, err
+	}
+	return q, nil
+}
+
+// Run works until ctx ends, then stops downloads so that they can be resumed and lets filing
+// finish. It must be the only dlish using the database: jobs left running are taken over at once.
+// An error means some work did not stop in time; the next start recovers it.
+func (q *Queue) Run(ctx context.Context) error {
+	lost, err := q.Store.TakeOverJobs(ctx)
+	if err != nil && ctx.Err() == nil {
+		return err
+	}
+	if lost > 0 {
+		slog.Info("downloads were interrupted by a crash and will continue", "count", lost)
+	}
+	background, stopBackground := context.WithCancel(ctx)
+	defer stopBackground()
+	q.updates.start(background)
+	q.workers.Go(func() { q.watchLibraries(background) })
+	q.workers.Go(func() { q.updateDaily(background) })
+	for ctx.Err() == nil {
+		next := q.fill(ctx)
+		select {
+		case <-ctx.Done():
+		case <-q.wake:
+		case <-time.After(next):
+		}
+	}
+	return q.stop()
+}
+
+func (q *Queue) stop() error {
+	q.mu.Lock()
+	q.stopping = true
+	q.mu.Unlock()
+	q.interrupt(errStopping)
+	stopped := make(chan struct{})
+	go func() { q.workers.Wait(); close(stopped) }()
+	select {
+	case <-stopped:
+		return nil
+	case <-time.After(stopLimit):
+		return errors.New("some downloads did not stop in time and will be recovered at the next start")
+	}
+}
+
+// Wake makes the queue look for work now.
+func (q *Queue) Wake() {
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
+}
+
+// fill starts every job that may start, and returns when to look again.
+func (q *Queue) fill(ctx context.Context) time.Duration {
+	q.control.Lock()
+	defer q.control.Unlock()
+	for ctx.Err() == nil {
+		if q.isHeld(ctx) {
+			return q.schedule.poll
+		}
+		limit := q.maxDownloads(ctx)
+		busy, next, running := q.busySites()
+		if running >= limit {
+			return next
+		}
+		job, err := q.Store.ClaimJob(ctx, lease, q.Versions.Status().Current, busy...)
+		if errors.Is(err, store.ErrNoJob) {
+			return next
+		}
+		if err != nil {
+			if ctx.Err() == nil {
+				slog.Error("looking for the next download", "error", err)
+			}
+			return q.schedule.poll
+		}
+		q.begin(job)
+	}
+	return q.schedule.poll
+}
+
+// begin starts a claimed job. The caller holds control.
+func (q *Queue) begin(job store.Job) {
+	// Not a child of Run's context: stopping goes through interrupt, which says why.
+	ctx, cancel := context.WithCancelCause(context.Background())
+	r := &run{job: job, ctx: ctx, cancel: cancel}
+	q.mu.Lock()
+	q.runs[job.ID] = r
+	q.mu.Unlock()
+	q.workers.Go(func() { q.work(r) })
+}
+
+// finish forgets a run whose result is recorded.
+func (q *Queue) finish(r *run) {
+	q.mu.Lock()
+	delete(q.runs, r.job.ID)
+	q.siteFree[r.job.Site] = time.Now().Add(q.Gap())
+	q.mu.Unlock()
+	q.Changes.Item(r.job.ItemID)
+	q.Wake()
+}
+
+// busySites lists the sites whose gap is not over, and when the first of them ends.
+func (q *Queue) busySites() (sites []string, next time.Duration, running int) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	next = q.schedule.poll
+	for site, free := range q.siteFree {
+		wait := time.Until(free)
+		if wait <= 0 {
+			delete(q.siteFree, site)
+			continue
+		}
+		sites, next = append(sites, site), min(next, wait)
+	}
+	return sites, next, len(q.runs)
+}
+
+func (q *Queue) isHeld(ctx context.Context) bool {
+	q.mu.Lock()
+	paused, hold := q.paused || q.stopping, q.hold
+	q.mu.Unlock()
+	if paused {
+		return true
+	}
+	if hold == nil || !hold.isOver() {
+		return hold != nil
+	}
+	q.liftHold()
+	q.hurryJobs(ctx, model.ErrDiskFull)
+	return false
+}
+
+func (q *Queue) maxDownloads(ctx context.Context) int {
+	text, err := q.Store.GetSetting(ctx, SettingMaxDownloads, strconv.Itoa(DefaultMaxDownloads))
+	number, parseErr := strconv.Atoi(text)
+	if err != nil || parseErr != nil || number < 1 {
+		return DefaultMaxDownloads
+	}
+	return number
+}
+
+// ---- What a person can do ----
+
+// Paused reports whether someone paused the queue.
+func (q *Queue) Paused() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.paused
+}
+
+// Pause stops running downloads, keeping what they have, and starts no more. Files being moved into
+// a library are finished first.
+func (q *Queue) Pause(ctx context.Context) error { return q.setPaused(ctx, true) }
+
+// Resume undoes Pause.
+func (q *Queue) Resume(ctx context.Context) error { return q.setPaused(ctx, false) }
+
+func (q *Queue) setPaused(ctx context.Context, paused bool) error {
+	q.control.Lock()
+	defer q.control.Unlock()
+	if err := q.Store.SetSetting(ctx, settingPaused, strconv.FormatBool(paused)); err != nil {
+		return err
+	}
+	q.mu.Lock()
+	q.paused = paused
+	q.mu.Unlock()
+	if paused {
+		q.interrupt(errPaused)
+	}
+	q.Changes.Status()
+	q.Wake()
+	return nil
+}
+
+func (q *Queue) interrupt(why error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, r := range q.runs {
+		r.cancel(why)
+	}
+}
+
+// Retry runs a waiting or stuck job as soon as possible. Asking for one also lifts whatever held it
+// back: its site's pause, or a full disk.
+func (q *Queue) Retry(ctx context.Context, jobID int64) error {
+	q.control.Lock()
+	defer q.control.Unlock()
+	if err := q.Store.RetryJob(ctx, jobID); err != nil {
+		return err
+	}
+	q.liftHold()
+	q.changed(ctx, jobID)
+	q.Wake()
+	return nil
+}
+
+// RetrySignIn retries every job that stopped because site wants a signed-in account. Call it when
+// cookies for the site were added.
+func (q *Queue) RetrySignIn(ctx context.Context, site string) error {
+	stuck, err := q.Store.ListJobs(ctx, -1, model.JobNeedsUser)
+	if err != nil {
+		return err
+	}
+	for _, job := range stuck {
+		signIn := job.ErrorClass == model.ErrNeedsLogin || job.ErrorClass == model.ErrMembersOnly
+		if signIn && job.Site == siteKey(site) {
+			if err := q.Retry(ctx, job.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// Cancel stops a job for good and deletes what it downloaded. If filing had begun and failed, it
+// takes back what this job placed in the library, and nothing else. Once the video itself is in
+// the library it returns filing.ErrFiled, and while filing runs store.ErrFiling.
+func (q *Queue) Cancel(ctx context.Context, jobID int64) error {
+	q.control.Lock()
+	defer q.control.Unlock()
+	job, err := q.Store.GetJob(ctx, jobID)
+	if err != nil {
+		return err
+	}
+	if job.State == model.JobNeedsUser {
+		if err := q.undoFiling(ctx, job); err != nil {
+			return err
+		}
+	}
+	if err := q.Store.CancelJob(ctx, jobID); err != nil {
+		return err
+	}
+	q.mu.Lock()
+	r := q.runs[jobID]
+	if r != nil {
+		r.cancel(errCancelled) // the run discards its staging folder once yt-dlp has stopped
+	}
+	q.mu.Unlock()
+	if r == nil {
+		q.discard(ctx, job)
+	}
+	q.changed(ctx, jobID)
+	return nil
+}
+
+// changed tells the interface about a job's item.
+func (q *Queue) changed(ctx context.Context, jobID int64) {
+	if job, err := q.Store.GetJob(ctx, jobID); err == nil {
+		q.Changes.Item(job.ItemID)
+	}
+}
+
+// Progress returns the live progress of a running job.
+func (q *Queue) Progress(jobID int64) (Progress, bool) {
+	q.mu.Lock()
+	r := q.runs[jobID]
+	q.mu.Unlock()
+	if r == nil {
+		return Progress{}, false
+	}
+	return r.meter.read()
+}
+
+// library reads an item's library, which it always has while a job is open.
+func (q *Queue) library(ctx context.Context, item store.Item) (model.Library, error) {
+	library, err := q.Store.GetLibrary(ctx, item.Route.LibraryID)
+	if err != nil {
+		return library, fmt.Errorf("finding the library of %q: %w", item.Media.Title, err)
+	}
+	return library, nil
+}
