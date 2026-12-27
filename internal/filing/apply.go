@@ -1,6 +1,10 @@
 // Applying a plan. Every step is written to a journal before it happens, so after a crash the
 // same call picks up where it stopped. The rule for each step: work out from the disk what
 // already happened, and if that is not certain, stop without touching anything.
+//
+// The journal and the library are usually on different disks, and a power cut can take back what one
+// of them had not written yet. So the journal is a hint and the library is the truth: staging, which
+// may hold the only copy, is deleted only after every file was seen in its place.
 package filing
 
 import (
@@ -76,17 +80,20 @@ func Apply(ctx context.Context, job int64, req Request, journal Journal) (Result
 	return newFiler(root, journal).apply(ctx, job, req)
 }
 
-// filer carries one Apply call. link and checkpoint are replaced in tests, to imitate a
-// filesystem without hard links and a crash.
+// filer carries one Apply call. link, flush and checkpoint are replaced in tests, to imitate a
+// filesystem without hard links, to see what was flushed when, and to crash.
 type filer struct {
 	root       *os.Root
 	journal    Journal
 	link       func(from, to string) error
+	flush      func(name string) error // writes a file or folder to the disk itself
 	checkpoint func(name string) error
 }
 
 func newFiler(root *os.Root, journal Journal) *filer {
-	return &filer{root: root, journal: journal, link: root.Link, checkpoint: func(string) error { return nil }}
+	f := &filer{root: root, journal: journal, link: root.Link, checkpoint: func(string) error { return nil }}
+	f.flush = f.sync
+	return f
 }
 
 func (f *filer) apply(ctx context.Context, job int64, req Request) (Result, error) {
@@ -111,10 +118,54 @@ func (f *filer) apply(ctx context.Context, job int64, req Request) (Result, erro
 	if err := f.save(ctx, entry); err != nil {
 		return Result{}, err
 	}
-	if err := f.root.RemoveAll(entry.Staging); err != nil {
-		return Result{}, fmt.Errorf("deleting staging folder: %w", err)
+	allThere, err := f.confirmAll(&entry)
+	if err != nil {
+		return Result{}, err
+	}
+	if allThere {
+		if err := f.root.RemoveAll(entry.Staging); err != nil {
+			return Result{}, fmt.Errorf("deleting staging folder: %w", err)
+		}
 	}
 	return entry.result(), f.checkpoint("cleaned")
+}
+
+// confirmAll looks at every destination before staging may go, and moves again what a power cut took
+// back. It fails if the video is not in the library.
+//
+// A sidecar can be gone or changed with no copy left in staging, because a person edited it. That is
+// no reason to fail the job for ever, so it is left out of the result if it is gone, and allThere is
+// false: staging then stays, at the cost of a small folder.
+func (f *filer) confirmAll(entry *journalEntry) (allThere bool, err error) {
+	allThere = true
+	present := entry.Moves[:0:0]
+	for _, move := range entry.Moves {
+		info, err := f.root.Lstat(move.To)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return false, fmt.Errorf("checking %s: %w", move.To, err)
+		}
+		isGone := f.isGone(path.Join(entry.Staging, move.From))
+		inPlace := err == nil && info.Mode().IsRegular() && info.Size() == move.Size
+		if err == nil && move.KeepExisting {
+			// Someone else's file may stay as it is, but an empty one can be our own claim on the name.
+			inPlace = isGone || info.Size() > 0 || move.Size == 0
+		}
+		if !inPlace && move.Kind != FileMedia && isGone {
+			allThere = false
+			if err == nil {
+				present = append(present, move)
+			}
+			continue
+		}
+		if !inPlace {
+			if err := f.place(entry.Staging, &move, true); err != nil {
+				return false, fmt.Errorf("filing %s again: %w", move.To, err)
+			}
+		}
+		present = append(present, move)
+	}
+	entry.Moves = present
+	return allThere, nil
 }
 
 func (e journalEntry) result() Result {
@@ -312,9 +363,16 @@ func (f *filer) isFree(plan *Plan, media model.Media) (bool, error) {
 		return false, nil
 	}
 	for _, name := range existing {
-		if _, extension, _ := cutLast(name, "."); slices.Contains(mediaExtensions, strings.ToLower(extension)) {
-			return false, &AlreadyFiledError{Path: path.Join(folder, name), Files: f.describe(folder, base, existing)}
+		if _, extension, _ := cutLast(name, "."); !slices.Contains(mediaExtensions, strings.ToLower(extension)) {
+			continue
 		}
+		// The caller drops the download for this file, so it must really be a video, and stay one.
+		video := path.Join(folder, name)
+		if info, err := f.root.Lstat(video); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			return false, nil
+		}
+		f.flushPlaced(video)
+		return false, &AlreadyFiledError{Path: video, Files: f.describe(folder, base, existing)}
 	}
 	for i := range plan.Moves {
 		if plan.Moves[i].Kind != FileMedia {
@@ -429,7 +487,7 @@ func (f *filer) settle(from string, move *Move, staged, existing fs.FileInfo, ma
 		}
 		if same {
 			move.Found = !mayHaveBegun
-			return f.removeStaged(from)
+			return f.removeStaged(from, move.To)
 		}
 	}
 	if move.KeepExisting {
@@ -441,7 +499,7 @@ func (f *filer) settle(from string, move *Move, staged, existing fs.FileInfo, ma
 // moveInto moves a file to a free name. rename(2) silently replaces whatever is there, so a hard
 // link comes first: creating one fails if the name is taken, with no gap for a race.
 func (f *filer) moveInto(from string, move *Move) error {
-	if err := f.sync(from); err != nil {
+	if err := f.flush(from); err != nil {
 		return fmt.Errorf("flushing the download to disk: %w", err)
 	}
 	err := f.link(from, move.To)
@@ -449,7 +507,7 @@ func (f *filer) moveInto(from string, move *Move) error {
 		if err := f.checkpoint("linked"); err != nil {
 			return err
 		}
-		return f.removeStaged(from)
+		return f.removeStaged(from, move.To)
 	}
 	if errors.Is(err, fs.ErrExist) {
 		return f.lostRace(move)
@@ -484,13 +542,13 @@ func (f *filer) rename(from, to string) error {
 	if err := f.root.Rename(from, to); err != nil {
 		return fmt.Errorf("moving into the library: %w", err)
 	}
-	f.syncFolder(path.Dir(to))
+	f.flushPlaced(to)
 	return f.checkpoint("renamed")
 }
 
-// removeStaged drops the staging name of a file that is safely in the library.
-func (f *filer) removeStaged(from string) error {
-	f.syncFolder(path.Dir(from))
+// removeStaged drops the staging name of a file, once its name in the library is on the disk.
+func (f *filer) removeStaged(from, to string) error {
+	f.flushPlaced(to)
 	if err := f.root.Remove(from); err != nil {
 		return fmt.Errorf("removing staged file: %w", err)
 	}
@@ -505,9 +563,16 @@ func (f *filer) sync(name string) error {
 	return errors.Join(file.Sync(), file.Close())
 }
 
-// syncFolder makes a rename durable where the filesystem allows it. Many network filesystems
-// refuse, and there is nothing better to do then, so errors are ignored.
-func (f *filer) syncFolder(name string) { _ = f.sync(name) }
+// flushPlaced makes a file in the library durable, with every folder above it, since each may be
+// new. Many network filesystems refuse to flush a folder and there is nothing better to do then, so
+// errors are ignored. That is one reason for confirmAll.
+func (f *filer) flushPlaced(name string) {
+	_ = f.flush(name)
+	for name != "." {
+		name = path.Dir(name)
+		_ = f.flush(name)
+	}
+}
 
 func (f *filer) isSameFile(a, b string, aInfo, bInfo fs.FileInfo) (bool, error) {
 	if os.SameFile(aInfo, bInfo) {
@@ -563,10 +628,14 @@ func Undo(ctx context.Context, library model.Library, journal Journal) error {
 		return err
 	}
 	last := len(entry.Moves) - 1
-	if entry.Step > last || entry.Step == last && f.isGone(path.Join(entry.Staging, entry.Moves[last].From)) {
+	video := entry.Moves[last]
+	// The journal alone does not prove it: a power cut may have taken the video out again.
+	placed, err := f.root.Lstat(video.To)
+	isPlaced := err == nil && placed.Mode().IsRegular() && placed.Size() == video.Size
+	if isPlaced && (entry.Step > last || entry.Step == last && f.isGone(path.Join(entry.Staging, video.From))) {
 		return ErrFiled
 	}
-	for step, move := range entry.Moves[:entry.Step+1] {
+	for step, move := range entry.Moves[:min(entry.Step, last)+1] {
 		if !f.placedHere(entry.Staging, move, step < entry.Step) {
 			continue
 		}

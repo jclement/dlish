@@ -2,6 +2,7 @@ package filing
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"maps"
@@ -172,6 +173,7 @@ func applyWithCrash(t *testing.T, req Request, journal Journal, hardLinks bool, 
 	if !hardLinks {
 		filer.link = func(string, string) error { return errors.ErrUnsupported }
 	}
+	filer.flush = func(string) error { return nil } // slow, and a simulated crash cannot tell
 	filer.checkpoint = func(string) error {
 		at--
 		if at == -1 {
@@ -513,4 +515,180 @@ func TestCheckMounted(t *testing.T) {
 	}
 	must(t, InitLibrary(dir))
 	must(t, CheckMounted(dir))
+}
+
+// losePower imitates a disk that forgot every folder change of a filing while the journal, on another
+// disk, kept its notes: whatever moved into the library is back in staging. claims leaves the empty
+// file with which a move without hard links begins.
+func losePower(t *testing.T, library model.Library, journal *memoryJournal, claims bool) {
+	t.Helper()
+	var entry journalEntry
+	must(t, json.Unmarshal(journal.entry, &entry))
+	for _, move := range entry.Moves {
+		staged, placed := filepath.Join(library.Path, entry.Staging, move.From), filepath.Join(library.Path, move.To)
+		if _, err := os.Lstat(staged); err == nil {
+			must(t, os.RemoveAll(placed))
+			continue
+		}
+		must(t, os.Rename(placed, staged))
+		if claims {
+			must(t, os.WriteFile(placed, nil, 0o644))
+		}
+	}
+}
+
+func TestPowerCutAtEveryStep(t *testing.T) {
+	want := stage(t, episode(), download())
+	if _, err := Apply(t.Context(), jobID, want, &memoryJournal{}); err != nil {
+		t.Fatal(err)
+	}
+	for name, claims := range map[string]bool{"nothing left": false, "claims left": true} {
+		t.Run(name, func(t *testing.T) {
+			finished := false
+			for at := 0; ; at++ {
+				req, journal := stage(t, episode(), download()), &memoryJournal{}
+				_, err := applyWithCrash(t, req, journal, !claims, at)
+				if err == nil {
+					break
+				}
+				if journal.entry == nil {
+					continue
+				}
+				var entry journalEntry
+				must(t, json.Unmarshal(journal.entry, &entry))
+				if _, err := os.Stat(filepath.Join(req.Library.Path, entry.Staging)); err != nil {
+					continue // staging went last, after everything was seen in place
+				}
+				finished = finished || entry.Step == len(entry.Moves)
+				losePower(t, req.Library, journal, claims)
+				if _, err := Apply(t.Context(), jobID, req, journal); err != nil {
+					t.Fatalf("crash %d: %v", at, err)
+				}
+				if got, want := readTree(t, req.Library), readTree(t, want.Library); !reflect.DeepEqual(got, want) {
+					t.Fatalf("crash %d: tree %q", at, slices.Sorted(maps.Keys(got)))
+				}
+			}
+			if !finished {
+				t.Error("never lost power after the last step")
+			}
+		})
+	}
+}
+
+// finishedButNotCleaned runs a filing up to the point where only staging is left to delete.
+func finishedButNotCleaned(t *testing.T) (Request, *memoryJournal, journalEntry) {
+	t.Helper()
+	var entry journalEntry
+	for at := 0; ; at++ {
+		req, journal := stage(t, episode(), download()), &memoryJournal{}
+		if _, err := applyWithCrash(t, req, journal, true, at); err == nil {
+			t.Fatal("no such point")
+		}
+		if journal.entry == nil {
+			continue
+		}
+		must(t, json.Unmarshal(journal.entry, &entry))
+		if entry.Step == len(entry.Moves) {
+			return req, journal, entry
+		}
+	}
+}
+
+func TestStagingStaysWhileAnythingIsMissing(t *testing.T) {
+	for name, damage := range map[string]func(t *testing.T, video, staged string){
+		"the video is nowhere": func(t *testing.T, video, _ string) { must(t, os.Remove(video)) },
+		"the video is cut short": func(t *testing.T, video, staged string) {
+			must(t, os.Rename(video, staged))
+			must(t, os.WriteFile(video, []byte("the"), 0o644))
+		},
+		"the video is cut short and not in staging": func(t *testing.T, video, _ string) { must(t, os.WriteFile(video, []byte("the"), 0o644)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			req, journal, entry := finishedButNotCleaned(t)
+			staging, last := filepath.Join(req.Library.Path, entry.Staging), entry.Moves[len(entry.Moves)-1]
+			writeFile(t, filepath.Join(staging, "evidence"), "x")
+			damage(t, filepath.Join(req.Library.Path, last.To), filepath.Join(staging, last.From))
+			if _, err := Apply(t.Context(), jobID, req, journal); err == nil {
+				t.Error("it reported success")
+			}
+			if _, err := os.Stat(filepath.Join(staging, "evidence")); err != nil {
+				t.Errorf("staging was deleted: %v", err)
+			}
+		})
+	}
+}
+
+// Someone may edit or delete a sidecar in the moment before the job ends. That must neither fail the
+// job for good nor delete staging.
+func TestChangedSidecarDoesNotBlockTheJob(t *testing.T) {
+	req, journal, entry := finishedButNotCleaned(t)
+	must(t, os.Remove(filepath.Join(req.Library.Path, entry.Moves[0].To)))
+	result, err := Apply(t.Context(), jobID, req, journal)
+	if err != nil || len(result.Files) != len(entry.Moves)-1 {
+		t.Errorf("%d files, %v", len(result.Files), err)
+	}
+	if _, err := os.Stat(filepath.Join(req.Library.Path, entry.Staging)); err != nil {
+		t.Errorf("staging was deleted: %v", err)
+	}
+}
+
+func TestUndoAfterAPowerCut(t *testing.T) {
+	req, journal, _ := finishedButNotCleaned(t)
+	losePower(t, req.Library, journal, false)
+	if err := Undo(t.Context(), req.Library, journal); err != nil {
+		t.Errorf("the video is not in the library, yet: %v", err)
+	}
+	req, journal, _ = finishedButNotCleaned(t)
+	if err := Undo(t.Context(), req.Library, journal); !errors.Is(err, ErrFiled) {
+		t.Errorf("the video is in the library, yet: %v", err)
+	}
+}
+
+// Taking an empty file for the video would delete the download.
+func TestEmptyFileIsNotTheVideo(t *testing.T) {
+	req := episode()
+	req.Library.Layout = model.LayoutVideo
+	req = stage(t, req, download())
+	const base = "Copper Kettle/2026-12-26 - Descaling [dQx3]"
+	writeFile(t, filepath.Join(req.Library.Path, base+".mkv"), "")
+	writeFile(t, filepath.Join(req.Library.Path, base+".info.json"), download()["media.info.json"])
+	result, err := Apply(t.Context(), jobID, req, &memoryJournal{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := readTree(t, req.Library)[result.Files[len(result.Files)-1].Path]; got != "the video" {
+		t.Errorf("the library has %q", got)
+	}
+}
+
+// A name in the library must be on the disk, with all folders above it, before the one in staging goes.
+func TestDestinationIsFlushedFirst(t *testing.T) {
+	for name, hardLinks := range map[string]bool{"hard links": true, "no hard links": false} {
+		t.Run(name, func(t *testing.T) {
+			req := stage(t, episode(), download())
+			root, err := openLibrary(req.Library)
+			must(t, err)
+			defer func() { _ = root.Close() }()
+			f, flushed, gone := newFiler(root, &memoryJournal{}), map[string]bool{}, 0
+			if !hardLinks {
+				f.link = func(string, string) error { return errors.ErrUnsupported }
+			}
+			f.flush = func(name string) error { flushed[name] = true; return f.sync(name) }
+			f.checkpoint = func(point string) error {
+				switch point {
+				case "after journal":
+					clear(flushed)
+				case "unlinked", "renamed":
+					gone++
+					if !flushed["."] || !flushed["Copper Kettle [UCxxxx]"] || len(flushed) < 4 {
+						t.Errorf("only %q was flushed", slices.Sorted(maps.Keys(flushed)))
+					}
+				}
+				return nil
+			}
+			if _, err := f.apply(t.Context(), jobID, req); err != nil || gone != 7 {
+				t.Errorf("%d files, %v", gone, err)
+			}
+		})
+	}
 }

@@ -47,6 +47,10 @@ The database is the truth: a crash at any point leaves a job that the next start
 whose filing had begun goes straight back to filing. A lock on the config folder keeps a second dlish
 out, which is what makes taking over at once safe.
 
+- **The library is the truth, not the journal.** They are usually on different disks, and a power cut
+  can take back what one had not written yet. A file and its folders are flushed before its name in
+  staging goes, and staging is deleted only after every file was seen in the library with its size.
+  A filing that finds one gone moves it again, or stops and keeps staging.
 - **Waiting is not failing.** A rate limit, a full disk, a disk that is not mounted and a stream that
   has not ended do not use up attempts. A rate limit pauses the site; a full disk pauses everything
   until 1 GB more is free or someone asks for a retry.

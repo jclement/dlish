@@ -490,6 +490,10 @@ func TestVideoAlreadyOnDisk(t *testing.T) {
 	if job := w.untilJob(second, model.JobDone); job.ErrorClass != "" {
 		t.Errorf("job: %+v", job)
 	}
+	// Staging goes a moment after the job is done.
+	w.until("staging to be cleared", func() bool {
+		return !slices.ContainsFunc(w.tree(), func(name string) bool { return strings.HasPrefix(name, ".dlish/") })
+	})
 	w.wantFiled(second)
 	if after := w.tree(); !slices.Equal(before, after) {
 		t.Errorf("the library changed from %q to %q", before, after)
