@@ -28,6 +28,21 @@ export interface Error {
   detail?: string;
 }
 /**
+ * Meta comes beside "data" in answers that have pages: {"data": [...], "meta": {...}}.
+ */
+export interface Meta {
+  total: number /* int */; // on all pages
+  page: number /* int */; // from 1
+  per_page: number /* int */;
+}
+/**
+ * Health is the answer of the one route that monitoring tools use.
+ */
+export interface Health {
+  status: string; // always "ok"
+  version: string;
+}
+/**
  * Session tells the web app which of its three front doors to show.
  */
 export interface Session {
@@ -82,6 +97,12 @@ export interface LookupRequest {
    * LibraryID previews a different library from the one the rules choose. Zero follows the rules.
    */
   library_id?: number /* int64 */;
+}
+/**
+ * PreviewRequest asks where a lookup would go. Zero follows the rules as they are now.
+ */
+export interface PreviewRequest {
+  library_id: number /* int64 */;
 }
 /**
  * Lookup is the answer. Exactly one of Media and Listing is set.

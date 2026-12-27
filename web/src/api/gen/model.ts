@@ -4,7 +4,7 @@
 // source: model.go
 /*
 Package model holds the types every other package shares. It has no logic beyond small
-validity helpers and imports nothing from dlish, so any package may depend on it.
+helpers and imports nothing from dlish, so any package may depend on it.
 */
 
 /**
@@ -56,6 +56,10 @@ export interface Media {
   StartsAt: string; // scheduled start of an upcoming stream; zero otherwise
   Thumbnail: string;
   SizeBytes: number /* int64 */; // estimate; zero when unknown
+  /**
+   * AudioExt is the file type an audio-only download would have, such as "opus". Empty when unknown.
+   */
+  AudioExt: string;
 }
 /**
  * Listing is a playlist or channel found by a probe.
@@ -196,6 +200,7 @@ export const ErrUnknown: ErrorClass = "unknown";
  */
 export interface Progress {
   Stage: string; // "download", "merge" or "file"
+  File: string; // what is being fetched; it changes when the audio follows the video
   Downloaded: number /* int64 */;
   Total: number /* int64 */; // zero when unknown
   Speed: number /* float64 */; // bytes per second

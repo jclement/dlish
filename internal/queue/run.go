@@ -1,0 +1,379 @@
+// One job, from claim to a filed video or a recorded failure.
+package queue
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
+	"time"
+
+	"github.com/jclement/dlish/internal/filing"
+	"github.com/jclement/dlish/internal/model"
+	"github.com/jclement/dlish/internal/store"
+	"github.com/jclement/dlish/internal/ytdlp"
+)
+
+// progressEvery limits how often progress is announced. yt-dlp reports twice as often.
+const progressEvery = time.Second
+
+// run is one job at work.
+type run struct {
+	job    store.Job
+	ctx    context.Context // ends early on pause, shutdown, cancel or a lost lease; the cause says which
+	cancel context.CancelCauseFunc
+	meter  meter
+
+	item    store.Item
+	version string // yt-dlp used; empty if none ran
+	// secondOpinion is set when the previous yt-dlp ran, because the current one failed on this video.
+	secondOpinion bool
+}
+
+func (q *Queue) work(r *run) {
+	defer r.cancel(nil)
+	// Not the run's context: files on their way into a library need the lease after a pause too.
+	renewing, stopRenewing := context.WithCancel(context.Background())
+	renewed := make(chan struct{})
+	go func() { defer close(renewed); q.keepLease(renewing, r) }()
+	q.Changes.Item(r.job.ItemID)
+
+	err := q.process(r)
+	stopRenewing()
+	<-renewed
+	// Someone who cancels meanwhile finds the job either running or settled, never between the two.
+	q.control.Lock()
+	defer q.control.Unlock()
+	// Recording the result must not fail because dlish is stopping.
+	ctx, cancel := context.WithTimeout(context.Background(), recordLimit)
+	defer cancel()
+	q.record(ctx, r, err)
+	q.finish(r)
+}
+
+func (q *Queue) keepLease(ctx context.Context, r *run) {
+	job := r.job // a copy, as RenewLease changes it
+	ticker := time.NewTicker(lease / 4)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		switch err := q.Store.RenewLease(ctx, &job, lease); {
+		case errors.Is(err, store.ErrLeaseLost):
+			r.cancel(store.ErrLeaseLost)
+			return
+		case err != nil && ctx.Err() == nil:
+			slog.Warn("renewing the lease of a download", "job", job.ID, "error", err)
+		}
+	}
+}
+
+// ---- Doing it ----
+
+// process returns nil once the job is recorded as complete.
+func (q *Queue) process(r *run) (err error) {
+	if r.item, err = q.Store.GetItem(r.ctx, r.job.ItemID); err != nil {
+		return err
+	}
+	if r.job.Attempt >= maxAttempts {
+		return errGaveUp
+	}
+	library, err := q.library(r.ctx, r.item)
+	if err != nil {
+		return err
+	}
+	begun, err := q.Store.FilingJournal(r.job).Load(r.ctx)
+	if err != nil {
+		return err
+	}
+	if begun == nil {
+		if err := q.download(r, library); err != nil {
+			return err
+		}
+		q.crashAt("downloaded")
+	}
+	return q.file(r, library)
+}
+
+func (q *Queue) download(r *run, library model.Library) error {
+	if err := filing.CheckLibrary(library.Path); err != nil {
+		return err
+	}
+	if err := q.checkStreamEnded(r); err != nil {
+		return err
+	}
+	profile, err := q.profile(r.ctx, r.job.ProfileID, library)
+	if err != nil {
+		return err
+	}
+	dir, err := filing.PrepareStaging(library, r.job.ID, r.item.Media)
+	if err != nil {
+		return err
+	}
+	runner, release := q.runnerFor(r)
+	defer release()
+	if err := q.Store.SetJobVersion(r.ctx, r.job, r.version); err != nil {
+		return err
+	}
+	r.meter.begin(profile.AudioOnly)
+	announced := time.Time{}
+	onProgress := func(update model.Progress) {
+		r.meter.update(update)
+		q.crashAt("downloading")
+		if now := time.Now(); now.Sub(announced) >= progressEvery {
+			announced = now
+			q.Changes.Item(r.job.ItemID)
+		}
+	}
+	request := ytdlp.Request{URL: r.item.Media.URL, Dir: dir, Profile: profile}
+	result, err := withCookies(r.ctx, q, r.item.Media.URL, func(cookies string) (ytdlp.Result, error) {
+		request.Cookies = cookies
+		return runner.Download(r.ctx, request, onProgress)
+	})
+	if err != nil {
+		return err
+	}
+	return removeLeftovers(dir, result)
+}
+
+// runnerFor chooses the yt-dlp for a run: the current one, or the one before it if the current one
+// already failed on this video. See trial.
+func (q *Queue) runnerFor(r *run) (ytdlp.Runner, func()) {
+	bin, release := q.Versions.Use()
+	if q.trial.wantsSecondOpinion(bin.Version, r.item.ID) {
+		if previous, releasePrevious, ok := q.Versions.UsePrevious(); ok {
+			release()
+			bin, release, r.secondOpinion = previous, releasePrevious, true
+		}
+	}
+	r.version = bin.Version
+	runner := q.Runner
+	runner.Bin = bin.Path
+	return runner, release
+}
+
+// profile returns the quality for one download, else the library's.
+func (q *Queue) profile(ctx context.Context, chosen int64, library model.Library) (model.Profile, error) {
+	if chosen == 0 {
+		chosen = library.ProfileID
+	}
+	return q.Store.GetProfile(ctx, chosen)
+}
+
+// checkStreamEnded asks again about a stream that had not finished, because downloading one that is
+// running would record it from the middle, for ever.
+func (q *Queue) checkStreamEnded(r *run) error {
+	if !unfinished(r.item.Media.LiveStatus) && r.job.ErrorClass != model.ErrNotLiveYet {
+		return nil
+	}
+	probe, err := q.Probe(r.ctx, r.item.Media.URL)
+	if err != nil {
+		return err
+	}
+	if probe.Media == nil || probe.Media.ID != r.item.Media.ID {
+		return &ytdlp.Error{Class: model.ErrUnavailable, Message: "This link no longer leads to the stream."}
+	}
+	probe.Media.Extractor = r.item.Media.Extractor // the item's identity cannot change
+	r.item.Media = *probe.Media
+	if err := q.Store.UpdateItemMedia(r.ctx, r.item.ID, r.item.Media); err != nil {
+		return err
+	}
+	if unfinished(r.item.Media.LiveStatus) {
+		return &ytdlp.Error{Class: model.ErrNotLiveYet,
+			Message: "This stream has not ended yet. dlish downloads the replay when it has."}
+	}
+	return nil
+}
+
+func unfinished(status model.LiveStatus) bool {
+	return status == model.LiveUpcoming || status == model.LiveNow
+}
+
+// removeLeftovers deletes what an interrupted conversion left beside the result. Filing would
+// otherwise find two media files and not know which one is meant.
+func removeLeftovers(dir string, result ytdlp.Result) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("listing the download folder: %w", err)
+	}
+	for _, entry := range entries {
+		name := filepath.Join(dir, entry.Name())
+		wanted := slices.ContainsFunc(result.Files, func(file ytdlp.File) bool { return file.Path == name })
+		if !wanted && entry.Type().IsRegular() {
+			if err := os.Remove(name); err != nil {
+				return fmt.Errorf("clearing the download folder: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
+// ---- Filing ----
+
+// file moves the download into the library and records it. From here on a pause or shutdown waits,
+// because finishing takes moments and stopping halfway helps nobody.
+func (q *Queue) file(r *run, library model.Library) error {
+	ctx := context.WithoutCancel(r.ctx)
+	r.meter.stage(StageFile)
+	q.Changes.Item(r.job.ItemID)
+	request, err := q.reserve(ctx, r.item, library)
+	if err != nil {
+		return err
+	}
+	journal := watchedJournal{Journal: q.Store.FilingJournal(r.job), saved: func() { q.crashAt("journal") }}
+	result, err := filing.Apply(ctx, r.job.ID, request, journal)
+	var already *filing.AlreadyFiledError
+	if errors.As(err, &already) {
+		// The library has this very video, perhaps from before the database was lost. Keep that one.
+		if err := q.complete(ctx, r, library, already.Files); err != nil {
+			return err
+		}
+		q.discard(ctx, r.job)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	q.crashAt("filed")
+	if err := q.complete(ctx, r, library, result.Files); err != nil {
+		return err
+	}
+	q.crashAt("completed")
+	return nil
+}
+
+func (q *Queue) complete(ctx context.Context, r *run, library model.Library, filed []filing.File) error {
+	var files []store.File
+	for _, file := range filed {
+		if !file.Shared {
+			files = append(files, store.File{LibraryID: library.ID, Path: file.Path, Kind: string(file.Kind),
+				Size: file.Size, ProfileID: cmp.Or(r.job.ProfileID, library.ProfileID)})
+		}
+	}
+	return q.Store.CompleteJob(ctx, r.job, library.ID, files)
+}
+
+// watchedJournal calls saved after each entry.
+type watchedJournal struct {
+	filing.Journal
+	saved func()
+}
+
+func (j watchedJournal) Save(ctx context.Context, entry []byte) error {
+	err := j.Journal.Save(ctx, entry)
+	j.saved()
+	return err
+}
+
+// undoFiling takes back a filing that failed part way. The caller holds control and has checked that
+// no worker has the job.
+func (q *Queue) undoFiling(ctx context.Context, job store.Job) error {
+	journal := q.Store.FilingJournal(job)
+	if begun, err := journal.Load(ctx); err != nil || begun == nil {
+		return err
+	}
+	item, err := q.Store.GetItem(ctx, job.ItemID)
+	if err != nil {
+		return err
+	}
+	library, err := q.library(ctx, item)
+	if err != nil {
+		return err
+	}
+	return filing.Undo(ctx, library, journal)
+}
+
+// discard deletes a job's staging folder. A failure only wastes space, so it is logged.
+func (q *Queue) discard(ctx context.Context, job store.Job) {
+	item, err := q.Store.GetItem(ctx, job.ItemID)
+	if err == nil {
+		var library model.Library
+		if library, err = q.library(ctx, item); err == nil {
+			err = filing.DiscardStaging(library, job.ID, item.Media)
+		}
+	}
+	if err != nil {
+		slog.Warn("deleting an abandoned download", "job", job.ID, "error", err)
+	}
+}
+
+// ---- Recording how it ended ----
+
+// record settles a job. The caller holds control.
+func (q *Queue) record(ctx context.Context, r *run, err error) {
+	if err == nil {
+		q.succeeded(ctx, r)
+		return
+	}
+	switch cause := context.Cause(r.ctx); {
+	case errors.Is(cause, errCancelled):
+		q.discard(ctx, r.job)
+		return
+	case errors.Is(cause, store.ErrLeaseLost), errors.Is(err, store.ErrLeaseLost):
+		// A cancel can show itself this way first.
+		if job, err := q.Store.GetJob(ctx, r.job.ID); err == nil && job.State == model.JobCancelled {
+			q.discard(ctx, r.job)
+			return
+		}
+		slog.Warn("a download was taken over by another worker", "job", r.job.ID)
+		return
+	case errors.Is(cause, errPaused), errors.Is(cause, errStopping):
+		if err := q.Store.ReturnJob(ctx, r.job); err != nil {
+			slog.Error("returning a download to the queue", "error", err)
+		}
+		return
+	}
+	q.fail(ctx, r, explain(err))
+}
+
+func (q *Queue) succeeded(ctx context.Context, r *run) {
+	slog.Info("filed", "title", r.item.Media.Title, "site", r.job.Site)
+	if r.version == "" {
+		return // filing only
+	}
+	if bad, reason := q.trial.succeeded(ctx, r.version, r.job.Site, r.item.ID, r.secondOpinion); bad != "" {
+		q.rollBack(ctx, bad, reason)
+	}
+}
+
+func (q *Queue) fail(ctx context.Context, r *run, failure failed) {
+	verdict := q.schedule.decide(failure, r.job, r.item.Media, time.Now())
+	if failure.class == model.ErrExtractor {
+		_, release, hasPrevious := q.Versions.UsePrevious()
+		if hasPrevious {
+			release()
+		}
+		q.trial.failed(ctx, r.version, r.job.Site, r.item.ID, r.secondOpinion, hasPrevious)
+	}
+	if verdict.freshen && !q.updateIsDue(ctx) {
+		verdict.freshen = false
+		verdict.RunAfter = time.Now().Add(q.schedule.soon)
+	}
+	if verdict.holdForDisk && !q.holdFor(ctx, r.item) {
+		// The library has room, so another disk is full. Nothing here can tell when that ends.
+		verdict.KeepAttempts = false
+		if r.job.Attempt+1 >= maxAttempts {
+			verdict.RunAfter = time.Time{}
+		}
+	}
+	if verdict.pauseSite {
+		if err := q.Store.PauseSite(ctx, r.job.Site, verdict.RunAfter); err != nil {
+			slog.Error("pausing a site", "error", err)
+		}
+	}
+	slog.Warn("download failed", "job", r.job.ID, "site", r.job.Site, "class", failure.class, "reason", failure.text)
+	if err := q.Store.FailJob(ctx, r.job, verdict.Failure); err != nil {
+		slog.Error("recording a failed download", "error", err)
+		return
+	}
+	if verdict.freshen {
+		q.startUpdate() // when it ends, the jobs waiting for it are hurried
+	}
+}

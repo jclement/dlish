@@ -142,6 +142,35 @@ func TestRefusesPrivateAddressesByNameAndNumber(t *testing.T) {
 	}
 }
 
+func TestAllowListCanChangeWhileRunning(t *testing.T) {
+	proxy, err := Start(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = proxy.Close() }()
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer server.Close()
+	proxyURL, err := url.Parse(proxy.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true}}
+	for _, step := range []struct {
+		allow []netip.Prefix
+		want  int
+	}{{nil, StatusRefused}, {loopback, http.StatusOK}, {nil, StatusRefused}} {
+		proxy.SetAllow(step.allow)
+		response, err := client.Get(server.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = response.Body.Close()
+		if response.StatusCode != step.want {
+			t.Errorf("with %v allowed: status %d, want %d", step.allow, response.StatusCode, step.want)
+		}
+	}
+}
+
 func TestRefusesRedirectToPrivateAddress(t *testing.T) {
 	// Only 127.0.0.1 is allowed, so ::1 stands in for the private target of a public page.
 	public := httptest.NewServer(http.RedirectHandler("http://[::1]:9/secret", http.StatusFound))
@@ -291,5 +320,21 @@ func BenchmarkThroughput(b *testing.B) {
 				_ = res.Body.Close()
 			}
 		})
+	}
+}
+
+// 1.1.1.1 stands for a neighbour with a public address. The refusal comes before any connection.
+func TestRefusesNeighboursWithPublicAddresses(t *testing.T) {
+	proxy := startProxy(t, nil, time.Minute)
+	proxy.interfaces = func() ([]net.Addr, error) {
+		return []net.Addr{&net.IPNet{IP: net.IPv4(1, 1, 1, 9), Mask: net.CIDRMask(24, 32)}}, nil
+	}
+	res, err := clientThrough(t, proxy.URL()).Get("http://1.1.1.1:9/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != StatusRefused || !strings.Contains(res.Status, "same network") {
+		t.Errorf("answered %s", res.Status)
 	}
 }

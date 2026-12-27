@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -178,8 +179,13 @@ func reportProgress(line string, onProgress func(model.Progress)) {
 		if err != nil {
 			return
 		}
+		file := path.Base(update.text("filename")) // "." when absent
+		if roleOf(filepath.Ext(file)) == RoleSubtitle {
+			return // subtitles come first and are tiny, so they would look like a finished download
+		}
 		onProgress(model.Progress{
 			Stage:      "download",
+			File:       file,
 			Downloaded: int64(update.number("downloaded_bytes")),
 			Total:      int64(update.number("total_bytes", "total_bytes_estimate")),
 			Speed:      update.number("speed"),
@@ -256,6 +262,9 @@ func (r Runner) run(ctx context.Context, call invocation) error {
 func (r Runner) outcome(ctx context.Context, err error, stderr string, said *string) error {
 	output := r.clean(stderr)
 	if err == nil {
+		if notAllowed.pattern.MatchString(output) {
+			return classify(output) // ffmpeg left out a part and called the rest a success
+		}
 		if said != nil {
 			*said = output
 		}
@@ -270,6 +279,10 @@ func (r Runner) outcome(ctx context.Context, err error, stderr string, said *str
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) {
 		return localFailure(fmt.Errorf("running yt-dlp: %w", err))
+	}
+	if exit.ExitCode() == exitRefused {
+		return &Error{Class: model.ErrNotLiveYet, Raw: output,
+			Message: "This is a live stream that has not ended. dlish downloads the replay when it has."}
 	}
 	if output == "" {
 		output = "yt-dlp ended with " + exit.Error()

@@ -128,7 +128,8 @@ esac`)
 func TestDownload(t *testing.T) {
 	runner := fakeRunner(t, `
 echo '[download] Destination: media.mp4'
-echo 'DLISH-DL {"downloaded_bytes": 512, "total_bytes": null, "total_bytes_estimate": 1024.5, "speed": 100.5, "eta": 5}'
+echo 'DLISH-DL {"downloaded_bytes": 9, "total_bytes": 9, "filename": "media.en.vtt"}'
+echo 'DLISH-DL {"filename": "/x/media.f137.mp4", "downloaded_bytes": 512, "total_bytes": null, "total_bytes_estimate": 1024.5, "speed": 100.5, "eta": 5}'
 echo 'DLISH-DL not json'
 echo 'DLISH-PP {"status": "started", "postprocessor": "Merger"}'
 echo 'DLISH-PP {"status": "finished", "postprocessor": "Merger"}'
@@ -157,7 +158,7 @@ ln -s /etc/passwd media.vtt`)
 		}
 	}
 	wantProgress := []model.Progress{
-		{Stage: "download", Downloaded: 512, Total: 1024, Speed: 100.5, ETA: 5 * time.Second}, {Stage: "merge"},
+		{Stage: "download", File: "media.f137.mp4", Downloaded: 512, Total: 1024, Speed: 100.5, ETA: 5 * time.Second}, {Stage: "merge"},
 	}
 	if !reflect.DeepEqual(progress, wantProgress) {
 		t.Errorf("progress: %+v", progress)
@@ -226,6 +227,13 @@ while :; do sleep 0.05; done`)
 			t.Error("a child process outlived the run")
 		})
 	}
+}
+
+// yt-dlp says nothing on stderr when a filter stops it.
+func TestRunningStreamIsAnError(t *testing.T) {
+	runner := fakeRunner(t, "exit 101")
+	_, err := runner.Download(t.Context(), Request{URL: testLink, Dir: t.TempDir()}, nil)
+	_ = wantClass(t, err, model.ErrNotLiveYet)
 }
 
 func TestTimeoutIsNotACancellation(t *testing.T) {

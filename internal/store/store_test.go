@@ -440,3 +440,82 @@ func TestSettings(t *testing.T) {
 		}
 	}
 }
+
+func TestSearchAndPages(t *testing.T) {
+	s, clock := openTest(t)
+	ctx := t.Context()
+	for _, title := range []string{"100% wool", "100 kettles", "Under_score", "Kettle song"} {
+		media := model.Media{Extractor: "example", ID: title, Title: title, Channel: "Copper", Site: "example.test"}
+		_, _, err := s.AddItem(ctx, media, Route{})
+		must(t, err)
+		clock.advance(time.Second)
+	}
+	for search, want := range map[string]int{"100%": 1, "kettle": 2, "r_s": 1, "copper": 4, "Kettle song": 1, `\`: 0} {
+		if got, err := s.CountItems(ctx, ItemQuery{Search: search}); got != want || err != nil {
+			t.Errorf("%q finds %d, %v; want %d", search, got, err, want)
+		}
+	}
+	page, err := s.ListItems(ctx, ItemQuery{Limit: 2, Offset: 2})
+	must(t, err)
+	if len(page) != 2 || page[0].Media.Title != "100 kettles" {
+		t.Errorf("second page = %+v", page)
+	}
+	must(t, s.UpdateItemMedia(ctx, page[1].ID, page[1].Media))
+	latest, err := s.ListItems(ctx, ItemQuery{LastChanged: true, Limit: 1})
+	must(t, err)
+	if latest[0].ID != page[1].ID {
+		t.Errorf("last changed = %+v", latest)
+	}
+}
+
+func TestCookies(t *testing.T) {
+	s, clock := openTest(t)
+	ctx := t.Context()
+	must(t, s.SaveCookie(ctx, "example.test", "/config/a"))
+	must(t, s.CookieWorked(ctx, "example.test"))
+	cookies, err := s.ListCookies(ctx)
+	must(t, err)
+	if len(cookies) != 1 || !cookies[0].LastOKAt.Equal(clock.read()) {
+		t.Errorf("cookies = %+v", cookies)
+	}
+	must(t, s.SaveCookie(ctx, "example.test", "/config/b"))
+	if cookies, err = s.ListCookies(ctx); err != nil || cookies[0].Path != "/config/b" || !cookies[0].LastOKAt.IsZero() {
+		t.Errorf("new cookies = %+v, %v", cookies, err)
+	}
+	must(t, s.DeleteCookie(ctx, "example.test"))
+	wantErr(t, s.DeleteCookie(ctx, "example.test"), ErrNotFound)
+}
+
+func TestLibraryTotalsAndPreviews(t *testing.T) {
+	s, _ := openTest(t)
+	ctx := t.Context()
+	libraries, err := s.ListLibraries(ctx)
+	must(t, err)
+	library := libraries[0].ID
+	item, _, err := s.AddItem(ctx, model.Media{Extractor: "example", ID: "1"}, Route{LibraryID: library})
+	must(t, err)
+	enqueue(t, s, item.ID, "example.test")
+	if busy, err := s.LibraryBusy(ctx, library); !busy || err != nil {
+		t.Errorf("busy = %v, %v", busy, err)
+	}
+	must(t, s.CompleteJob(ctx, claim(t, s), library, []File{{LibraryID: library, Path: "a", Size: 2}, {LibraryID: library, Path: "b", Size: 3}}))
+	totals, err := s.TotalsByLibrary(ctx)
+	must(t, err)
+	if busy, _ := s.LibraryBusy(ctx, library); busy || totals[library] != (LibraryTotals{Items: 1, Bytes: 5}) {
+		t.Errorf("busy = %v, totals = %+v", busy, totals)
+	}
+
+	preview := func(key string) string {
+		folder, err := s.PreviewShowFolder(ctx, library, key, []string{"Tea", "Tea 2"})
+		must(t, err)
+		return folder
+	}
+	if got := preview("one"); got != "Tea" {
+		t.Errorf("first preview = %q", got)
+	}
+	_, err = s.ClaimShowFolder(ctx, library, "one", []string{"tea"})
+	must(t, err)
+	if one, two := preview("one"), preview("two"); one != "tea" || two != "Tea 2" {
+		t.Errorf("previews = %q, %q", one, two)
+	}
+}

@@ -24,6 +24,19 @@ type Error struct {
 	Detail string `json:"detail,omitempty"`
 }
 
+// Meta comes beside "data" in answers that have pages: {"data": [...], "meta": {...}}.
+type Meta struct {
+	Total   int `json:"total"` // on all pages
+	Page    int `json:"page"`  // from 1
+	PerPage int `json:"per_page"`
+}
+
+// Health is the answer of the one route that monitoring tools use.
+type Health struct {
+	Status  string `json:"status"` // always "ok"
+	Version string `json:"version"`
+}
+
 // ---- Session ----
 
 // Session tells the web app which of its three front doors to show.
@@ -74,6 +87,11 @@ type LookupRequest struct {
 	URL string `json:"url"`
 	// LibraryID previews a different library from the one the rules choose. Zero follows the rules.
 	LibraryID int64 `json:"library_id,omitempty"`
+}
+
+// PreviewRequest asks where a lookup would go. Zero follows the rules as they are now.
+type PreviewRequest struct {
+	LibraryID int64 `json:"library_id"`
 }
 
 // Lookup is the answer. Exactly one of Media and Listing is set.

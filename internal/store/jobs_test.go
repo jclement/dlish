@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -170,12 +171,12 @@ func TestCompleteAndCancel(t *testing.T) {
 	}
 	wantErr(t, s.CancelJob(ctx, job.ID), ErrNotFound)
 
-	// Another item cannot claim the same file, and the failed attempt leaves everything as it was.
+	// A path recorded twice is an error, and the failed attempt leaves everything as it was.
 	second := addItem(t, s, "b", boxingDay)
 	enqueue(t, s, second.ID, "a.com")
 	job = claim(t, s)
 	must(t, s.FilingJournal(job).Save(ctx, []byte("x")))
-	wantErr(t, s.CompleteJob(ctx, job, 2, files), ErrDuplicate)
+	wantErr(t, s.CompleteJob(ctx, job, 2, append(slices.Clone(files), files[0])), ErrDuplicate)
 	wantState(t, s, job.ID, model.JobRunning)
 	// Filing that failed for good can be given up.
 	must(t, s.FailJob(ctx, job, Failure{Class: model.ErrUnknown, Text: "a different file already has this name"}))
@@ -260,6 +261,97 @@ func TestConcurrentWorkers(t *testing.T) {
 	for id, count := range done {
 		if count != 1 {
 			t.Errorf("job %d ran %d times", id, count)
+		}
+	}
+}
+
+func TestSitesCanBePausedOrLeftOut(t *testing.T) {
+	s, clock := openTest(t)
+	ctx := t.Context()
+	first := enqueue(t, s, addItem(t, s, "a", boxingDay).ID, "a.test")
+	enqueue(t, s, addItem(t, s, "b", boxingDay).ID, "b.test")
+
+	must(t, s.PauseSite(ctx, "a.test", clock.read().Add(time.Hour)))
+	must(t, s.PauseSite(ctx, "a.test", clock.read().Add(time.Minute))) // never shortens
+	pauses, err := s.SitePauses(ctx)
+	must(t, err)
+	if len(pauses) != 1 || !pauses["a.test"].Equal(clock.read().Add(time.Hour)) {
+		t.Errorf("pauses = %v", pauses)
+	}
+	_, err = s.ClaimJob(ctx, time.Minute, "", "b.test", "c.test")
+	wantErr(t, err, ErrNoJob)
+
+	must(t, s.RetryJob(ctx, first.ID)) // a person asked, so the pause ends
+	job, err := s.ClaimJob(ctx, time.Minute, "", "b.test")
+	must(t, err)
+	if job.ID != first.ID {
+		t.Errorf("claimed job %d", job.ID)
+	}
+}
+
+func TestReturnAndTakeOver(t *testing.T) {
+	s, _ := openTest(t)
+	ctx := t.Context()
+	profiles, err := s.ListProfiles(ctx)
+	must(t, err)
+	_, _, err = s.EnqueueJob(ctx, NewJob{ItemID: addItem(t, s, "a", boxingDay).ID, Site: "a.test", ProfileID: profiles[1].ID})
+	must(t, err)
+	job := claim(t, s)
+	must(t, s.SetJobVersion(ctx, job, "2026.12.01"))
+	must(t, s.ReturnJob(ctx, job))
+	if got := wantState(t, s, job.ID, model.JobQueued); got.Attempt != 0 || got.ProfileID != profiles[1].ID || got.YtdlpVersion != "2026.12.01" {
+		t.Errorf("returned job = %+v", got)
+	}
+	wantErr(t, s.ReturnJob(ctx, job), ErrLeaseLost)
+
+	claim(t, s)
+	if count, err := s.TakeOverJobs(ctx); count != 1 || err != nil {
+		t.Errorf("took over %d jobs, %v", count, err)
+	}
+	if got := wantState(t, s, job.ID, model.JobQueued); got.Attempt != 1 {
+		t.Errorf("a lost run is not counted: %+v", got)
+	}
+}
+
+func TestHurryJobs(t *testing.T) {
+	s, clock := openTest(t)
+	ctx := t.Context()
+	for _, class := range []model.ErrorClass{model.ErrExtractor, model.ErrNetwork} {
+		enqueue(t, s, addItem(t, s, string(class), boxingDay).ID, string(class))
+		must(t, s.FailJob(ctx, claim(t, s), Failure{Class: class, Text: "why", Detail: "raw", RunAfter: clock.read().Add(time.Hour)}))
+	}
+	items, err := s.HurryJobs(ctx, model.ErrExtractor)
+	must(t, err)
+	job := claim(t, s)
+	if len(items) != 1 || items[0] != job.ItemID || job.ErrorDetail != "raw" || job.ErrorClass != model.ErrExtractor {
+		t.Errorf("hurried %v, claimed %+v", items, job)
+	}
+	wantNoJob(t, s)
+	if open, err := s.OpenJob(ctx, job.ItemID); err != nil || open.ID != job.ID {
+		t.Errorf("open job = %+v, %v", open, err)
+	}
+}
+
+// Two videos of one name: the first one's files were deleted by hand, and the second now has its path.
+func TestCompletingOverAPathOfAnotherItem(t *testing.T) {
+	s, _ := openTest(t)
+	ctx := t.Context()
+	complete := func(id string) Item {
+		item := addItem(t, s, id, boxingDay)
+		enqueue(t, s, item.ID, id+".com")
+		must(t, s.CompleteJob(ctx, claim(t, s), 1, []File{
+			{LibraryID: 1, Path: "clip.nfo", Kind: "nfo", Size: 1}, {LibraryID: 1, Path: "clip.mkv", Kind: "media", Size: 2}}))
+		return item
+	}
+	first := complete("a")
+	second := complete("b")
+	for item, want := range map[int64]model.ItemState{first.ID: model.ItemMissing, second.ID: model.ItemHave} {
+		got, err := s.GetItem(ctx, item)
+		must(t, err)
+		files, err := s.ListFiles(ctx, item)
+		must(t, err)
+		if got.State != want || len(files) != map[model.ItemState]int{model.ItemMissing: 0, model.ItemHave: 2}[want] {
+			t.Errorf("item %d is %s with %d files, want %s", item, got.State, len(files), want)
 		}
 	}
 }

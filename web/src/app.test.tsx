@@ -16,6 +16,18 @@ describe("the door", () => {
     expect(await screen.findByText(/Nothing here yet/)).toBeDefined();
   });
 
+  it("says how to make the first account when dlish was opened by a public name", async () => {
+    const { user, world } = openApp("/", "first-run");
+    await user.type(await screen.findByLabelText("Name"), "sam");
+    await user.type(screen.getByLabelText("Password"), "a long one");
+    const message =
+      "Open dlish once by its address, such as http://192.168.1.10:8425, and make the account there.";
+    const refusal = Response.json({ error: { code: "FORBIDDEN", message } }, { status: 403 });
+    vi.spyOn(world, "handle").mockResolvedValueOnce(refusal);
+    await user.click(screen.getByRole("button", { name: "Create the account" }));
+    expect((await screen.findByRole("alert")).textContent).toBe(message);
+  });
+
   it("says why a sign-in failed, then lets the right password in to the page asked for", async () => {
     const { user } = openApp("/settings", "signed-out");
     await user.type(await screen.findByLabelText("Name"), "sam");

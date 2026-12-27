@@ -1,0 +1,198 @@
+// Deciding where something is filed, and adding it. The preview and the real thing share this code,
+// so what a person saw is where the file goes.
+package queue
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/jclement/dlish/internal/filing"
+	"github.com/jclement/dlish/internal/model"
+	"github.com/jclement/dlish/internal/store"
+)
+
+// Refusal is a request the queue will not carry out, in a sentence for the person who made it.
+type Refusal struct {
+	Text string
+	// Known is set when dlish already has the video or is already fetching it.
+	Known bool
+}
+
+func (r *Refusal) Error() string { return r.Text }
+
+// ---- Preview ----
+
+// Preview returns where media would be filed in a library, without reserving anything. item is the
+// video if dlish already knows it, else nil. profileID may be zero.
+func (q *Queue) Preview(ctx context.Context, media model.Media, item *store.Item, library model.Library, profileID int64) (filing.Plan, error) {
+	profile, err := q.profile(ctx, profileID, library)
+	if err != nil {
+		return filing.Plan{}, err
+	}
+	request := filing.Request{Library: library, Media: media, AddedAt: time.Now()}
+	if item != nil {
+		request.AddedAt, request.Season, request.Episode = item.CreatedAt, item.Season, item.Episode
+	}
+	if library.Layout == model.LayoutShow {
+		key := request.SeriesKey()
+		if request.Episode == 0 {
+			date := cmp.Or(media.PublishedAt, request.AddedAt)
+			if request.Season, request.Episode, err = q.Store.PreviewEpisode(ctx, key, date); err != nil {
+				return filing.Plan{}, err
+			}
+		}
+		if request.ShowFolder, err = q.Store.PreviewShowFolder(ctx, library.ID, key, request.ShowFolders()); err != nil {
+			return filing.Plan{}, err
+		}
+	}
+	return filing.NewPlan(request, expectedFiles(media, profile))
+}
+
+// expectedFiles names what a download will leave. Video is always put into mkv.
+func expectedFiles(media model.Media, profile model.Profile) []string {
+	extension := "mkv"
+	if profile.AudioOnly {
+		extension = cmp.Or(media.AudioExt, "m4a")
+	}
+	return []string{"media.info.json", "media.jpg", "media." + extension}
+}
+
+// reserve gives an item its permanent episode number and its show's folder, once, and returns the
+// request to file it with.
+func (q *Queue) reserve(ctx context.Context, item store.Item, library model.Library) (filing.Request, error) {
+	request := filing.Request{Library: library, Media: item.Media, AddedAt: item.CreatedAt}
+	if library.Layout != model.LayoutShow {
+		return request, nil
+	}
+	key := request.SeriesKey()
+	items, err := q.Store.AllocateEpisodes(ctx, key, []int64{item.ID})
+	if err != nil {
+		return request, err
+	}
+	request.Season, request.Episode = items[0].Season, items[0].Episode
+	request.ShowFolder, err = q.Store.ClaimShowFolder(ctx, library.ID, key, request.ShowFolders())
+	return request, err
+}
+
+// ---- Adding ----
+
+// Add queues a download. again confirms fetching a video that was deleted, ignored or went missing;
+// one that is still in its library is refused all the same, because dlish never replaces a file.
+// A *Refusal explains why not.
+func (q *Queue) Add(ctx context.Context, media model.Media, route store.Route, profileID int64, again bool) (store.Item, error) {
+	if unfinished(media.LiveStatus) {
+		return store.Item{}, &Refusal{Text: "This is a live stream that has not ended. Recording live streams comes in a later version. Add it again once the replay is up."}
+	}
+	library, err := q.Store.GetLibrary(ctx, route.LibraryID)
+	if err != nil {
+		return store.Item{}, err
+	}
+	item, created, err := q.Store.AddItem(ctx, media, route)
+	if err != nil {
+		return item, err
+	}
+	if !created {
+		if item, err = q.wantAgain(ctx, item, media, route, again); err != nil {
+			return item, err
+		}
+	}
+	if _, err := q.reserve(ctx, item, library); err != nil {
+		return item, err
+	}
+	if _, _, err := q.Store.EnqueueJob(ctx, store.NewJob{ItemID: item.ID, Site: siteKey(media.Site), ProfileID: profileID}); err != nil {
+		return item, err
+	}
+	q.Changes.Item(item.ID)
+	q.Wake()
+	return q.Store.GetItem(ctx, item.ID)
+}
+
+// wantAgain decides whether a known video may be queued, and routes it afresh.
+func (q *Queue) wantAgain(ctx context.Context, item store.Item, media model.Media, route store.Route, again bool) (store.Item, error) {
+	item, err := q.CheckStillThere(ctx, item)
+	if err != nil {
+		return item, err
+	}
+	if item.State == model.ItemHave || item.State != model.ItemWanted && !again {
+		return item, &Refusal{Known: true, Text: map[model.ItemState]string{
+			model.ItemHave:    "dlish already has this.",
+			model.ItemMissing: "dlish had this, but the file is gone from its library. You can download it again.",
+			model.ItemDeleted: "This was deleted from the archive. You can download it again.",
+			model.ItemIgnored: "This was skipped on purpose. You can still download it.",
+		}[item.State]}
+	}
+	if err := q.Store.WantItem(ctx, item.ID, route); errors.Is(err, store.ErrJobOpen) {
+		return item, &Refusal{Known: true, Text: "This is already in the queue."}
+	} else if err != nil {
+		return item, err
+	}
+	if err := q.Store.UpdateItemMedia(ctx, item.ID, media); err != nil {
+		return item, err
+	}
+	return q.Store.GetItem(ctx, item.ID)
+}
+
+// CheckStillThere looks for the video of an item dlish has, and marks it missing if it is gone. If
+// the library is not mounted it changes nothing.
+func (q *Queue) CheckStillThere(ctx context.Context, item store.Item) (store.Item, error) {
+	if item.State != model.ItemHave {
+		return item, nil
+	}
+	files, err := q.Store.ListFiles(ctx, item.ID)
+	if err != nil {
+		return item, err
+	}
+	for _, file := range files {
+		if file.Kind != string(filing.FileMedia) {
+			continue
+		}
+		library, err := q.Store.GetLibrary(ctx, file.LibraryID)
+		if err != nil {
+			return item, err
+		}
+		_, statErr := os.Lstat(filepath.Join(library.Path, filepath.FromSlash(file.Path)))
+		if !errors.Is(statErr, os.ErrNotExist) || filing.CheckMounted(library.Path) != nil {
+			return item, nil
+		}
+		if err := q.Store.MarkMissing(ctx, item.ID); err != nil {
+			return item, err
+		}
+		item.State = model.ItemMissing
+	}
+	return item, nil
+}
+
+// sharedSuffixes are second labels that countries sell names under, as in example.co.uk.
+var sharedSuffixes = []string{"ac", "co", "com", "edu", "go", "gov", "ne", "net", "or", "org"}
+
+// siteKey is what "one download per site" counts. Sections such as music.example.com and pages such
+// as artist.example.com share one server's patience, so it is the host's last two labels, or three
+// under a shared suffix. Guessing wrong only changes who waits for whom.
+func siteKey(host string) string {
+	labels := strings.Split(strings.ToLower(host), ".")
+	last := len(labels) - 1
+	if last < 2 || strings.Contains(host, ":") || labels[last] != "" && unicode.IsDigit(rune(labels[last][0])) {
+		return cmp.Or(strings.ToLower(host), "unknown")
+	}
+	keep := 2
+	if len(labels[last]) == 2 && slices.Contains(sharedSuffixes, labels[last-1]) {
+		keep = 3
+	}
+	return strings.Join(labels[len(labels)-keep:], ".")
+}
+
+// Sentence makes an error readable on its own, for a person.
+func Sentence(err error) string {
+	text := strings.TrimSpace(err.Error())
+	first, size := utf8.DecodeRuneInString(text)
+	return fmt.Sprintf("%c%s.", unicode.ToUpper(first), strings.TrimSuffix(text[size:], "."))
+}

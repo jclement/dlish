@@ -131,7 +131,7 @@ func (i info) media(asked *url.URL) model.Media {
 	page := i.pageURL(asked)
 	media := model.Media{
 		Extractor:   i.extractor(),
-		ID:          i.text("id"),
+		ID:          model.VideoID(i.extractor(), i.text("id"), page.String()),
 		URL:         page.String(),
 		Site:        siteOf(asked, page),
 		Title:       i.text("title", "fulltitle", "id"),
@@ -150,6 +150,7 @@ func (i info) media(asked *url.URL) model.Media {
 		LiveStatus:  status,
 		Thumbnail:   i.text("thumbnail"),
 		SizeBytes:   i.size(),
+		AudioExt:    i.audioExt(),
 	}
 	if media.Artist == "" {
 		media.Artist = i.text("artist")
@@ -217,6 +218,35 @@ func (i info) size() int64 {
 		total = i.number("filesize", "filesize_approx")
 	}
 	return int64(total)
+}
+
+// commonAudio are the types --extract-audio leaves as they are, and audioCodecs is what it makes of
+// a codec in any other container.
+var (
+	commonAudio = []string{"m4a", "mp3", "opus", "ogg", "flac", "wav", "mka"}
+	audioCodecs = []struct{ prefix, extension string }{
+		{"mp4a", "m4a"}, {"aac", "m4a"}, {"alac", "m4a"}, {"opus", "opus"}, {"vorbis", "ogg"}, {"flac", "flac"}, {"mp3", "mp3"},
+	}
+)
+
+// audioExt predicts the type of an audio-only download, so that its path can be shown beforehand.
+func (i info) audioExt() string {
+	source := i
+	for _, part := range i.objects("requested_formats") {
+		if part.text("vcodec") == "none" {
+			source = part
+		}
+	}
+	if extension := source.text("ext"); slices.Contains(commonAudio, extension) {
+		return extension
+	}
+	codec := strings.ToLower(source.text("acodec"))
+	for _, known := range audioCodecs {
+		if strings.HasPrefix(codec, known.prefix) {
+			return known.extension
+		}
+	}
+	return ""
 }
 
 // pageURL prefers the site's canonical page over the link the user gave.
@@ -312,12 +342,14 @@ func (i info) listingEntry() model.ListingEntry {
 	if link == "" && !i.resolved() {
 		link = i.text("url")
 	}
-	if _, err := ParseURL(link); err != nil {
+	if page, err := ParseURL(link); err != nil {
 		link = ""
+	} else {
+		link = page.String()
 	}
 	return model.ListingEntry{
 		Extractor: i.extractor(),
-		ID:        i.text("id", "url"),
+		ID:        model.VideoID(i.extractor(), i.text("id", "url"), link),
 		URL:       link,
 		Title:     i.text("title", "id"),
 		Duration:  i.seconds("duration"),

@@ -1,8 +1,14 @@
 // Package model holds the types every other package shares. It has no logic beyond small
-// validity helpers and imports nothing from dlish, so any package may depend on it.
+// helpers and imports nothing from dlish, so any package may depend on it.
 package model
 
-import "time"
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"net/url"
+	"strings"
+	"time"
+)
 
 // ---- What a link is ----
 
@@ -59,6 +65,8 @@ type Media struct {
 	StartsAt    time.Time // scheduled start of an upcoming stream; zero otherwise
 	Thumbnail   string
 	SizeBytes   int64 // estimate; zero when unknown
+	// AudioExt is the file type an audio-only download would have, such as "opus". Empty when unknown.
+	AudioExt string
 }
 
 // Listing is a playlist or channel found by a probe.
@@ -202,8 +210,23 @@ const (
 // Progress is one update from a running download.
 type Progress struct {
 	Stage      string // "download", "merge" or "file"
+	File       string // what is being fetched; it changes when the audio follows the video
 	Downloaded int64
 	Total      int64   // zero when unknown
 	Speed      float64 // bytes per second
 	ETA        time.Duration
+}
+
+// VideoID is what tells a site's videos apart. It is yt-dlp's ID, except for plain links, for which
+// that is only the last part of the address: every site's "video.mp4" would be the same video. Those
+// get a hash of their page's address as well.
+func VideoID(extractor, id, page string) string {
+	if !strings.EqualFold(extractor, "generic") {
+		return id
+	}
+	if address, err := url.Parse(page); err == nil {
+		page = address.String() // one spelling, wherever the address was read from
+	}
+	sum := sha256.Sum256([]byte(page))
+	return id + "-" + hex.EncodeToString(sum[:4])
 }

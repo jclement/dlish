@@ -142,7 +142,9 @@ calls stable "often stale".
 3. Download the archive, check `SHA2-256SUMS` **and its GPG signature** against the key embedded
    in dlish, and unpack to `/config/yt-dlp/<version>/`. Both channels publish signatures.
 4. **Canary**: `--version`, a download from a loopback fixture, then a probe of one public video.
-   If the current version fails that probe too, blame the network and do not judge.
+   If the current version fails that probe too, do not judge, with one exception: if both are
+   stopped only there, by a bot check, a network failure or a rate limit that lasts a day, accept
+   the new one. On some networks YouTube always asks, and dlish would otherwise never update.
 5. Switch atomically. Running jobs keep their old copy. Keep three versions.
 6. **Roll back** if extractor failures rise in the next 20 jobs, skip that version, and tell the
    user. Settings offers pin, channel, and "update now".
@@ -162,7 +164,8 @@ in 2026. Treat it as code that handles hostile input.
   Run a **filtering proxy inside dlish on loopback** and pass `--proxy`. It resolves each name,
   refuses private, loopback, link-local and CGNAT addresses, and dials the address it checked,
   which defeats DNS rebinding. yt-dlp sent a metadata-address request to the proxy, and ffmpeg
-  honoured `http_proxy`. **[T]** An allowlist covers LAN sources. This contains requests, not
+  honoured `http_proxy`. **[T]** ffmpeg opens every other protocol itself, so it also gets a
+  protocol whitelist. **[T]** The machine's own networks are refused too. An allowlist covers LAN sources. This contains requests, not
   a compromised process; throughput through it is **[U]**.
 - **`--exec`**: never, along with `--netrc-cmd`, external downloaders, `--plugin-dirs`,
   `--config-locations`, `--enable-file-urls`, `--cookies-from-browser` and `--write-link`. Each

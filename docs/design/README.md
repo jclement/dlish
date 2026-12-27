@@ -34,6 +34,7 @@ The other "Decisions for Jeff" in each document follow their recommendation unle
 | How much does a new subscription download? | Channels: new videos only. Playlists: everything | People add a playlist because they want what is in it. The button shows the count |
 | Settings backup: nightly JSON or YAML on change? | One read-only YAML export on each change: libraries, rules, subscriptions and tombstones; never cookies or keys | One format, always current |
 | Sign-in: passkeys or a password? | One local account with a password | Passkeys need HTTPS, and many home servers are reached at plain `http://nas:8080`. Passkeys can come later |
+| Cookies: opt in for each download? | Used only after a site refuses without them | The choice is made when you add cookies for a site; nothing is sent while it is not needed |
 | `PUID`/`PGID`, or a non-root container? | Compose `user: "1000:1000"`; no `PUID`/`PGID` | Those variables need a root start and extra capabilities. The startup check explains permission errors |
 
 The sketch in `01` section 6 also needs: `library.layout`, `library.jellyfin_path`, and a permanent

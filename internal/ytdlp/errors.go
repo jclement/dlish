@@ -1,6 +1,7 @@
 package ytdlp
 
 import (
+	"errors"
 	"regexp"
 	"strings"
 
@@ -31,8 +32,22 @@ func failure(class model.ErrorClass, pattern, message string) failurePattern {
 	return failurePattern{class: class, pattern: regexp.MustCompile(`(?i)` + pattern), message: message}
 }
 
+var botCheck = failure(model.ErrRateLimited, `confirm you.{1,3}re not a bot|captcha`,
+	"The site wants proof that dlish is not a bot. Waiting usually helps.")
+
+// IsBotCheck reports whether a site refused because it took dlish for a bot. That says something about
+// this address on the internet and nothing about yt-dlp.
+func IsBotCheck(err error) bool {
+	var failed *Error
+	return errors.As(err, &failed) && failed.Class == botCheck.class && failed.Message == botCheck.message
+}
+
 var diskFull = failure(model.ErrDiskFull, `no space left on device|disk quota exceeded|\berrno (28|122|69)\b`,
 	"The disk is full.")
+
+// notAllowed is ffmpeg refusing a protocol or format that guardArgs leaves out.
+var notAllowed = failure(model.ErrUnsupported, `(Protocol '[^']*'|Format) not on whitelist`,
+	"Only ffmpeg can download this video, by connecting in a way that dlish does not allow, to protect your network.")
 
 // failurePatterns is checked from the top, so the specific comes before the general. yt-dlp's exit
 // codes say almost nothing, and it adds "please report this issue" to network trouble as well as
@@ -43,8 +58,7 @@ var failurePatterns = []failurePattern{
 		"This address is on your local network, which dlish does not allow. Add it to the allowed networks if you trust it."),
 	diskFull,
 
-	failure(model.ErrRateLimited, `confirm you.{1,3}re not a bot|captcha`,
-		"The site wants proof that dlish is not a bot. Waiting usually helps."),
+	botCheck,
 	failure(model.ErrRateLimited, `HTTP Error 429|response 429|too many requests|rate.?limit`,
 		"The site is limiting how much dlish may download. Waiting helps."),
 
@@ -90,9 +104,11 @@ func classify(stderr string) *Error {
 			return &Error{Class: known.class, Message: known.message, Raw: raw}
 		}
 	}
-	// ffmpeg prints this itself, and yt-dlp then reports only that ffmpeg failed.
-	if diskFull.pattern.MatchString(raw) {
-		return &Error{Class: diskFull.class, Message: diskFull.message, Raw: raw}
+	// ffmpeg prints these itself, and yt-dlp then reports only that ffmpeg failed.
+	for _, known := range []failurePattern{diskFull, notAllowed} {
+		if known.pattern.MatchString(raw) {
+			return &Error{Class: known.class, Message: known.message, Raw: raw}
+		}
 	}
 	message := subject
 	if message == "" {

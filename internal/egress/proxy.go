@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -48,14 +49,17 @@ const (
 
 // Proxy is a running proxy. Create one with Start.
 type Proxy struct {
-	allow     []netip.Prefix
-	address   string
-	secret    string
-	server    *http.Server
-	forward   *httputil.ReverseProxy
-	transport *http.Transport
-	dialer    net.Dialer
-	silence   time.Duration
+	allow atomic.Pointer[[]netip.Prefix]
+	// interfaces lists the machine's addresses. Asked for each connection, because providers change
+	// IPv6 networks and Docker adds interfaces at any time.
+	interfaces func() ([]net.Addr, error)
+	address    string
+	secret     string
+	server     *http.Server
+	forward    *httputil.ReverseProxy
+	transport  *http.Transport
+	dialer     net.Dialer
+	silence    time.Duration
 	// done ends open tunnels on Close: http.Server forgets a connection once it is hijacked.
 	done context.Context
 	stop context.CancelFunc
@@ -72,15 +76,20 @@ func start(allow []netip.Prefix, silence time.Duration) (*Proxy, error) {
 	if err != nil {
 		return nil, fmt.Errorf("starting the outbound proxy: %w", err)
 	}
+	if _, err := net.InterfaceAddrs(); err != nil {
+		_ = listener.Close()
+		return nil, fmt.Errorf("reading this machine's networks, which must be known to protect them: %w", err)
+	}
 	secret := make([]byte, 32)
 	_, _ = rand.Read(secret) // never fails: crypto/rand aborts the program instead
 
 	proxy := &Proxy{
-		allow:   allow,
-		address: listener.Addr().String(),
-		secret:  hex.EncodeToString(secret),
-		silence: silence,
+		interfaces: net.InterfaceAddrs,
+		address:    listener.Addr().String(),
+		secret:     hex.EncodeToString(secret),
+		silence:    silence,
 	}
+	proxy.allow.Store(&allow)
 	proxy.done, proxy.stop = context.WithCancel(context.Background())
 	// ControlContext runs after name resolution, for each address, just before connecting to it. The
 	// address checked is the one dialled, so a DNS answer that changes in between cannot get past.
@@ -116,6 +125,13 @@ func start(allow []netip.Prefix, silence time.Duration) (*Proxy, error) {
 func (p *Proxy) URL() string {
 	proxyURL := url.URL{Scheme: "http", User: url.UserPassword(proxyUser, p.secret), Host: p.address}
 	return proxyURL.String()
+}
+
+// SetAllow replaces the private ranges that may be reached. It applies to connections made from now
+// on; those in use continue, and idle ones are dropped so that they cannot be used again.
+func (p *Proxy) SetAllow(allow []netip.Prefix) {
+	p.allow.Store(&allow)
+	p.transport.CloseIdleConnections()
 }
 
 // Close stops the proxy and drops every open connection.
@@ -257,7 +273,11 @@ func (p *Proxy) checkBeforeConnect(_ context.Context, _, address string, _ sysca
 	if err != nil {
 		return fmt.Errorf("reading resolved address %q: %w", address, err)
 	}
-	return check(target.Addr(), p.allow)
+	interfaces, err := p.interfaces()
+	if err != nil {
+		return fmt.Errorf("reading this machine's networks: %w", err)
+	}
+	return check(target.Addr(), *p.allow.Load(), ownNetworks(interfaces))
 }
 
 // watchedConn drops a connection after limit without a byte in either direction. It embeds the

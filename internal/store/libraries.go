@@ -170,6 +170,37 @@ func (s *Store) DeleteLibrary(ctx context.Context, id int64) error {
 	return nil
 }
 
+// LibraryTotals is how much a library holds.
+type LibraryTotals struct {
+	Items int
+	Bytes int64
+}
+
+// TotalsByLibrary counts the videos and bytes in each library that has any.
+func (s *Store) TotalsByLibrary(ctx context.Context) (map[int64]LibraryTotals, error) {
+	totals := map[int64]LibraryTotals{}
+	rows, err := s.db.QueryContext(ctx, "SELECT library_id, COUNT(DISTINCT item_id), SUM(size) FROM file GROUP BY library_id")
+	_, err = collect(rows, err, func(row scanner) (id int64, err error) {
+		var total LibraryTotals
+		err = row.Scan(&id, &total.Items, &total.Bytes)
+		totals[id] = total
+		return id, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("adding up libraries: %w", err)
+	}
+	return totals, nil
+}
+
+// LibraryBusy reports whether an unfinished download is going to a library.
+func (s *Store) LibraryBusy(ctx context.Context, id int64) (busy bool, err error) {
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM item JOIN job ON job.item_id = item.id
+		WHERE library_id = ? AND job.state IN ('queued', 'running', 'waiting', 'needs_user'))`, id).Scan(&busy); err != nil {
+		return false, fmt.Errorf("looking for downloads into library %d: %w", id, err)
+	}
+	return busy, nil
+}
+
 // ---- Profiles ----
 
 const profileColumns = "id, name, audio_only, max_height, sub_langs, auto_subs, sponsorblock, extra_args"

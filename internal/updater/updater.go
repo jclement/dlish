@@ -40,6 +40,8 @@ var (
 	// ErrInconclusive means the new version failed its trial, but so did the current one. The
 	// network is the likely cause, so nothing changed and the version may be tried again.
 	ErrInconclusive = errors.New("the current yt-dlp fails the same test, so the network is probably at fault")
+	// ErrNotCurrent means an update replaced the version that was to be rolled back.
+	ErrNotCurrent = errors.New("yt-dlp has been updated in the meantime")
 	// ErrPinned means the user chose this version, so dlish does not move away from it.
 	ErrPinned = errors.New("yt-dlp is pinned to this version")
 	// ErrNothingOlder means the floor is already in use.
@@ -84,15 +86,29 @@ type state struct {
 	Pinned    bool              `json:"pinned"`  // to Current
 	Installed []installed       `json:"installed"`
 	Rejected  map[string]string `json:"rejected"`
+	// LimitedSince is when the public page first answered both versions of a trial with a rate limit, if
+	// it has done so in every trial since.
+	LimitedSince time.Time `json:"limited_since,omitzero"`
 }
 
 // use makes a version current and lists it, newest first, if it is new.
 func (s *state) use(version string, channel Channel) {
-	s.Current = version
+	s.Current, s.LimitedSince = version, time.Time{}
 	if !slices.ContainsFunc(s.Installed, func(known installed) bool { return known.Version == version }) {
 		s.Installed = append(s.Installed, installed{Version: version, Channel: channel})
 		slices.SortFunc(s.Installed, func(a, b installed) int { return compareVersions(b.Version, a.Version) })
 	}
+}
+
+// older returns the newest usable version before the given one, or "" for the floor.
+func (s *state) older(version string) string {
+	for _, known := range s.Installed { // newest first
+		_, rejected := s.Rejected[known.Version]
+		if !rejected && compareVersions(known.Version, version) < 0 {
+			return known.Version
+		}
+	}
+	return ""
 }
 
 // Updater is safe for concurrent use. Create one with Open.
@@ -147,8 +163,28 @@ func (u *Updater) Use() (bin Binary, release func()) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	bin = u.current()
+	return bin, u.hold(bin)
+}
+
+// UsePrevious is Use for the version Rollback would go back to. It lets the caller find out whether
+// a failure is the current version's fault. ok is false when there is nothing to go back to.
+func (u *Updater) UsePrevious() (bin Binary, release func(), ok bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.state.Pinned || u.state.Current == "" {
+		return Binary{}, nil, false
+	}
+	bin = u.floor
+	if version := u.state.older(u.state.Current); version != "" {
+		bin = Binary{Version: version, Path: u.binPath(version)}
+	}
+	return bin, u.hold(bin), true
+}
+
+// hold keeps a version's files until the returned function is called. It needs mu.
+func (u *Updater) hold(bin Binary) (release func()) {
 	u.inUse[bin.Version]++
-	return bin, sync.OnceFunc(func() {
+	return sync.OnceFunc(func() {
 		u.mu.Lock()
 		defer u.mu.Unlock()
 		if u.inUse[bin.Version]--; u.inUse[bin.Version] == 0 {
@@ -306,9 +342,10 @@ func (u *Updater) Unpin() error {
 	return u.change(func(next *state) { next.Pinned = false })
 }
 
-// Rollback goes back to the newest older version, or the floor, and never installs the current one
-// by itself again. The caller decides when that is needed; reason is shown to the user.
-func (u *Updater) Rollback(reason string) (Binary, error) {
+// Rollback goes back from bad to the newest older version, or the floor, and never installs bad by
+// itself again. If bad is not current any more it does nothing and returns ErrNotCurrent. The caller
+// decides when a roll back is needed; reason is shown to the user.
+func (u *Updater) Rollback(bad, reason string) (Binary, error) {
 	var refused error
 	err := u.change(func(next *state) {
 		switch {
@@ -318,17 +355,12 @@ func (u *Updater) Rollback(reason string) (Binary, error) {
 		case next.Current == "":
 			refused = ErrNothingOlder
 			return
+		case next.Current != bad:
+			refused = ErrNotCurrent
+			return
 		}
-		bad := next.Current
 		next.Rejected[bad] = reason
-		next.Current = ""
-		for _, known := range next.Installed { // newest first
-			_, rejected := next.Rejected[known.Version]
-			if !rejected && compareVersions(known.Version, bad) < 0 {
-				next.Current = known.Version
-				break
-			}
-		}
+		next.Current = next.older(bad)
 	})
 	return u.binary(), errors.Join(refused, err)
 }
@@ -386,8 +418,31 @@ func (u *Updater) install(ctx context.Context, channel Channel, version string) 
 	return nil
 }
 
+// lastingLimit tells a rate limit that never ends from one that passes. It is a little less than the
+// time between two daily checks.
+const lastingLimit = 20 * time.Hour
+
+// noteLimit records whether a trial met the rate limit, and reports whether it has lasted.
+func (u *Updater) noteLimit(limited bool) (lasting bool, err error) {
+	u.mu.Lock()
+	since := u.state.LimitedSince
+	u.mu.Unlock()
+	if !limited {
+		if since.IsZero() {
+			return false, nil
+		}
+		return false, u.change(func(next *state) { next.LimitedSince = time.Time{} })
+	}
+	if since.IsZero() {
+		return false, u.change(func(next *state) { next.LimitedSince = time.Now() })
+	}
+	return time.Since(since) >= lastingLimit, nil
+}
+
 // judge tries a version. If it fails, the current one takes the same test, because a trial needs a
-// working network and says nothing without one.
+// working network and says nothing without one. A version that passed everything else is accepted when
+// both are stopped at the public page by the same outside cause, a rate limit only if it lasts. On some
+// networks that never ends.
 func (u *Updater) judge(ctx context.Context, bin, version string) error {
 	failed := u.tryOut(ctx, bin, version)
 	if failed == nil {
@@ -398,7 +453,20 @@ func (u *Updater) judge(ctx context.Context, bin, version string) error {
 	}
 	current, release := u.Use()
 	defer release()
-	if err := u.tryOut(ctx, current.Path, current.Version); err != nil {
+	err := u.tryOut(ctx, current.Path, current.Version)
+	if ctx.Err() != nil {
+		return fmt.Errorf("trying yt-dlp %s: %w", version, context.Cause(ctx))
+	}
+	lasting, saveErr := u.noteLimit(bothLimited(failed, err))
+	if saveErr != nil {
+		return saveErr
+	}
+	if lasting || sameOutsideCause(failed, err) {
+		slog.Info("accepting a yt-dlp that passed all but the public page, which the current one cannot read either",
+			"version", version, "reason", failed)
+		return nil
+	}
+	if err != nil {
 		return fmt.Errorf("trying yt-dlp %s: %w (%w)", version, ErrInconclusive, err)
 	}
 	return &trialError{version: version, cause: failed}

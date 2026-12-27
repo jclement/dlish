@@ -16,6 +16,8 @@ someone changing the code. Keep it true: a change that moves a boundary edits th
 | `internal/store` | SQLite and migrations. All SQL lives here | `model` |
 | `internal/queue` | Schedule and run jobs, retries, per-site limits, crash recovery | all above |
 | `internal/api` | HTTP, sign-in, server-sent events, embedded web UI | `queue`, `store`, `routing`, `filing`, `ytdlp` |
+| `internal/app` | Read the environment, check what is needed, wire everything, start and stop | all above |
+| `internal/ytdlp/ytdlptest` | A shell script that stands in for yt-dlp, for tests only | nothing of ours |
 | `web` | React interface | the HTTP API |
 
 `ytdlp`, `egress`, `routing` and `filing` know nothing of the database or HTTP.
@@ -25,7 +27,14 @@ someone changing the code. Keep it true: a change that moves a boundary edits th
 1. **yt-dlp is untrusted.** Arguments are an array, never a shell string. Only `http` and `https`
    URLs parsed by Go, always after `--`. It runs with `--ignore-config`, `--no-plugin-dirs`, a
    minimal environment and the egress proxy. The proxy's address carries a credential, so it goes in
-   through standard input, never the arguments, which every local user can read.
+   through standard input, never the arguments, which every local user can read. ffmpeg uses the
+   proxy only for `http` and `https`, so yt-dlp gives it a list of allowed protocols, takes only
+   formats with such an address, and refuses live streams (`guardArgs` in `internal/ytdlp`).
+   ffmpeg may not fetch `https` either: it would need its `httpproxy` protocol, with which a playlist
+   can reach any address. The formats it may read are limited too, because some, such as IMF, open
+   addresses unchecked. yt-dlp reads playlists itself, so this costs only what it leaves to ffmpeg:
+   clips cut from a longer video, as on YouTube, and playlists with encryption that it cannot read.
+   Those fail with a message that says so.
 2. **yt-dlp never chooses a path.** It writes `media.%(ext)s` in a job folder. `filing` names the
    result and writes only through `os.Root`.
 3. **Staging is `<library>/.dlish/<job>-<video hash>/`,** so the final rename stays on one filesystem.
@@ -33,8 +42,60 @@ someone changing the code. Keep it true: a change that moves a boundary edits th
 4. **Never overwrite, never delete without being asked.** A library whose `.dlish-library` marker is
    absent is treated as unmounted: change nothing.
 5. **Routing explains itself.** Evaluation returns a verdict for every rule, not only the winner.
-6. **Secrets** (cookies, API keys) never appear in logs, API responses, exports or `info.json`.
+6. **Secrets** (cookies, API keys) never appear in logs, API responses, exports, `info.json` or media
+   files.
 7. Times are UTC in storage and code; the interface converts them.
+
+## How a download runs
+
+`queue` claims a job under a lease, downloads into staging, files through a journal, and completes.
+The database is the truth: a crash at any point leaves a job that the next start takes over, and one
+whose filing had begun goes straight back to filing. A lock on the config folder keeps a second dlish
+out, which is what makes taking over at once safe.
+
+- **The library is the truth, not the journal.** They are usually on different disks, and a power cut
+  can take back what one had not written yet. A file and its folders are flushed before its name in
+  staging goes, and staging is deleted only after every file was seen in the library with its size.
+  A filing that finds one gone moves it again, or stops and keeps staging.
+- **A plain link's identity** is yt-dlp's ID and a hash of the page's address, because that ID is only
+  the last part of it. A link whose address changes each time therefore counts as new each time.
+- **Waiting is not failing.** A rate limit, a full disk, a disk that is not mounted and a stream that
+  has not ended do not use up attempts. A rate limit pauses the site; a full disk pauses everything
+  until 1 GB more is free or someone asks for a retry.
+- **Pause, stop and cancel** end yt-dlp but let filing finish, which takes moments. Cancelling a job
+  whose filing failed takes back only what that job placed.
+- **Cookies** are tried only after a site refused without them, because an account used by a
+  downloader can be banned.
+- **Rolling yt-dlp back needs proof, not a count.** A site that changes breaks every version, and a
+  run of removed videos looks like a broken one. So a video the current version cannot extract gets
+  its one retry from the version before. If that works it is a vote against the current version; two
+  votes from one site, with no success of the current version there in between, roll it back. Update
+  checks run first, so a newer version always gets its chance.
+
+## What the API protects
+
+Every route but four needs a session, and a test walks the route table to prove it. Changes must come
+from the same origin and declare JSON. Pages may load only their own files. Thumbnails go through the
+egress proxy and are served only if their bytes are JPEG, PNG, WebP or GIF.
+
+The login limit counts by the connection's address, so behind a reverse proxy all visitors share one
+allowance. Wrong passwords from many addresses only slow signing in, by two seconds for each try with
+at most 32 waiting, so that a few strangers cannot keep the owner out. One address may hold 2 of those
+places, where IPv6 counts by /64, and one IPv6 /48 may hold 4. Only a right password clears an address's
+earlier tries. Someone with several hundred IPv4 addresses, or eight IPv6 /48 networks, can still hold
+every place and so keep the owner from signing in for as long as they go on. Sessions that exist keep
+working.
+
+The first account can be made only under an address or a name that public DNS does not serve. A web
+page can point its own name at a machine in the visitor's home (DNS rebinding) and would then count as
+dlish's own origin.
+
+The egress proxy refuses private addresses and the networks of the machine's own interfaces, since
+devices at home usually have public IPv6 addresses. It cannot recognise other networks behind the same
+router. An interface that claims more than a /16 (IPv4) or /48 (IPv6) counts with its own address only.
+
+`libraries.yaml` in the config folder is rewritten after every change to libraries, rules and
+profiles. It is an export: dlish never reads it.
 
 ## Configuration
 
@@ -43,5 +104,6 @@ someone changing the code. Keep it true: a change that moves a boundary edits th
 | `DLISH_ADDR` | `:8425` | Listen address |
 | `DLISH_CONFIG_DIR` | `/config` | Database, yt-dlp versions, cookies, exports |
 | `DLISH_MEDIA_DIR` | `/media` | Parent of the default libraries |
+| `SUPPRESS_AUTH` | `false` | Development only: everyone is signed in. Refused unless `DLISH_ADDR` is a loopback address |
 
 Everything else is set in the interface.

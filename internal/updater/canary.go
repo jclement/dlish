@@ -43,9 +43,38 @@ func (u *Updater) tryOut(ctx context.Context, bin, version string) error {
 		return fmt.Errorf("it could not download the test clip: %w", err)
 	}
 	if _, err := runner.Probe(ctx, u.cfg.ProbeURL); err != nil {
-		return fmt.Errorf("it could not read %s: %w", u.cfg.ProbeURL, err)
+		return &pageError{fmt.Errorf("it could not read %s: %w", u.cfg.ProbeURL, err)}
 	}
 	return nil
+}
+
+// pageError is a failure of the last test alone: the public page.
+type pageError struct{ cause error }
+
+func (e *pageError) Error() string { return e.cause.Error() }
+func (e *pageError) Unwrap() error { return e.cause }
+
+// sameOutsideCause reports whether two trials failed on the public page only, both for a reason that
+// is this machine's connection and not yt-dlp: the site takes it for a bot, or it cannot be reached.
+func sameOutsideCause(one, other error) bool {
+	return bothOnPage(one, other, ytdlp.IsBotCheck) || bothOnPage(one, other, hasClass(model.ErrNetwork))
+}
+
+// bothLimited reports whether the public page refused both trials for asking too often.
+func bothLimited(one, other error) bool {
+	return bothOnPage(one, other, hasClass(model.ErrRateLimited))
+}
+
+func bothOnPage(one, other error, matches func(error) bool) bool {
+	var page *pageError
+	return errors.As(one, &page) && errors.As(other, &page) && matches(one) && matches(other)
+}
+
+func hasClass(class model.ErrorClass) func(error) bool {
+	return func(err error) bool {
+		var failed *ytdlp.Error
+		return errors.As(err, &failed) && failed.Class == class
+	}
 }
 
 // downloadClip runs a whole download against a server on loopback. The egress proxy would refuse

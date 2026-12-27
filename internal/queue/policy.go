@@ -1,0 +1,129 @@
+// What to do about each kind of failure: the table in docs/design/01, section 3.
+package queue
+
+import (
+	"errors"
+	"syscall"
+	"time"
+
+	"github.com/jclement/dlish/internal/filing"
+	"github.com/jclement/dlish/internal/model"
+	"github.com/jclement/dlish/internal/store"
+	"github.com/jclement/dlish/internal/ytdlp"
+)
+
+// schedule holds every waiting time, so that tests can shorten them.
+type schedule struct {
+	poll      time.Duration   // how often to look for jobs whose time has come
+	network   []time.Duration // before each further try
+	unknown   time.Duration   // one more try for a failure dlish does not know
+	sitePause time.Duration
+	// extractor is the longest wait for an update check, which normally ends it much sooner. It
+	// outlasts the updater's own limit of 20 minutes.
+	extractor time.Duration
+	soon      time.Duration // when there is nothing to wait for but a moment's calm
+	notMounted,
+	notLive time.Duration
+}
+
+var defaultSchedule = schedule{
+	poll:       5 * time.Second,
+	network:    []time.Duration{time.Minute, 10 * time.Minute, time.Hour, 6 * time.Hour, 24 * time.Hour},
+	unknown:    10 * time.Minute,
+	sitePause:  time.Hour,
+	extractor:  30 * time.Minute,
+	soon:       time.Minute,
+	notMounted: 5 * time.Minute,
+	notLive:    15 * time.Minute,
+}
+
+// maxAttempts stops a job that keeps failing in changing ways, or that crashes dlish each time.
+const maxAttempts = 6
+
+// failed is a failure with everything needed to decide on it.
+type failed struct {
+	class  model.ErrorClass
+	text   string // a sentence for a person
+	detail string // yt-dlp's own words
+	// waitOnly marks trouble that is nobody's failure and goes away by itself, such as a disk that is
+	// not mounted.
+	waitOnly bool
+	final    bool // trying again is pointless
+}
+
+// errGaveUp ends a job that crashes dlish or fails in changing ways.
+var errGaveUp = errors.New("dlish was interrupted or failed on this too many times, so it stopped trying")
+
+// explain turns any error of a run into a failure a person can read.
+func explain(err error) failed {
+	var engine *ytdlp.Error
+	var check *filing.CheckError
+	switch {
+	case errors.As(err, &engine):
+		return failed{class: engine.Class, text: engine.Message, detail: engine.Raw}
+	case errors.Is(err, errGaveUp):
+		return failed{class: model.ErrUnknown, text: Sentence(err), final: true}
+	case errors.Is(err, filing.ErrNotMounted):
+		return failed{class: model.ErrUnknown, waitOnly: true,
+			text: "The library's disk does not seem to be mounted: its " + filing.MarkerName + " file is missing. dlish waits until it is back."}
+	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
+		return failed{class: model.ErrDiskFull, text: "The disk is full.", detail: err.Error()}
+	case errors.As(err, &check):
+		return failed{class: model.ErrUnknown, waitOnly: true, text: check.Error()}
+	case errors.Is(err, filing.ErrCollision):
+		return failed{class: model.ErrUnknown, detail: err.Error(),
+			text: "A different file already has this name, and dlish never overwrites. Move that file away, then try again."}
+	}
+	return failed{class: model.ErrUnknown, text: err.Error()}
+}
+
+// verdict is what to record, and what to do beyond this job.
+type verdict struct {
+	store.Failure
+	pauseSite   bool
+	holdForDisk bool
+	freshen     bool // look for a newer yt-dlp, then try again
+}
+
+// decide applies the table. previous is the class of the job's last failure.
+func (s schedule) decide(failure failed, job store.Job, media model.Media, now time.Time) verdict {
+	result := verdict{Failure: store.Failure{Class: failure.class, Text: failure.text, Detail: failure.detail}}
+	wait := func(delay time.Duration) { result.RunAfter = now.Add(delay) }
+	if failure.waitOnly {
+		wait(s.notMounted)
+		result.KeepAttempts = true
+		return result
+	}
+	if failure.final {
+		return result
+	}
+	switch failure.class {
+	case model.ErrRateLimited:
+		wait(s.sitePause)
+		result.KeepAttempts, result.pauseSite = true, true
+	case model.ErrNotLiveYet:
+		wait(s.notLive)
+		if media.StartsAt.After(result.RunAfter) {
+			result.RunAfter = media.StartsAt
+		}
+		result.KeepAttempts = true
+	case model.ErrDiskFull:
+		wait(s.notMounted)
+		result.KeepAttempts, result.holdForDisk = true, true
+	case model.ErrNetwork:
+		if job.Attempt < len(s.network) {
+			wait(s.network[job.Attempt])
+		}
+	case model.ErrExtractor:
+		// Once only: the class of the last failure says whether this was the second try.
+		if job.ErrorClass != model.ErrExtractor && job.Attempt+1 < maxAttempts {
+			wait(s.extractor)
+			result.freshen = true
+		}
+	case model.ErrUnknown:
+		if job.Attempt == 0 {
+			wait(s.unknown)
+		}
+	}
+	return result
+}
