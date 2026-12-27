@@ -3,10 +3,12 @@ package store
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -115,7 +117,9 @@ func TestFirstStart(t *testing.T) {
 
 func TestConnectionSettings(t *testing.T) {
 	s, _ := openTest(t)
-	for pragma, want := range map[string]string{"journal_mode": "wal", "foreign_keys": "1", "synchronous": "2", "user_version": "1"} {
+	migrations, err := fs.Glob(migrationFiles, "migrations/*.sql")
+	must(t, err)
+	for pragma, want := range map[string]string{"journal_mode": "wal", "foreign_keys": "1", "synchronous": "2", "user_version": strconv.Itoa(len(migrations))} {
 		var got string
 		must(t, s.db.QueryRow("PRAGMA "+pragma).Scan(&got))
 		if got != want {
