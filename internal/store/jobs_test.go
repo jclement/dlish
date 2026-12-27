@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -170,12 +171,12 @@ func TestCompleteAndCancel(t *testing.T) {
 	}
 	wantErr(t, s.CancelJob(ctx, job.ID), ErrNotFound)
 
-	// Another item cannot claim the same file, and the failed attempt leaves everything as it was.
+	// A path recorded twice is an error, and the failed attempt leaves everything as it was.
 	second := addItem(t, s, "b", boxingDay)
 	enqueue(t, s, second.ID, "a.com")
 	job = claim(t, s)
 	must(t, s.FilingJournal(job).Save(ctx, []byte("x")))
-	wantErr(t, s.CompleteJob(ctx, job, 2, files), ErrDuplicate)
+	wantErr(t, s.CompleteJob(ctx, job, 2, append(slices.Clone(files), files[0])), ErrDuplicate)
 	wantState(t, s, job.ID, model.JobRunning)
 	// Filing that failed for good can be given up.
 	must(t, s.FailJob(ctx, job, Failure{Class: model.ErrUnknown, Text: "a different file already has this name"}))
@@ -328,5 +329,29 @@ func TestHurryJobs(t *testing.T) {
 	wantNoJob(t, s)
 	if open, err := s.OpenJob(ctx, job.ItemID); err != nil || open.ID != job.ID {
 		t.Errorf("open job = %+v, %v", open, err)
+	}
+}
+
+// Two videos of one name: the first one's files were deleted by hand, and the second now has its path.
+func TestCompletingOverAPathOfAnotherItem(t *testing.T) {
+	s, _ := openTest(t)
+	ctx := t.Context()
+	complete := func(id string) Item {
+		item := addItem(t, s, id, boxingDay)
+		enqueue(t, s, item.ID, id+".com")
+		must(t, s.CompleteJob(ctx, claim(t, s), 1, []File{
+			{LibraryID: 1, Path: "clip.nfo", Kind: "nfo", Size: 1}, {LibraryID: 1, Path: "clip.mkv", Kind: "media", Size: 2}}))
+		return item
+	}
+	first := complete("a")
+	second := complete("b")
+	for item, want := range map[int64]model.ItemState{first.ID: model.ItemMissing, second.ID: model.ItemHave} {
+		got, err := s.GetItem(ctx, item)
+		must(t, err)
+		files, err := s.ListFiles(ctx, item)
+		must(t, err)
+		if got.State != want || len(files) != map[model.ItemState]int{model.ItemMissing: 0, model.ItemHave: 2}[want] {
+			t.Errorf("item %d is %s with %d files, want %s", item, got.State, len(files), want)
+		}
 	}
 }

@@ -436,10 +436,24 @@ func replaceFiles(ctx context.Context, tx *sql.Tx, itemID int64, files []File) e
 		return err
 	}
 	for _, file := range files {
+		if err := takePath(ctx, tx, itemID, file); err != nil {
+			return fmt.Errorf("taking over %s: %w", file.Path, err)
+		}
 		if _, err := insert(ctx, tx, "INSERT INTO file (item_id, library_id, rel_path, kind, size, profile_id) VALUES (?, ?, ?, ?, ?, ?)",
 			itemID, file.LibraryID, file.Path, file.Kind, file.Size, nullID(file.ProfileID)); err != nil {
 			return fmt.Errorf("recording %s: %w", file.Path, err)
 		}
 	}
 	return nil
+}
+
+// takePath removes another item's record of a path. Filing never overwrites, so the other item's file
+// was gone before this one took its place.
+func takePath(ctx context.Context, tx *sql.Tx, itemID int64, file File) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE item SET state = 'missing' WHERE state = 'have' AND id =
+		(SELECT item_id FROM file WHERE library_id = ? AND rel_path = ? AND item_id <> ?)`, file.LibraryID, file.Path, itemID); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, "DELETE FROM file WHERE library_id = ? AND rel_path = ? AND item_id <> ?", file.LibraryID, file.Path, itemID)
+	return err
 }
