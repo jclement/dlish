@@ -1,0 +1,180 @@
+package ytdlp
+
+import (
+	"encoding/json"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jclement/dlish/internal/model"
+)
+
+func mustParse(t *testing.T, text string) info {
+	t.Helper()
+	parsed, err := parseInfo([]byte(text))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return parsed
+}
+
+func mediaFrom(t *testing.T, asked, text string) model.Media {
+	t.Helper()
+	link, err := ParseURL(asked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return mustParse(t, text).media(link)
+}
+
+func TestMediaFromCompleteInfo(t *testing.T) {
+	got := mediaFrom(t, "https://youtu.be/dQx3", `{
+		"extractor_key": "Youtube", "id": "dQx3", "webpage_url": "https://www.youtube.com/watch?v=dQx3",
+		"title": "Descaling", "description": "How to.", "channel": "Copper Kettle", "channel_id": "UCxxxx",
+		"channel_url": "https://www.youtube.com/channel/UCxxxx", "tags": ["tea", 7, null], "duration": 61.5,
+		"timestamp": 1766750400, "upload_date": "20250101", "thumbnail": "https://i.test/a.jpg",
+		"artists": ["A", "B"], "album": "LP", "track": "Song", "track_number": 3,
+		"formats": [{"vcodec": "avc1", "acodec": "none"}, {"vcodec": "none", "acodec": "opus"}],
+		"requested_formats": [{"filesize": 1000}, {"filesize_approx": 200.7}]}`)
+	want := model.Media{
+		Extractor: "youtube", ID: "dQx3", URL: "https://www.youtube.com/watch?v=dQx3", Site: "youtube.com",
+		Title: "Descaling", Description: "How to.", Channel: "Copper Kettle", ChannelID: "UCxxxx",
+		ChannelURL: "https://www.youtube.com/channel/UCxxxx", Artist: "A, B", Album: "LP", Track: "Song",
+		TrackNumber: 3, Tags: []string{"tea", "7"}, Duration: 61500 * time.Millisecond,
+		PublishedAt: time.Date(2025, 12, 26, 12, 0, 0, 0, time.UTC), Kind: model.KindVideo,
+		LiveStatus: model.LiveNone, Thumbnail: "https://i.test/a.jpg", SizeBytes: 1200,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got  %+v\nwant %+v", got, want)
+	}
+}
+
+// Every field here is missing, null or of the wrong type on some site.
+func TestMediaToleratesBadFields(t *testing.T) {
+	got := mediaFrom(t, "https://www.example.test/v/1", `{
+		"extractor": "Example:Clip", "id": 12345678901234567890, "title": null, "uploader": "Someone",
+		"uploader_id": 42, "duration": "93.0", "upload_date": "20251226", "timestamp": "soon",
+		"tags": "tea", "artist": "Solo", "track_number": "2", "filesize": -5, "thumbnail": false,
+		"channel": {"name": "x"}, "webpage_url": "not a link", "formats": "none", "live_status": "bogus"}`)
+	want := model.Media{
+		Extractor: "example:clip", ID: "12345678901234567890", URL: "https://www.example.test/v/1",
+		Site: "example.test", Title: "12345678901234567890", Channel: "Someone", ChannelID: "42",
+		Artist: "Solo", TrackNumber: 2, Tags: []string{"tea"}, Duration: 93 * time.Second,
+		PublishedAt: time.Date(2025, 12, 26, 0, 0, 0, 0, time.UTC),
+		Kind:        model.KindVideo, LiveStatus: model.LiveNone,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got  %+v\nwant %+v", got, want)
+	}
+	extreme := mediaFrom(t, "https://e.test/", `{"duration": 1e300, "timestamp": 1e300, "filesize": 1e300, "track_number": 1e18}`)
+	if extreme.Duration != 0 || !extreme.PublishedAt.IsZero() || extreme.SizeBytes != 0 {
+		t.Errorf("absurd numbers were kept: %+v", extreme)
+	}
+}
+
+func TestLiveMedia(t *testing.T) {
+	upcoming := mediaFrom(t, "https://e.test/", `{"live_status": "is_upcoming", "release_timestamp": 1766750400, "timestamp": 1766000000}`)
+	start := time.Unix(1766750400, 0).UTC()
+	if upcoming.Kind != model.KindLive || !upcoming.StartsAt.Equal(start) {
+		t.Errorf("upcoming: %+v", upcoming)
+	}
+	replay := mediaFrom(t, "https://e.test/", `{"live_status": "was_live", "release_timestamp": 1766750400, "timestamp": 1766000000}`)
+	if replay.Kind != model.KindLive || !replay.PublishedAt.Equal(start) || !replay.StartsAt.IsZero() {
+		t.Errorf("replay: %+v", replay)
+	}
+	if now := mediaFrom(t, "https://e.test/", `{"is_live": true}`); now.LiveStatus != model.LiveNow {
+		t.Errorf("is_live alone gave %s", now.LiveStatus)
+	}
+}
+
+func TestKindOfAudio(t *testing.T) {
+	for formats, want := range map[string]model.Kind{
+		`[{"vcodec": "none", "acodec": "mp3"}]`: model.KindAudio,
+		`[{"ext": "mp3"}]`:                      model.KindAudio,
+		`[{"ext": "mp4"}]`:                      model.KindVideo,
+		`[{"vcodec": "none", "acodec": "none"}, {"vcodec": "none", "acodec": "aac"}]`: model.KindAudio,
+		`[{"vcodec": "none", "acodec": "aac"}, {"vcodec": "vp9"}]`:                    model.KindVideo,
+		`[]`: model.KindVideo,
+	} {
+		if got := mediaFrom(t, "https://e.test/", `{"formats": `+formats+`}`).Kind; got != want {
+			t.Errorf("%s: %s, want %s", formats, got, want)
+		}
+	}
+}
+
+func TestSiteKeepsMeaningfulSubdomain(t *testing.T) {
+	const page = `{"webpage_url": "https://www.youtube.com/watch?v=1"}`
+	for asked, want := range map[string]string{
+		"https://music.youtube.com/watch?v=1": "music.youtube.com",
+		"https://m.youtube.com/watch?v=1":     "youtube.com",
+		"https://youtu.be/1":                  "youtube.com",
+		"https://notyoutube.com/1":            "youtube.com",
+	} {
+		if got := mediaFrom(t, asked, page).Site; got != want {
+			t.Errorf("%s: site %q, want %q", asked, got, want)
+		}
+	}
+}
+
+const channelJSON = `{"_type": "playlist", "extractor_key": "YoutubeTab", "id": "@kettle", "uploader_id": "@kettle",
+	"channel_id": "UCxxxx", "channel": "Copper Kettle", "title": "Copper Kettle - Home",
+	"webpage_url": "https://www.youtube.com/@kettle", "thumbnails": [{"url": "https://i.test/s"}, {"url": "https://i.test/l"}],
+	"entries": [
+		{"_type": "playlist", "entries": [
+			{"_type": "url", "ie_key": "Youtube", "id": "a", "url": "https://www.youtube.com/watch?v=a", "title": "A", "duration": 60},
+			{"_type": "url", "ie_key": "Youtube", "id": "b", "url": "https://www.youtube.com/watch?v=b", "title": null}]},
+		{"_type": "playlist", "entries": [
+			{"_type": "url", "ie_key": "Youtube", "id": "a", "url": "https://www.youtube.com/watch?v=a", "title": "A"},
+			{"_type": "url", "ie_key": "Youtube", "id": "x", "url": "file:///etc/passwd"}, null]}]}`
+
+func TestChannelListing(t *testing.T) {
+	asked, _ := ParseURL("https://www.youtube.com/@kettle")
+	got := mustParse(t, channelJSON).listing(asked)
+	want := model.Listing{
+		Extractor: "youtubetab", ID: "UCxxxx", URL: "https://www.youtube.com/@kettle", Site: "youtube.com",
+		Title: "Copper Kettle", Channel: "Copper Kettle", ChannelID: "UCxxxx", Source: model.SourceChannel,
+		Thumbnail: "https://i.test/l",
+		Entries: []model.ListingEntry{
+			{Extractor: "youtube", ID: "a", URL: "https://www.youtube.com/watch?v=a", Title: "A", Duration: time.Minute},
+			{Extractor: "youtube", ID: "b", URL: "https://www.youtube.com/watch?v=b", Title: "b"},
+		},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got  %+v\nwant %+v", got, want)
+	}
+	playlist := mustParse(t, `{"_type": "playlist", "extractor_key": "YoutubeTab", "id": "PL1", "channel_id": "UCxxxx", "title": "Tea"}`)
+	if got := playlist.listing(asked); got.Source != model.SourcePlaylist || got.ID != "PL1" || got.Title != "Tea" {
+		t.Errorf("playlist: %+v", got)
+	}
+}
+
+func TestScrubInfo(t *testing.T) {
+	clean, err := scrubInfo([]byte(`{
+		"id": 12345678901234567890, "title": "A & B", "webpage_url": "https://e.test/v",
+		"url": "https://cdn.test/v.mp4?sig=SECRET", "http_headers": {"Cookie": "SECRET"}, "cookies": "SECRET",
+		"formats": [{"format_id": "18", "height": 360, "url": "https://cdn.test/?sig=SECRET", "cookies": "SECRET",
+			"some_new_field": "SECRET", "fragments": [{"url": "SECRET"}]}, "https://cdn.test/?sig=SECRET"],
+		"requested_formats": [{"url": "SECRET"}], "requested_downloads": [{"url": "SECRET"}],
+		"subtitles": {"en": [{"url": "SECRET"}]}, "automatic_captions": {"en": [{"url": "SECRET"}]},
+		"manifest_url": "SECRET", "__internal": "SECRET", "nested": [{"deep": {"Cookies": "SECRET"}}],
+		"chapters": [{"title": "One", "start_time": 0}], "thumbnails": [{"url": "https://i.test/a.jpg"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(clean), "SECRET") {
+		t.Errorf("a secret survived: %s", clean)
+	}
+	var kept map[string]json.RawMessage
+	if err := json.Unmarshal(clean, &kept); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]string{
+		"id": "12345678901234567890", "title": `"A & B"`, "formats": `[{"format_id":"18","height":360}]`,
+		"chapters": `[{"start_time":0,"title":"One"}]`, "thumbnails": `[{"url":"https://i.test/a.jpg"}]`,
+	} {
+		if string(kept[key]) != want {
+			t.Errorf("%s = %s, want %s", key, kept[key], want)
+		}
+	}
+}

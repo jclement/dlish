@@ -38,7 +38,7 @@ func clientThrough(t testing.TB, proxyURL string) *http.Client {
 	}
 	transport := &http.Transport{
 		Proxy:              http.ProxyURL(parsed),
-		TLSClientConfig:    &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // test server
+		TLSClientConfig:    &tls.Config{InsecureSkipVerify: true},
 		DisableCompression: true,
 	}
 	t.Cleanup(transport.CloseIdleConnections)
@@ -268,7 +268,7 @@ func BenchmarkThroughput(b *testing.B) {
 	defer secure.Close()
 	proxied := clientThrough(b, startProxy(b, loopback, time.Minute).URL())
 	direct := &http.Client{Transport: &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // test server
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 	}}
 	for _, run := range []struct {
 		name   string
