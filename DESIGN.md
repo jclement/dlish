@@ -71,8 +71,12 @@ out, which is what makes taking over at once safe.
 
 Every route but four needs a session, and a test walks the route table to prove it. Changes must come
 from the same origin and declare JSON. Pages may load only their own files. Thumbnails go through the
-egress proxy and are served only if their bytes are JPEG, PNG, WebP or GIF. The login limit counts by
-the connection's address, so behind a reverse proxy all visitors share one allowance.
+egress proxy and are served only if their bytes are JPEG, PNG, WebP or GIF.
+
+The login limit counts by the connection's address, so behind a reverse proxy all visitors share one
+allowance. Wrong passwords from many addresses only slow signing in, by two seconds for each try with
+at most 32 waiting, so that a few strangers cannot keep the owner out.
+
 The egress proxy refuses private addresses and the networks of the machine's own interfaces, since
 devices at home usually have public IPv6 addresses. It cannot recognise other networks behind the same
 router. An interface that claims more than a /16 (IPv4) or /48 (IPv6) counts with its own address only.

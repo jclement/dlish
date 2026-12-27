@@ -85,10 +85,16 @@ func (s *Server) postSession(w http.ResponseWriter, r *http.Request) (any, error
 	if err != nil {
 		return nil, err
 	}
-	forget, allowed := s.logins.attempt(r.RemoteAddr, time.Now())
+	forget, crowded, allowed := s.logins.attempt(r.RemoteAddr, time.Now())
 	if !allowed {
 		return nil, &failure{http.StatusTooManyRequests, Error{Code: codeRateLimited,
 			Message: "That was too many wrong passwords. Wait five minutes, then try again."}}
+	}
+	if crowded {
+		if err := s.logins.wait(r.Context()); err != nil {
+			forget() // the password was never looked at
+			return nil, err
+		}
 	}
 	if len(given.Username) > maxCredential || len(given.Password) > maxCredential {
 		return nil, invalid("That name or password is too long.")
@@ -145,21 +151,46 @@ const (
 	// A person retries quickly after a typo, so a window of minutes beats a delay between tries.
 	loginWindow = 5 * time.Minute
 	loginTries  = 10
-	// loginTriesOverall bounds guessing from many addresses, and the processor time it costs.
+	// loginTriesOverall is when guessing from many addresses is slowed down. Refusing here would let a
+	// few machines keep the owner out.
 	loginTriesOverall = 100
+	loginDelay        = 2 * time.Second
+	// loginWaiting bounds how many are held back at once, and with loginDelay how fast all addresses
+	// together can guess: 16 a second.
+	loginWaiting = 32
 )
 
 // loginLimit counts recent wrong passwords by address.
 type loginLimit struct {
-	mu    sync.Mutex
-	tries map[netip.Prefix][]time.Time
+	mu      sync.Mutex
+	tries   map[netip.Prefix][]time.Time
+	waiting chan struct{}
 }
 
-func newLoginLimit() *loginLimit { return &loginLimit{tries: map[netip.Prefix][]time.Time{}} }
+func newLoginLimit() *loginLimit {
+	return &loginLimit{tries: map[netip.Prefix][]time.Time{}, waiting: make(chan struct{}, loginWaiting)}
+}
+
+// wait holds back one try while many are being made.
+func (l *loginLimit) wait(ctx context.Context) error {
+	select {
+	case l.waiting <- struct{}{}:
+	default:
+		return &failure{http.StatusTooManyRequests, Error{Code: codeRateLimited,
+			Message: "Too many people are trying to sign in right now. Try again in a few seconds."}}
+	}
+	defer func() { <-l.waiting }()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(loginDelay):
+		return nil
+	}
+}
 
 // attempt counts a try before the password is checked, so that parallel guesses cannot slip through.
-// Call forget if it was right.
-func (l *loginLimit) attempt(remote string, now time.Time) (forget func(), allowed bool) {
+// Call forget if it was right. crowded means to wait first.
+func (l *loginLimit) attempt(remote string, now time.Time) (forget func(), crowded, allowed bool) {
 	key := addressKey(remote)
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -173,15 +204,15 @@ func (l *loginLimit) attempt(remote string, now time.Time) (forget func(), allow
 		}
 		total += len(times)
 	}
-	if len(l.tries[key]) >= loginTries || total >= loginTriesOverall {
-		return nil, false
+	if len(l.tries[key]) >= loginTries {
+		return nil, false, false
 	}
 	l.tries[key] = append(l.tries[key], now)
 	return func() {
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		delete(l.tries, key)
-	}, true
+	}, total >= loginTriesOverall, true
 }
 
 // addressKey groups IPv6 by network, as one home has billions of addresses. Forwarding headers are

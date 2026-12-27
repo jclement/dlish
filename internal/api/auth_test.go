@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -151,19 +152,19 @@ func TestLoginLimit(t *testing.T) {
 
 	limit, now := newLoginLimit(), time.Now()
 	for i := range loginTries {
-		if _, allowed := limit.attempt("[2001:db8::1]:1", now); !allowed {
+		if _, _, allowed := limit.attempt("[2001:db8::1]:1", now); !allowed {
 			t.Errorf("try %d was refused", i)
 		}
 	}
-	if _, allowed := limit.attempt("[2001:db8::ffff]:2", now); allowed {
+	if _, _, allowed := limit.attempt("[2001:db8::ffff]:2", now); allowed {
 		t.Error("another address of the same network got more tries")
 	}
-	if forget, allowed := limit.attempt("192.0.2.1:1", now); !allowed {
+	if forget, _, allowed := limit.attempt("192.0.2.1:1", now); !allowed {
 		t.Error("another network was refused")
 	} else {
 		forget()
 	}
-	if _, allowed := limit.attempt("[2001:db8::1]:1", now.Add(loginWindow)); !allowed || len(limit.tries) != 1 {
+	if _, _, allowed := limit.attempt("[2001:db8::1]:1", now.Add(loginWindow)); !allowed || len(limit.tries) != 1 {
 		t.Errorf("after a while: allowed %v, %d addresses kept", allowed, len(limit.tries))
 	}
 }
@@ -179,5 +180,25 @@ func TestSuppressAuthAnswersOnlyLocally(t *testing.T) {
 		if answer.Code != want {
 			t.Errorf("at %s: %d", host, answer.Code)
 		}
+	}
+}
+
+// Wrong passwords from many networks must not keep the owner out.
+func TestManyGuessersDoNotLockTheOwnerOut(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.signedIn()
+	for i := range 200 {
+		w.server.logins.attempt(fmt.Sprintf("[2001:db8:%x::1]:1", i), time.Now())
+	}
+	w.browser().want(http.StatusOK, "POST", "/session", Credentials{"sam", testPassword}, nil)
+
+	for range loginWaiting {
+		w.server.logins.waiting <- struct{}{}
+	}
+	began := time.Now()
+	w.browser().want(http.StatusTooManyRequests, "POST", "/session", Credentials{"sam", testPassword}, nil)
+	if took := time.Since(began); took > loginDelay {
+		t.Errorf("the one too many was held for %s", took)
 	}
 }
