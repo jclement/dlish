@@ -95,6 +95,17 @@ func (s *state) use(version string, channel Channel) {
 	}
 }
 
+// older returns the newest usable version before the given one, or "" for the floor.
+func (s *state) older(version string) string {
+	for _, known := range s.Installed { // newest first
+		_, rejected := s.Rejected[known.Version]
+		if !rejected && compareVersions(known.Version, version) < 0 {
+			return known.Version
+		}
+	}
+	return ""
+}
+
 // Updater is safe for concurrent use. Create one with Open.
 type Updater struct {
 	cfg      Config
@@ -147,8 +158,28 @@ func (u *Updater) Use() (bin Binary, release func()) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	bin = u.current()
+	return bin, u.hold(bin)
+}
+
+// UsePrevious is Use for the version Rollback would go back to. It lets the caller find out whether
+// a failure is the current version's fault. ok is false when there is nothing to go back to.
+func (u *Updater) UsePrevious() (bin Binary, release func(), ok bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.state.Pinned || u.state.Current == "" {
+		return Binary{}, nil, false
+	}
+	bin = u.floor
+	if version := u.state.older(u.state.Current); version != "" {
+		bin = Binary{Version: version, Path: u.binPath(version)}
+	}
+	return bin, u.hold(bin), true
+}
+
+// hold keeps a version's files until the returned function is called. It needs mu.
+func (u *Updater) hold(bin Binary) (release func()) {
 	u.inUse[bin.Version]++
-	return bin, sync.OnceFunc(func() {
+	return sync.OnceFunc(func() {
 		u.mu.Lock()
 		defer u.mu.Unlock()
 		if u.inUse[bin.Version]--; u.inUse[bin.Version] == 0 {
@@ -321,14 +352,7 @@ func (u *Updater) Rollback(reason string) (Binary, error) {
 		}
 		bad := next.Current
 		next.Rejected[bad] = reason
-		next.Current = ""
-		for _, known := range next.Installed { // newest first
-			_, rejected := next.Rejected[known.Version]
-			if !rejected && compareVersions(known.Version, bad) < 0 {
-				next.Current = known.Version
-				break
-			}
-		}
+		next.Current = next.older(bad)
 	})
 	return u.binary(), errors.Join(refused, err)
 }

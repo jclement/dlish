@@ -247,6 +247,34 @@ func TestRollback(t *testing.T) {
 	mustUpdate(t, u, "2026.12.04")
 }
 
+func TestUsePrevious(t *testing.T) {
+	hub, dir := newFakeGitHub(t), t.TempDir()
+	u := hub.openTest(dir, floorVersion, "")
+	if _, _, ok := u.UsePrevious(); ok {
+		t.Error("the floor has a previous version")
+	}
+	want := floorVersion
+	for _, version := range []string{"2026.12.02", "2026.12.03"} {
+		hub.publish(Nightly, version, fakeYtdlp(version, ""))
+		mustUpdate(t, u, version)
+		bin, release, ok := u.UsePrevious()
+		if !ok || bin.Version != want {
+			t.Fatalf("before %s came %s, %v; want %s", version, bin.Version, ok, want)
+		}
+		if _, err := os.Stat(bin.Path); err != nil {
+			t.Error(err)
+		}
+		release()
+		want = version
+	}
+	if err := u.Pin(t.Context(), "2026.12.03"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := u.UsePrevious(); ok {
+		t.Error("a pinned version was second-guessed")
+	}
+}
+
 func TestPin(t *testing.T) {
 	hub := newFakeGitHub(t)
 	u := hub.openTest(t.TempDir(), floorVersion, "")
