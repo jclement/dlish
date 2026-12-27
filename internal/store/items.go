@@ -122,17 +122,24 @@ func findItem(ctx context.Context, q querier, extractor, videoID string) (Item, 
 
 // ItemQuery selects items. Zero values do not filter.
 type ItemQuery struct {
+	Search    string // part of a title or channel, or a whole video ID
 	States    []model.ItemState
 	LibraryID int64
 	BeforeID  int64 // for the next page: the last ID of this one
+	Offset    int   // or how many to pass over
 	Limit     int   // zero means 100
+	// LastChanged orders by when an item last changed, such as when its video arrived, instead of
+	// by when it was added.
+	LastChanged bool
 }
 
-const defaultPageSize = 100
-
-// ListItems returns items, newest first.
-func (s *Store) ListItems(ctx context.Context, query ItemQuery) ([]Item, error) {
+func (query ItemQuery) where() (string, []any) {
 	where, args := []string{"1 = 1"}, []any{}
+	if query.Search != "" {
+		pattern := "%" + strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(query.Search) + "%"
+		where = append(where, `(title LIKE ? ESCAPE '\' OR channel LIKE ? ESCAPE '\' OR video_id = ?)`)
+		args = append(args, pattern, pattern, query.Search)
+	}
 	if len(query.States) > 0 {
 		where = append(where, "state IN ("+placeholders(len(query.States))+")")
 		for _, state := range query.States {
@@ -145,13 +152,35 @@ func (s *Store) ListItems(ctx context.Context, query ItemQuery) ([]Item, error) 
 	if query.BeforeID != 0 {
 		where, args = append(where, "id < ?"), append(args, query.BeforeID)
 	}
-	rows, err := s.db.QueryContext(ctx, "SELECT "+itemColumns+" FROM item WHERE "+strings.Join(where, " AND ")+
-		" ORDER BY id DESC LIMIT ?", append(args, cmp.Or(query.Limit, defaultPageSize))...)
+	return strings.Join(where, " AND "), args
+}
+
+const defaultPageSize = 100
+
+// ListItems returns items, newest first.
+func (s *Store) ListItems(ctx context.Context, query ItemQuery) ([]Item, error) {
+	where, args := query.where()
+	order := "id DESC"
+	if query.LastChanged {
+		order = "updated_at DESC, id DESC"
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT "+itemColumns+" FROM item WHERE "+where+
+		" ORDER BY "+order+" LIMIT ? OFFSET ?", append(args, cmp.Or(query.Limit, defaultPageSize), query.Offset)...)
 	items, err := collect(rows, err, scanItem)
 	if err != nil {
 		return nil, fmt.Errorf("listing items: %w", err)
 	}
 	return items, nil
+}
+
+// CountItems says how many items a query selects on all its pages.
+func (s *Store) CountItems(ctx context.Context, query ItemQuery) (int, error) {
+	where, args := query.where()
+	var count int
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM item WHERE "+where, args...).Scan(&count); err != nil {
+		return 0, fmt.Errorf("counting items: %w", err)
+	}
+	return count, nil
 }
 
 func placeholders(count int) string { return strings.TrimSuffix(strings.Repeat("?,", count), ",") }
@@ -351,6 +380,27 @@ func (s *Store) ClaimShowFolder(ctx context.Context, libraryID int64, seriesKey 
 		return "", fmt.Errorf("choosing a show folder for %s: %w", seriesKey, err)
 	}
 	return folder, nil
+}
+
+// PreviewShowFolder returns what ClaimShowFolder would, without claiming it. It returns "" if every
+// candidate belongs to another series.
+func (s *Store) PreviewShowFolder(ctx context.Context, libraryID int64, seriesKey string, candidates []string) (string, error) {
+	var folder string
+	err := s.db.QueryRowContext(ctx, "SELECT folder FROM show_folder WHERE library_id = ? AND series_key = ?", libraryID, seriesKey).Scan(&folder)
+	if err == nil || !errors.Is(err, sql.ErrNoRows) {
+		return folder, err
+	}
+	for _, candidate := range candidates {
+		var taken bool
+		if err := s.db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM show_folder WHERE library_id = ? AND folder_key = ?)",
+			libraryID, strings.ToLower(candidate)).Scan(&taken); err != nil {
+			return "", fmt.Errorf("looking for a show folder: %w", err)
+		}
+		if !taken {
+			return candidate, nil
+		}
+	}
+	return "", nil
 }
 
 // ---- Files ----

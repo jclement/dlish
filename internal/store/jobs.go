@@ -39,28 +39,31 @@ type Job struct {
 	Site     string // at most one job runs per site
 	Attempt  int    // failures that counted so far
 	RunAfter time.Time
+	// ProfileID is the quality chosen for this download. Zero means the library's.
+	ProfileID int64
 
 	LeaseUntil time.Time // zero unless running
 	leaseToken string
 
 	ErrorClass   model.ErrorClass
-	ErrorText    string
+	ErrorText    string // a sentence for a person
+	ErrorDetail  string // yt-dlp's own words
 	YtdlpVersion string
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
 }
 
 const jobColumns = `id, item_id, kind, state, priority, site, attempt, run_after, lease_token, lease_until, error_class, error_text,
-	ytdlp_version, created_at, updated_at`
+	error_detail, profile_id, ytdlp_version, created_at, updated_at`
 
 func scanJob(row scanner) (Job, error) {
 	var job Job
-	var runAfter, leaseUntil, created, updated sql.NullInt64
+	var runAfter, leaseUntil, profile, created, updated sql.NullInt64
 	var token sql.NullString
 	err := row.Scan(&job.ID, &job.ItemID, &job.Kind, &job.State, &job.Priority, &job.Site, &job.Attempt, &runAfter, &token, &leaseUntil,
-		&job.ErrorClass, &job.ErrorText, &job.YtdlpVersion, &created, &updated)
+		&job.ErrorClass, &job.ErrorText, &job.ErrorDetail, &profile, &job.YtdlpVersion, &created, &updated)
 	job.RunAfter, job.LeaseUntil, job.leaseToken = fromMillis(runAfter), fromMillis(leaseUntil), token.String
-	job.CreatedAt, job.UpdatedAt = fromMillis(created), fromMillis(updated)
+	job.CreatedAt, job.UpdatedAt, job.ProfileID = fromMillis(created), fromMillis(updated), profile.Int64
 	return job, translate(err)
 }
 
@@ -72,6 +75,8 @@ type NewJob struct {
 	Priority int
 	Site     string    // what the one-at-a-time limit applies to, usually Media.Site
 	RunAfter time.Time // zero means now
+	// ProfileID is a quality for this download only. Zero uses the library's.
+	ProfileID int64
 }
 
 // EnqueueJob queues a download. If the item already has an open job, that one comes back and
@@ -97,9 +102,9 @@ func (s *Store) EnqueueJob(ctx context.Context, request NewJob) (job Job, create
 			runAfter = now
 		}
 		id, err := insert(ctx, tx, `INSERT INTO job
-			(item_id, kind, state, priority, site, attempt, run_after, error_class, error_text, ytdlp_version, created_at, updated_at)
-			VALUES (?, ?, 'queued', ?, ?, 0, ?, '', '', '', ?, ?)`,
-			request.ItemID, JobDownload, request.Priority, request.Site, runAfter.UnixMilli(), now.UnixMilli(), now.UnixMilli())
+			(item_id, kind, state, priority, site, attempt, run_after, profile_id, error_class, error_text, error_detail, ytdlp_version, created_at, updated_at)
+			VALUES (?, ?, 'queued', ?, ?, 0, ?, ?, '', '', '', '', ?, ?)`,
+			request.ItemID, JobDownload, request.Priority, request.Site, runAfter.UnixMilli(), nullID(request.ProfileID), now.UnixMilli(), now.UnixMilli())
 		if err != nil {
 			return err
 		}
@@ -124,6 +129,15 @@ func (s *Store) GetJob(ctx context.Context, id int64) (Job, error) {
 
 func getJob(ctx context.Context, q querier, id int64) (Job, error) {
 	return scanJob(q.QueryRowContext(ctx, "SELECT "+jobColumns+" FROM job WHERE id = ?", id))
+}
+
+// OpenJob returns an item's unfinished job, or ErrNotFound.
+func (s *Store) OpenJob(ctx context.Context, itemID int64) (Job, error) {
+	job, err := openJob(ctx, s.db, itemID)
+	if err != nil {
+		return job, fmt.Errorf("looking for a job of item %d: %w", itemID, err)
+	}
+	return job, nil
 }
 
 func openJob(ctx context.Context, q querier, itemID int64) (Job, error) {
@@ -151,9 +165,9 @@ func (s *Store) ListJobs(ctx context.Context, limit int, states ...model.JobStat
 // ---- Running ----
 
 // ClaimJob takes the next job that may run: highest priority, then oldest, whose time has come and
-// whose site has nothing running. It first returns expired leases to the queue. It returns ErrNoJob
-// when there is nothing to do.
-func (s *Store) ClaimJob(ctx context.Context, lease time.Duration, ytdlpVersion string) (Job, error) {
+// whose site has nothing running, is not paused and is not in notSites. It first returns expired
+// leases to the queue. It returns ErrNoJob when there is nothing to do.
+func (s *Store) ClaimJob(ctx context.Context, lease time.Duration, ytdlpVersion string, notSites ...string) (Job, error) {
 	var job Job
 	found := false
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
@@ -162,10 +176,16 @@ func (s *Store) ClaimJob(ctx context.Context, lease time.Duration, ytdlpVersion 
 			return err
 		}
 		var id int64
+		args := []any{now.UnixMilli(), now.UnixMilli()}
+		for _, site := range notSites {
+			args = append(args, site)
+		}
 		err := tx.QueryRowContext(ctx, `SELECT id FROM job
 			WHERE state IN ('queued', 'waiting') AND run_after <= ?
 				AND site NOT IN (SELECT site FROM job WHERE state = 'running')
-			ORDER BY priority DESC, id LIMIT 1`, now.UnixMilli()).Scan(&id)
+				AND site NOT IN (SELECT site FROM site_pause WHERE until > ?)
+				AND site NOT IN (`+placeholders(len(notSites))+`)
+			ORDER BY priority DESC, id LIMIT 1`, args...).Scan(&id)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil // commit, to keep any recovery
 		}
@@ -203,6 +223,32 @@ func (s *Store) RecoverJobs(ctx context.Context) (int, error) {
 	return count, nil
 }
 
+// TakeOverJobs is RecoverJobs without waiting for leases to run out. Call it only at start, while
+// holding whatever guarantees that no other dlish uses this database.
+func (s *Store) TakeOverJobs(ctx context.Context) (int, error) {
+	if _, err := s.db.ExecContext(ctx, "UPDATE job SET lease_until = 0 WHERE state = 'running'"); err != nil {
+		return 0, fmt.Errorf("taking over jobs: %w", err)
+	}
+	return s.RecoverJobs(ctx)
+}
+
+// ReturnJob puts a running job back in the queue as if it had not been claimed, such as for a
+// pause or a shutdown. It is not an attempt.
+func (s *Store) ReturnJob(ctx context.Context, job Job) error {
+	if err := s.changeLeased(ctx, s.db, job, "state = 'queued', lease_token = NULL, lease_until = NULL"); err != nil {
+		return fmt.Errorf("returning job %d to the queue: %w", job.ID, err)
+	}
+	return nil
+}
+
+// SetJobVersion records that a running job uses another yt-dlp than the one it was claimed with.
+func (s *Store) SetJobVersion(ctx context.Context, job Job, ytdlpVersion string) error {
+	if err := s.changeLeased(ctx, s.db, job, "ytdlp_version = ?", ytdlpVersion); err != nil {
+		return fmt.Errorf("recording the yt-dlp version of job %d: %w", job.ID, err)
+	}
+	return nil
+}
+
 // recoverJobs counts the lost run as an attempt, so a download that crashes dlish every time
 // stops being retried by whoever reads Attempt.
 func recoverJobs(ctx context.Context, tx *sql.Tx, now time.Time) (int, error) {
@@ -227,8 +273,9 @@ func (s *Store) RenewLease(ctx context.Context, job *Job, lease time.Duration) e
 
 // Failure is why a job stopped and when to try again.
 type Failure struct {
-	Class model.ErrorClass
-	Text  string
+	Class  model.ErrorClass
+	Text   string // a sentence for a person
+	Detail string // yt-dlp's own words
 	// RunAfter is the next try. Zero means a person must decide first.
 	RunAfter time.Time
 	// KeepAttempts leaves the attempt count alone, for waits that are nobody's failure: a site's
@@ -246,8 +293,8 @@ func (s *Store) FailJob(ctx context.Context, job Job, failure Failure) error {
 	if failure.KeepAttempts {
 		counted = 0
 	}
-	if err := s.changeLeased(ctx, s.db, job, `state = ?, run_after = ?, attempt = attempt + ?, error_class = ?, error_text = ?,
-		lease_token = NULL, lease_until = NULL`, state, runAfter.UnixMilli(), counted, failure.Class, failure.Text); err != nil {
+	if err := s.changeLeased(ctx, s.db, job, `state = ?, run_after = ?, attempt = attempt + ?, error_class = ?, error_text = ?, error_detail = ?,
+		lease_token = NULL, lease_until = NULL`, state, runAfter.UnixMilli(), counted, failure.Class, failure.Text, failure.Detail); err != nil {
 		return fmt.Errorf("recording failure of job %d: %w", job.ID, err)
 	}
 	return nil
@@ -258,7 +305,7 @@ func (s *Store) FailJob(ctx context.Context, job Job, failure Failure) error {
 // shares.
 func (s *Store) CompleteJob(ctx context.Context, job Job, libraryID int64, files []File) error {
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
-		if err := s.changeLeased(ctx, tx, job, `state = 'done', error_class = '', error_text = '',
+		if err := s.changeLeased(ctx, tx, job, `state = 'done', error_class = '', error_text = '', error_detail = '',
 			lease_token = NULL, lease_until = NULL`); err != nil {
 			return err
 		}
@@ -294,7 +341,7 @@ func (s *Store) changeLeased(ctx context.Context, q querier, job Job, set string
 // job returns ErrNotFound.
 //
 // Once filing has begun it returns ErrFiling, unless filing itself failed and waits for a person.
-// Then the journal is dropped, and any sidecars already in the library stay there.
+// Then the journal is dropped; call filing.Undo first, while it can still say what was moved.
 func (s *Store) CancelJob(ctx context.Context, id int64) error {
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		var filing bool
@@ -317,14 +364,70 @@ func (s *Store) CancelJob(ctx context.Context, id int64) error {
 	return nil
 }
 
-// RetryJob runs a waiting or stopped job as soon as possible, with its attempts forgotten.
+// RetryJob runs a waiting or stopped job as soon as possible, with its attempts and last error
+// forgotten. Someone asked for it, so it also ends a pause of the job's site.
 func (s *Store) RetryJob(ctx context.Context, id int64) error {
-	now := s.now().UnixMilli()
-	if err := execOne(ctx, s.db, `UPDATE job SET state = 'queued', attempt = 0, run_after = ?, updated_at = ?
-		WHERE id = ? AND state IN ('queued', 'waiting', 'needs_user')`, now, now, id); err != nil {
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		now := s.now().UnixMilli()
+		if err := execOne(ctx, tx, `UPDATE job SET state = 'queued', attempt = 0, run_after = ?, error_class = '', error_text = '',
+			error_detail = '', updated_at = ? WHERE id = ? AND state IN ('queued', 'waiting', 'needs_user')`, now, now, id); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, "DELETE FROM site_pause WHERE site = (SELECT site FROM job WHERE id = ?)", id)
+		return err
+	})
+	if err != nil {
 		return fmt.Errorf("retrying job %d: %w", id, err)
 	}
 	return nil
+}
+
+// ---- Waiting together ----
+
+// PauseSite keeps every job of a site from starting before a time.
+func (s *Store) PauseSite(ctx context.Context, site string, until time.Time) error {
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO site_pause (site, until) VALUES (?, ?)
+		ON CONFLICT (site) DO UPDATE SET until = max(until, excluded.until)`, site, until.UnixMilli()); err != nil {
+		return fmt.Errorf("pausing %s: %w", site, err)
+	}
+	return nil
+}
+
+// SitePauses returns the sites paused now and until when.
+func (s *Store) SitePauses(ctx context.Context) (map[string]time.Time, error) {
+	type pause struct {
+		site  string
+		until sql.NullInt64
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT site, until FROM site_pause WHERE until > ?", s.now().UnixMilli())
+	pauses, err := collect(rows, err, func(row scanner) (found pause, err error) {
+		err = row.Scan(&found.site, &found.until)
+		return found, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("reading site pauses: %w", err)
+	}
+	bySite := make(map[string]time.Time, len(pauses))
+	for _, pause := range pauses {
+		bySite[pause.site] = fromMillis(pause.until)
+	}
+	return bySite, nil
+}
+
+// HurryJobs brings the next try of every job waiting because of class forward to now, and returns
+// the items concerned.
+func (s *Store) HurryJobs(ctx context.Context, class model.ErrorClass) ([]int64, error) {
+	now := s.now().UnixMilli()
+	rows, err := s.db.QueryContext(ctx, `UPDATE job SET run_after = ?, updated_at = ?
+		WHERE state = 'waiting' AND error_class = ? AND run_after > ? RETURNING item_id`, now, now, class, now)
+	items, err := collect(rows, err, func(row scanner) (id int64, err error) {
+		err = row.Scan(&id)
+		return id, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("hurrying jobs: %w", err)
+	}
+	return items, nil
 }
 
 // ---- Filing journal ----

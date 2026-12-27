@@ -86,10 +86,12 @@ CREATE TABLE job (
   site          TEXT NOT NULL,
   attempt       INTEGER NOT NULL,
   run_after     INTEGER NOT NULL,
+  profile_id    INTEGER REFERENCES profile(id) ON DELETE SET NULL, -- chosen for this download; else the library's
   lease_token   TEXT,
   lease_until   INTEGER,
   error_class   TEXT NOT NULL,
-  error_text    TEXT NOT NULL,
+  error_text    TEXT NOT NULL,           -- a sentence for a person
+  error_detail  TEXT NOT NULL,           -- yt-dlp's own words
   ytdlp_version TEXT NOT NULL,
   created_at    INTEGER NOT NULL,
   updated_at    INTEGER NOT NULL,
@@ -115,11 +117,10 @@ CREATE TABLE cookie (
   last_ok_at INTEGER
 ) STRICT;
 
-CREATE TABLE ytdlp_version (
-  version     TEXT PRIMARY KEY,
-  channel     TEXT NOT NULL,
-  verified_at INTEGER,
-  state       TEXT NOT NULL
+-- A site that asked dlish to slow down. None of its jobs start before the time given.
+CREATE TABLE site_pause (
+  site  TEXT PRIMARY KEY,
+  until INTEGER NOT NULL
 ) STRICT;
 
 CREATE TABLE account (

@@ -57,6 +57,15 @@ func (s *Store) CreateAccount(ctx context.Context, username, password string) er
 	return nil
 }
 
+// Username returns the account's name, or ErrNotFound before setup.
+func (s *Store) Username(ctx context.Context) (string, error) {
+	var name string
+	if err := translate(s.db.QueryRowContext(ctx, "SELECT username FROM account").Scan(&name)); err != nil {
+		return "", fmt.Errorf("reading the account: %w", err)
+	}
+	return name, nil
+}
+
 // CheckLogin returns nil if the name and password are right, and ErrBadLogin if not.
 func (s *Store) CheckLogin(ctx context.Context, username, password string) error {
 	var storedName, hash string

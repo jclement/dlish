@@ -263,3 +263,70 @@ func TestConcurrentWorkers(t *testing.T) {
 		}
 	}
 }
+
+func TestSitesCanBePausedOrLeftOut(t *testing.T) {
+	s, clock := openTest(t)
+	ctx := t.Context()
+	first := enqueue(t, s, addItem(t, s, "a", boxingDay).ID, "a.test")
+	enqueue(t, s, addItem(t, s, "b", boxingDay).ID, "b.test")
+
+	must(t, s.PauseSite(ctx, "a.test", clock.read().Add(time.Hour)))
+	must(t, s.PauseSite(ctx, "a.test", clock.read().Add(time.Minute))) // never shortens
+	pauses, err := s.SitePauses(ctx)
+	must(t, err)
+	if len(pauses) != 1 || !pauses["a.test"].Equal(clock.read().Add(time.Hour)) {
+		t.Errorf("pauses = %v", pauses)
+	}
+	_, err = s.ClaimJob(ctx, time.Minute, "", "b.test", "c.test")
+	wantErr(t, err, ErrNoJob)
+
+	must(t, s.RetryJob(ctx, first.ID)) // a person asked, so the pause ends
+	job, err := s.ClaimJob(ctx, time.Minute, "", "b.test")
+	must(t, err)
+	if job.ID != first.ID {
+		t.Errorf("claimed job %d", job.ID)
+	}
+}
+
+func TestReturnAndTakeOver(t *testing.T) {
+	s, _ := openTest(t)
+	ctx := t.Context()
+	profiles, err := s.ListProfiles(ctx)
+	must(t, err)
+	_, _, err = s.EnqueueJob(ctx, NewJob{ItemID: addItem(t, s, "a", boxingDay).ID, Site: "a.test", ProfileID: profiles[1].ID})
+	must(t, err)
+	job := claim(t, s)
+	must(t, s.SetJobVersion(ctx, job, "2026.12.01"))
+	must(t, s.ReturnJob(ctx, job))
+	if got := wantState(t, s, job.ID, model.JobQueued); got.Attempt != 0 || got.ProfileID != profiles[1].ID || got.YtdlpVersion != "2026.12.01" {
+		t.Errorf("returned job = %+v", got)
+	}
+	wantErr(t, s.ReturnJob(ctx, job), ErrLeaseLost)
+
+	claim(t, s)
+	if count, err := s.TakeOverJobs(ctx); count != 1 || err != nil {
+		t.Errorf("took over %d jobs, %v", count, err)
+	}
+	if got := wantState(t, s, job.ID, model.JobQueued); got.Attempt != 1 {
+		t.Errorf("a lost run is not counted: %+v", got)
+	}
+}
+
+func TestHurryJobs(t *testing.T) {
+	s, clock := openTest(t)
+	ctx := t.Context()
+	for _, class := range []model.ErrorClass{model.ErrExtractor, model.ErrNetwork} {
+		enqueue(t, s, addItem(t, s, string(class), boxingDay).ID, string(class))
+		must(t, s.FailJob(ctx, claim(t, s), Failure{Class: class, Text: "why", Detail: "raw", RunAfter: clock.read().Add(time.Hour)}))
+	}
+	items, err := s.HurryJobs(ctx, model.ErrExtractor)
+	must(t, err)
+	job := claim(t, s)
+	if len(items) != 1 || items[0] != job.ItemID || job.ErrorDetail != "raw" || job.ErrorClass != model.ErrExtractor {
+		t.Errorf("hurried %v, claimed %+v", items, job)
+	}
+	wantNoJob(t, s)
+	if open, err := s.OpenJob(ctx, job.ItemID); err != nil || open.ID != job.ID {
+		t.Errorf("open job = %+v, %v", open, err)
+	}
+}
