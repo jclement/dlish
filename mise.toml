@@ -1,0 +1,49 @@
+# dlish: toolchain and task contract.
+
+[tools]
+go = "1.27.5"
+bun = "1.5.0"
+golangci-lint = "2.16.0"
+
+[env]
+CGO_ENABLED = "0"
+DLISH_CONFIG_DIR = "{{config_root}}/.data/config"
+DLISH_MEDIA_DIR = "{{config_root}}/.data/media"
+DLISH_ADDR = "127.0.0.1:8425"
+
+[tasks.setup]
+description = "Zero to runnable: Go modules and local data folders. Safe to repeat"
+run = ["go mod download", "mkdir -p .data/config .data/media"]
+
+[tasks.dev]
+description = "Run dlish locally on 127.0.0.1:8425"
+run = "go run . serve"
+
+[tasks.build]
+description = "Build the single binary into dist/"
+run = "go build -trimpath -ldflags '-s -w' -o dist/dlish ."
+
+[tasks.test]
+description = "Full test suite, with the race detector"
+env = { CGO_ENABLED = "1" }
+run = "go test -race ./..."
+
+[tasks.lint]
+description = "Format check, vet and golangci-lint. Never writes"
+run = [
+  "test -z \"$(gofmt -l main.go internal)\" || { gofmt -l main.go internal; exit 1; }",
+  "go vet ./...",
+  "golangci-lint run",
+]
+
+[tasks.fmt]
+description = "Format the code"
+run = "gofmt -w main.go internal"
+
+[tasks.check]
+description = "Everything that must pass before work is done"
+depends = ["lint", "test"]
+
+[tasks."dev:reset"]
+description = "Delete local state: database, settings and downloaded media in .data"
+run = "rm -rf .data dist"
