@@ -342,6 +342,11 @@ func TestGapBetweenDownloadsOfASite(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	w.queue.Gap = func() time.Duration { return time.Hour }
+	w.queue.crashAt = func(stage string) {
+		if stage == "completed" { // done in the store, but the run has not ended
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
 	first, second := w.add(w.fake.Video("a.test", "one", nil)), w.add(w.fake.Video("music.a.test", "two", nil))
 	other := w.add(w.fake.Video("b.test", "three", nil))
 	w.start()

@@ -242,7 +242,11 @@ func (q *Queue) file(r *run, library model.Library) error {
 		return err
 	}
 	q.crashAt("filed")
-	return q.complete(ctx, r, library, result.Files)
+	if err := q.complete(ctx, r, library, result.Files); err != nil {
+		return err
+	}
+	q.crashAt("completed")
+	return nil
 }
 
 func (q *Queue) complete(ctx context.Context, r *run, library model.Library, filed []filing.File) error {

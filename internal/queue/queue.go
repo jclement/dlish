@@ -211,11 +211,16 @@ func (q *Queue) finish(r *run) {
 	q.Wake()
 }
 
-// busySites lists the sites whose gap is not over, and when the first of them ends.
+// busySites lists the sites with a run or whose gap is not over, and when the first gap ends. The
+// runs matter although the store allows one job per site: a job is done there a moment before its run
+// ends and the gap begins.
 func (q *Queue) busySites() (sites []string, next time.Duration, running int) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	next = q.schedule.poll
+	for _, r := range q.runs {
+		sites = append(sites, r.job.Site)
+	}
 	for site, free := range q.siteFree {
 		wait := time.Until(free)
 		if wait <= 0 {

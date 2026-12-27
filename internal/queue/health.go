@@ -74,7 +74,9 @@ func (q *Queue) watchLibraries(ctx context.Context) {
 func (q *Queue) CheckLibraries(ctx context.Context, write bool) {
 	libraries, err := q.Store.ListLibraries(ctx)
 	if err != nil {
-		slog.Error("checking libraries", "error", err)
+		if ctx.Err() == nil {
+			slog.Error("checking libraries", "error", err)
+		}
 		return
 	}
 	before := q.Health()
