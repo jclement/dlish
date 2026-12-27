@@ -12,7 +12,7 @@ cleanup() {
   status=$?
   if [ $status != 0 ]; then
     docker logs "$network-app" 2>&1 | tail -60 || true
-    docker logs "$network-jellyfin" 2>&1 | tail -80 || true
+    docker logs "$network-jellyfin" 2>&1 | grep -vE 'Migration|coders|filters|Loaded' | tail -60 || true
   fi
   docker rm -f "$network-app" "$network-jellyfin" >/dev/null 2>&1 || true
   docker network rm "$network" >/dev/null 2>&1 || true
@@ -88,6 +88,10 @@ if [ "${JELLYFIN:-}" = 1 ]; then
   jf POST /Startup/Complete
   login=$(jf POST /Users/AuthenticateByName '{"Username":"smoke","Pw":"smoke"}')
   auth="$auth, Token=\"$(jq -r .AccessToken <<<"$login")\""
+  # Jellyfin scans once by itself when it starts. A library added during that scan can miss its own.
+  scan() { jf GET /ScheduledTasks | jq -r '.[] | select(.Key == "RefreshLibrary") | .State + " " + (.LastExecutionResult.EndTimeUtc // "never")'; }
+  for _ in $(seq 60); do first=$(scan); [[ $first == "Idle 2"* ]] && break; sleep 1; done
+  echo "Jellyfin's own first scan: $first"
   folder=$(jq -r .data.destination.root <<<"$lookup")
   jf POST "/Library/VirtualFolders?name=Videos&collectionType=homevideos&refreshLibrary=true" \
     "$(jq -n --arg path "$folder" '{LibraryOptions: {PathInfos: [{Path: $path}]}}')"
@@ -99,7 +103,12 @@ if [ "${JELLYFIN:-}" = 1 ]; then
     shows_title && break; sleep 2
   done
   jq -c '.Items[] | {Name, Type, ProviderIds, PremiereDate, Images: .ImageTags}' <<<"$found"
-  shows_title ||
-    { echo "Jellyfin should show one video called: $title"; exit 1; }
+  shows_title || {
+    echo "Jellyfin should show one video called: $title"
+    echo "Scan before: $first. Scan now: $(scan)"
+    jq -c . <<<"$found"
+    cat "${video%.mkv}.nfo"
+    exit 1
+  }
 fi
 echo "SMOKE TEST PASSED"
