@@ -3,6 +3,7 @@ package egress
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"strings"
 )
@@ -67,8 +68,9 @@ func embeddedIPv4(addr netip.Addr) netip.Addr {
 	return addr
 }
 
-// check returns a *refusal unless addr is public or inside an allowed prefix.
-func check(addr netip.Addr, allow []netip.Prefix) error {
+// check returns a *refusal unless addr is public and not in one of the machine's own networks, or is
+// inside an allowed prefix.
+func check(addr netip.Addr, allow, own []netip.Prefix) error {
 	target := embeddedIPv4(addr)
 	for _, prefix := range allow {
 		if prefix.Contains(target) {
@@ -78,7 +80,42 @@ func check(addr netip.Addr, allow []netip.Prefix) error {
 	if reason := privateReason(target); reason != "" {
 		return &refusal{addr: addr, reason: reason}
 	}
+	for _, prefix := range own {
+		if prefix.Contains(target) {
+			return &refusal{addr: addr, reason: "on the same network as dlish"}
+		}
+	}
 	return nil
+}
+
+// Networks wider than these are no home or office. An interface that claims one, such as a tunnel
+// for everything, counts with its own address only, or it would close off much of the internet.
+const (
+	widestIPv4 = 16
+	widestIPv6 = 48
+)
+
+// ownNetworks returns the networks of a machine's interfaces. With IPv6, devices at home usually have
+// public addresses, so only this tells them from the internet.
+func ownNetworks(interfaces []net.Addr) []netip.Prefix {
+	var networks []netip.Prefix
+	for _, address := range interfaces {
+		network, ok := address.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		addr, ok := netip.AddrFromSlice(network.IP)
+		if !ok {
+			continue
+		}
+		addr = addr.Unmap()
+		bits, _ := network.Mask.Size()
+		if addr.Is4() && bits < widestIPv4 || addr.Is6() && bits < widestIPv6 {
+			bits = addr.BitLen()
+		}
+		networks = append(networks, netip.PrefixFrom(addr, bits).Masked())
+	}
+	return networks
 }
 
 // privateReason names what makes an address off limits, or returns "" for a public one.

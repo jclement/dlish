@@ -49,14 +49,17 @@ const (
 
 // Proxy is a running proxy. Create one with Start.
 type Proxy struct {
-	allow     atomic.Pointer[[]netip.Prefix]
-	address   string
-	secret    string
-	server    *http.Server
-	forward   *httputil.ReverseProxy
-	transport *http.Transport
-	dialer    net.Dialer
-	silence   time.Duration
+	allow atomic.Pointer[[]netip.Prefix]
+	// interfaces lists the machine's addresses. Asked for each connection, because providers change
+	// IPv6 networks and Docker adds interfaces at any time.
+	interfaces func() ([]net.Addr, error)
+	address    string
+	secret     string
+	server     *http.Server
+	forward    *httputil.ReverseProxy
+	transport  *http.Transport
+	dialer     net.Dialer
+	silence    time.Duration
 	// done ends open tunnels on Close: http.Server forgets a connection once it is hijacked.
 	done context.Context
 	stop context.CancelFunc
@@ -73,13 +76,18 @@ func start(allow []netip.Prefix, silence time.Duration) (*Proxy, error) {
 	if err != nil {
 		return nil, fmt.Errorf("starting the outbound proxy: %w", err)
 	}
+	if _, err := net.InterfaceAddrs(); err != nil {
+		_ = listener.Close()
+		return nil, fmt.Errorf("reading this machine's networks, which must be known to protect them: %w", err)
+	}
 	secret := make([]byte, 32)
 	_, _ = rand.Read(secret) // never fails: crypto/rand aborts the program instead
 
 	proxy := &Proxy{
-		address: listener.Addr().String(),
-		secret:  hex.EncodeToString(secret),
-		silence: silence,
+		interfaces: net.InterfaceAddrs,
+		address:    listener.Addr().String(),
+		secret:     hex.EncodeToString(secret),
+		silence:    silence,
 	}
 	proxy.allow.Store(&allow)
 	proxy.done, proxy.stop = context.WithCancel(context.Background())
@@ -265,7 +273,11 @@ func (p *Proxy) checkBeforeConnect(_ context.Context, _, address string, _ sysca
 	if err != nil {
 		return fmt.Errorf("reading resolved address %q: %w", address, err)
 	}
-	return check(target.Addr(), *p.allow.Load())
+	interfaces, err := p.interfaces()
+	if err != nil {
+		return fmt.Errorf("reading this machine's networks: %w", err)
+	}
+	return check(target.Addr(), *p.allow.Load(), ownNetworks(interfaces))
 }
 
 // watchedConn drops a connection after limit without a byte in either direction. It embeds the

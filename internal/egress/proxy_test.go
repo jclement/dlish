@@ -322,3 +322,19 @@ func BenchmarkThroughput(b *testing.B) {
 		})
 	}
 }
+
+// 1.1.1.1 stands for a neighbour with a public address. The refusal comes before any connection.
+func TestRefusesNeighboursWithPublicAddresses(t *testing.T) {
+	proxy := startProxy(t, nil, time.Minute)
+	proxy.interfaces = func() ([]net.Addr, error) {
+		return []net.Addr{&net.IPNet{IP: net.IPv4(1, 1, 1, 9), Mask: net.CIDRMask(24, 32)}}, nil
+	}
+	res, err := clientThrough(t, proxy.URL()).Get("http://1.1.1.1:9/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != StatusRefused || !strings.Contains(res.Status, "same network") {
+		t.Errorf("answered %s", res.Status)
+	}
+}
