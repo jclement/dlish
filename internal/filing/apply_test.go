@@ -1,0 +1,432 @@
+package filing
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"maps"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/jclement/dlish/internal/model"
+)
+
+const jobID = 7
+
+type memoryJournal struct {
+	entry []byte
+	err   error
+}
+
+func (j *memoryJournal) Load(context.Context) ([]byte, error) { return j.entry, nil }
+func (j *memoryJournal) Save(_ context.Context, entry []byte) error {
+	if j.err == nil {
+		j.entry = slices.Clone(entry)
+	}
+	return j.err
+}
+
+// stage makes a library with one finished download in staging.
+func stage(t *testing.T, req Request, files map[string]string) Request {
+	t.Helper()
+	if req.Library.Path == "" {
+		req.Library.Path = filepath.Join(t.TempDir(), "library")
+		if err := InitLibrary(req.Library.Path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir, err := PrepareStaging(req.Library, jobID, req.Media)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range files {
+		writeFile(t, filepath.Join(dir, name), content)
+	}
+	return req
+}
+
+func writeFile(t *testing.T, name, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(name, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// readTree returns every file in the library, keyed by path, without the marker.
+func readTree(t *testing.T, library model.Library) map[string]string {
+	t.Helper()
+	files := map[string]string{}
+	err := filepath.WalkDir(library.Path, func(name string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() || entry.Name() == MarkerName {
+			return err
+		}
+		content, err := os.ReadFile(name)
+		relative, _ := filepath.Rel(library.Path, name)
+		files[filepath.ToSlash(relative)] = string(content)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+func download() map[string]string {
+	return map[string]string{
+		"media.mkv": "the video", "media.info.json": `{"id":"dQx3","extractor_key":"Youtube"}`,
+		"media.jpg": "thumb", "media.en.srt": "subs", "poster.jpg": "poster",
+	}
+}
+
+func TestApply(t *testing.T) {
+	files := download()
+	files["media.en.desktop"] = "[Desktop Entry]"
+	req := stage(t, episode(), files)
+	result, err := Apply(t.Context(), jobID, req, &memoryJournal{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const base = "Copper Kettle [UCxxxx]/Season 2026/Copper Kettle - S2026E122601 - Descaling [dQx3]"
+	tree := readTree(t, req.Library)
+	for name, want := range map[string]string{base + ".mkv": "the video", base + ".jpg": "thumb", base + ".en.srt": "subs",
+		"Copper Kettle [UCxxxx]/poster.jpg": "poster"} {
+		if tree[name] != want {
+			t.Errorf("%s = %q, want %q", name, tree[name], want)
+		}
+	}
+	if len(tree) != 7 { // those four, info.json and two NFO files; staging is empty
+		t.Errorf("tree = %q", slices.Sorted(maps.Keys(tree)))
+	}
+	last := result.Files[len(result.Files)-1]
+	if last.Path != base+".mkv" || last.Kind != FileMedia || last.Size != 9 || result.ShowFolder != "Copper Kettle [UCxxxx]" {
+		t.Errorf("result = %+v", result)
+	}
+	if !slices.Equal(result.Rejected, []string{"media.en.desktop"}) {
+		t.Errorf("rejected = %q", result.Rejected)
+	}
+}
+
+var errCrash = errors.New("crash")
+
+// Crash at every checkpoint in turn, then resume, on filesystems with and without hard links. The
+// outcome must equal an uninterrupted run, and the video must never be visible before its sidecars.
+func TestResumeAfterACrashAtEveryStep(t *testing.T) {
+	for _, hardLinks := range []bool{true, false} {
+		name := map[bool]string{true: "hard links", false: "no hard links"}[hardLinks]
+		t.Run(name, func(t *testing.T) {
+			wantReq := stage(t, episode(), download())
+			want, err := Apply(t.Context(), jobID, wantReq, &memoryJournal{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantTree := readTree(t, wantReq.Library)
+
+			crashes := 0
+			for ; ; crashes++ {
+				req, journal := stage(t, episode(), download()), &memoryJournal{}
+				_, err := applyWithCrash(t, req, journal, hardLinks, crashes)
+				if err == nil {
+					break // ran out of checkpoints
+				}
+				if !errors.Is(err, errCrash) {
+					t.Fatalf("crash %d: %v", crashes, err)
+				}
+				checkVideoIsLast(t, req.Library, wantTree)
+				// Crash again at the very next checkpoint, to cover recovery being interrupted.
+				if _, err := applyWithCrash(t, req, journal, hardLinks, 1); err != nil && !errors.Is(err, errCrash) {
+					t.Fatalf("crash %d, second crash: %v", crashes, err)
+				}
+				checkVideoIsLast(t, req.Library, wantTree)
+				got, err := applyWithCrash(t, req, journal, hardLinks, -1)
+				if err != nil {
+					t.Fatalf("crash %d, resuming: %v", crashes, err)
+				}
+				if tree := readTree(t, req.Library); !reflect.DeepEqual(tree, wantTree) || !reflect.DeepEqual(got, want) {
+					t.Fatalf("crash %d: tree %q\nresult %+v", crashes, tree, got)
+				}
+			}
+			// 7 files, each with at least: before and after the journal, placed, removed.
+			if crashes < 28 {
+				t.Errorf("only %d crash points were exercised", crashes)
+			}
+		})
+	}
+}
+
+// applyWithCrash runs Apply and stops dead at the given checkpoint. Negative means never.
+func applyWithCrash(t *testing.T, req Request, journal Journal, hardLinks bool, at int) (Result, error) {
+	t.Helper()
+	root, err := openLibrary(req.Library)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	filer := newFiler(root, journal)
+	if !hardLinks {
+		filer.link = func(string, string) error { return errors.ErrUnsupported }
+	}
+	filer.checkpoint = func(string) error {
+		at--
+		if at == -1 {
+			return errCrash
+		}
+		return nil
+	}
+	return filer.apply(t.Context(), jobID, req)
+}
+
+func checkVideoIsLast(t *testing.T, library model.Library, want map[string]string) {
+	t.Helper()
+	tree := readTree(t, library)
+	complete, video := true, false
+	for name := range want {
+		content, present := tree[name]
+		if strings.HasSuffix(name, ".mkv") {
+			video = present && content != ""
+		} else if content != want[name] {
+			complete = false
+		}
+	}
+	if video && !complete {
+		t.Fatalf("the video appeared before its sidecars: %q", slices.Sorted(maps.Keys(tree)))
+	}
+}
+
+func TestNeverOverwrites(t *testing.T) {
+	const base = "Copper Kettle/2026-12-26 - Descaling"
+	video := episode()
+	video.Library.Layout = model.LayoutVideo
+
+	t.Run("another video adds the site", func(t *testing.T) {
+		req := stage(t, video, download())
+		theirs := filepath.Join(req.Library.Path, base+" [DQX3].mp4") // differs only in case and type
+		writeFile(t, theirs, "theirs")
+		result, err := Apply(t.Context(), jobID, req, &memoryJournal{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tree := readTree(t, req.Library)
+		if tree[base+" [DQX3].mp4"] != "theirs" || tree[base+" (youtube.com) [dQx3].mkv"] != "the video" {
+			t.Errorf("tree = %q, result = %+v", tree, result)
+		}
+	})
+	t.Run("the same video is reported", func(t *testing.T) {
+		req := stage(t, video, download())
+		if _, err := Apply(t.Context(), jobID, req, &memoryJournal{}); err != nil {
+			t.Fatal(err)
+		}
+		before := readTree(t, req.Library)
+		again := download()
+		again["media.mkv"] = "a different encode"
+		stage(t, req, again)
+		var already *AlreadyFiledError
+		if _, err := Apply(t.Context(), jobID, req, &memoryJournal{}); !errors.As(err, &already) || already.Path != base+" [dQx3].mkv" {
+			t.Fatalf("err = %v", err)
+		}
+		if after := readTree(t, req.Library); after[base+" [dQx3].mkv"] != before[base+" [dQx3].mkv"] {
+			t.Error("the first copy changed")
+		}
+	})
+	t.Run("a lost video returns beside its sidecars", func(t *testing.T) {
+		req := stage(t, video, download())
+		if _, err := Apply(t.Context(), jobID, req, &memoryJournal{}); err != nil {
+			t.Fatal(err)
+		}
+		must(t, os.Remove(filepath.Join(req.Library.Path, base+" [dQx3].mkv")))
+		writeFile(t, filepath.Join(req.Library.Path, base+" [dQx3].nfo"), "edited by hand")
+		stage(t, req, download())
+		if _, err := Apply(t.Context(), jobID, req, &memoryJournal{}); err != nil {
+			t.Fatal(err)
+		}
+		tree := readTree(t, req.Library)
+		if tree[base+" [dQx3].mkv"] != "the video" || tree[base+" [dQx3].nfo"] != "edited by hand" {
+			t.Errorf("tree = %q", tree)
+		}
+	})
+	t.Run("a file that appears midway", func(t *testing.T) {
+		for _, hardLinks := range []bool{true, false} {
+			req, journal := stage(t, video, download()), &memoryJournal{}
+			if _, err := applyWithCrash(t, req, journal, hardLinks, 3); !errors.Is(err, errCrash) {
+				t.Fatal(err)
+			}
+			theirs := filepath.Join(req.Library.Path, base+" [dQx3].mkv")
+			writeFile(t, theirs, "theirs")
+			if _, err := applyWithCrash(t, req, journal, hardLinks, -1); !errors.Is(err, ErrCollision) {
+				t.Fatalf("err = %v", err)
+			}
+			tree := readTree(t, req.Library)
+			if tree[base+" [dQx3].mkv"] != "theirs" || tree[stagingDir(jobID, req.Media)+"/media.mkv"] != "the video" {
+				t.Errorf("tree = %q", tree)
+			}
+		}
+	})
+	t.Run("shared show files stay as they are", func(t *testing.T) {
+		req := stage(t, episode(), download())
+		nfo := "Copper Kettle [UCxxxx]/tvshow.nfo"
+		writeFile(t, filepath.Join(req.Library.Path, nfo), "mine")
+		if _, err := Apply(t.Context(), jobID, req, &memoryJournal{}); err != nil {
+			t.Fatal(err)
+		}
+		if got := readTree(t, req.Library)[nfo]; got != "mine" {
+			t.Errorf("tvshow.nfo = %q", got)
+		}
+	})
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExistingFolderSpellingIsKept(t *testing.T) {
+	req := episode()
+	req.Library.Layout = model.LayoutVideo
+	req = stage(t, req, download())
+	writeFile(t, filepath.Join(req.Library.Path, "COPPER kettle", "old.mkv"), "old")
+	result, err := Apply(t.Context(), jobID, req, &memoryJournal{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := result.Files[0].Path; !strings.HasPrefix(got, "COPPER kettle/") {
+		t.Errorf("filed at %q", got)
+	}
+}
+
+func TestSymlinksStayPut(t *testing.T) {
+	secret := filepath.Join(t.TempDir(), "secret")
+	writeFile(t, secret, "secret")
+
+	t.Run("never leave staging", func(t *testing.T) {
+		req := stage(t, episode(), map[string]string{"media.mkv": "the video"})
+		staging := filepath.Join(req.Library.Path, stagingDir(jobID, req.Media))
+		must(t, os.Symlink(secret, filepath.Join(staging, "media.en.srt")))
+		// Writing our NFO must not follow a link planted under its name either.
+		must(t, os.Symlink("../../"+MarkerName, filepath.Join(staging, stagedItemNFO)))
+		result, err := Apply(t.Context(), jobID, req, &memoryJournal{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(result.Rejected, "media.en.srt") {
+			t.Errorf("rejected = %q", result.Rejected)
+		}
+		for name, content := range readTree(t, req.Library) {
+			if content == "secret" {
+				t.Errorf("%s leaked", name)
+			}
+		}
+		marker, err := os.ReadFile(filepath.Join(req.Library.Path, MarkerName))
+		if err != nil || string(marker) != markerText {
+			t.Errorf("marker = %q, %v", marker, err)
+		}
+	})
+	t.Run("never lead out of the library", func(t *testing.T) {
+		outside := t.TempDir()
+		req := stage(t, episode(), download())
+		must(t, os.Symlink(outside, filepath.Join(req.Library.Path, "Copper Kettle [UCxxxx]")))
+		if _, err := Apply(t.Context(), jobID, req, &memoryJournal{}); err == nil {
+			t.Error("filed through a symlink that leaves the library")
+		}
+		if entries, _ := os.ReadDir(outside); len(entries) != 0 {
+			t.Errorf("wrote %d entries outside", len(entries))
+		}
+	})
+}
+
+func TestUnmountedLibraryIsLeftAlone(t *testing.T) {
+	req := stage(t, episode(), download())
+	must(t, os.Remove(filepath.Join(req.Library.Path, MarkerName)))
+	before := readTree(t, req.Library)
+	if _, err := Apply(t.Context(), jobID, req, &memoryJournal{}); !errors.Is(err, ErrNotMounted) {
+		t.Errorf("Apply: %v", err)
+	}
+	if _, err := PrepareStaging(req.Library, 8, req.Media); !errors.Is(err, ErrNotMounted) {
+		t.Errorf("PrepareStaging: %v", err)
+	}
+	if err := DiscardStaging(req.Library, jobID, req.Media); !errors.Is(err, ErrNotMounted) {
+		t.Errorf("DiscardStaging: %v", err)
+	}
+	if !reflect.DeepEqual(before, readTree(t, req.Library)) {
+		t.Error("the library changed")
+	}
+}
+
+// If the journal cannot be written the move must not happen: nothing would remember it.
+func TestJournalFailureStopsBeforeAnyMove(t *testing.T) {
+	req := stage(t, episode(), download())
+	if _, err := Apply(t.Context(), jobID, req, &memoryJournal{err: errors.New("disk full")}); err == nil {
+		t.Fatal("no error")
+	}
+	for name := range readTree(t, req.Library) {
+		if !strings.HasPrefix(name, stagingRoot+"/") {
+			t.Errorf("%s was filed", name)
+		}
+	}
+}
+
+func TestEmptyDownloadIsRefused(t *testing.T) {
+	req := stage(t, episode(), map[string]string{"media.mkv": ""})
+	if _, err := Apply(t.Context(), jobID, req, &memoryJournal{}); err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+// After a lost database job numbers repeat. A new job must not see an older one's files.
+func TestStagingIsPerVideo(t *testing.T) {
+	req := stage(t, episode(), download())
+	other := episode()
+	other.Library, other.Media.ID = req.Library, "other"
+	stage(t, other, nil)
+	if _, err := Apply(t.Context(), jobID, other, &memoryJournal{}); !errors.Is(err, ErrNoMedia) {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestCheckLibrary(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "library")
+	step := func() CheckStep {
+		var failure *CheckError
+		if err := CheckLibrary(dir); errors.As(err, &failure) {
+			return failure.Step
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		return ""
+	}
+	if got := step(); got != CheckOpen {
+		t.Errorf("missing folder: %q", got)
+	}
+	must(t, os.Mkdir(dir, 0o755))
+	if got := step(); got != CheckMarker {
+		t.Errorf("no marker: %q", got)
+	}
+	must(t, InitLibrary(dir))
+	must(t, InitLibrary(dir)) // safe to repeat
+	if got := step(); got != "" {
+		t.Errorf("good library: %q", got)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(dir, stagingRoot)); len(entries) != 0 {
+		t.Errorf("the check left %d files", len(entries))
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores folder permissions")
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	must(t, os.Chmod(dir, 0o555))
+	if got := step(); got != CheckRename {
+		t.Errorf("read-only root: %q", got)
+	}
+	must(t, os.Chmod(filepath.Join(dir, stagingRoot), 0o555))
+	if got := step(); got != CheckCreate {
+		t.Errorf("read-only staging: %q", got)
+	}
+	must(t, os.Chmod(filepath.Join(dir, stagingRoot), 0o755))
+}

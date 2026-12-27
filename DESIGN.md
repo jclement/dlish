@@ -27,7 +27,7 @@ someone changing the code. Keep it true: a change that moves a boundary edits th
    minimal environment and the egress proxy.
 2. **yt-dlp never chooses a path.** It writes `media.%(ext)s` in a job folder. `filing` names the
    result and writes only through `os.Root`.
-3. **Staging is `<library>/.dlish/<job>/`,** so the final rename stays on one filesystem.
+3. **Staging is `<library>/.dlish/<job>-<video hash>/`,** so the final rename stays on one filesystem.
    Sidecars move first and the video last.
 4. **Never overwrite, never delete without being asked.** A library whose `.dlish-library` marker is
    absent is treated as unmounted: change nothing.
