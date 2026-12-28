@@ -2,6 +2,7 @@
 package queue
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -35,26 +36,29 @@ func (q *Queue) fetchArtwork(r *run, library model.Library, dir string) error {
 	if err != nil || folder == "" {
 		return err
 	}
-	for name, link := range map[string]string{"poster": listing.Poster, "fanart": listing.Fanart} {
-		if link == "" {
-			continue
-		}
-		if hasOne, err := filing.HasArtwork(library, folder, name); err != nil {
-			return err
-		} else if hasOne {
-			continue
-		}
-		content, err := q.readPicture(r.ctx, link)
-		if err != nil {
-			return fmt.Errorf("%s: %w", name, err)
-		}
-		extension := picture.Extension(content)
-		if !slices.Contains(artworkTypes, extension) {
-			return fmt.Errorf("%s: it is not a picture that can be used", name)
-		}
-		if err := os.WriteFile(filepath.Join(dir, name+"."+extension), content, 0o644); err != nil {
-			return fmt.Errorf("%s: %w", name, err)
-		}
+	return errors.Join( // one that cannot be had says nothing about the other
+		q.fetchPicture(r, library, folder, dir, "poster", listing.Poster),
+		q.fetchPicture(r, library, folder, dir, "fanart", listing.Fanart))
+}
+
+// fetchPicture puts one of them into dir, unless there is no link or the show's folder has one.
+func (q *Queue) fetchPicture(r *run, library model.Library, folder, dir, name, link string) error {
+	if link == "" {
+		return nil
+	}
+	if hasOne, err := filing.HasArtwork(library, folder, name); err != nil || hasOne {
+		return err
+	}
+	content, err := q.readPicture(r.ctx, link)
+	if err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	extension := picture.Extension(content)
+	if !slices.Contains(artworkTypes, extension) {
+		return fmt.Errorf("%s: it is not a picture that can be used", name)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name+"."+extension), content, 0o644); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
 	}
 	return nil
 }

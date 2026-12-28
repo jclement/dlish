@@ -216,11 +216,6 @@ func (s *Server) showSubscriptions(ctx context.Context, shows []store.Show, late
 			LeftOut:      LeftOut{Members: total.LeftOut[store.LeftOutMembers], Skipped: total.LeftOut[store.LeftOutSkipped], NoRoom: total.LeftOut[store.LeftOutNoRoom]},
 			MembersCount: total.MembersOnly, LoginSite: show.LoginSite, WaitingCount: total.Waiting, NewCount: total.Recent, SizeBytes: total.Bytes,
 		}
-		if show.Keep.Last > 0 {
-			if _, shown[i].UnclearCount, err = s.Store.ListSpare(ctx, show, nil); err != nil {
-				return nil, err
-			}
-		}
 		if place, isFiled := places[show.ID]; isFiled {
 			shown[i].Watch = &ShowPlace{LibraryID: place.LibraryID, Key: place.SeriesKey}
 		}
@@ -257,6 +252,12 @@ func (s *Server) subscription(ctx context.Context, id int64) (any, error) {
 	shown, err := s.showSubscriptions(ctx, []store.Show{show}, latestShown)
 	if err != nil {
 		return nil, err
+	}
+	// This compares its videos with each other, which would add up in the list.
+	if show.Keep.Last > 0 {
+		if _, shown[0].UnclearCount, err = s.Store.ListSpare(ctx, show, nil); err != nil {
+			return nil, err
+		}
 	}
 	return shown[0], nil
 }

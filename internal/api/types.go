@@ -254,8 +254,9 @@ type Subscription struct {
 	KeepLast        int          `json:"keep_last"`        // keeps this many of its newest videos; zero keeps all
 	KeepDays        int          `json:"keep_days"`        // keeps videos for so long after they arrive; zero is for ever
 	DeleteUnwatched bool         `json:"delete_unwatched"` // whether those limits also delete videos nobody has watched
-	// UnclearCount is how many videos stay although there are more than KeepLast, as in KeepPreview.
-	UnclearCount int        `json:"unclear_count"`
+	// UnclearCount is how many videos stay although there are more than KeepLast, as in KeepPreview. The list
+	// leaves it out.
+	UnclearCount int        `json:"unclear_count,omitempty"`
 	Checking     bool       `json:"checking"` // now
 	CheckedAt    *time.Time `json:"checked_at,omitempty"`
 	NextCheck    *time.Time `json:"next_check_at,omitempty"`
