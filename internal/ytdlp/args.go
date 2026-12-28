@@ -80,7 +80,12 @@ func (r Runner) probeArgs(link string) []string {
 		"--dump-single-json", "--flat-playlist",
 		// Without this a scheduled stream is an error that hides its start time.
 		"--ignore-no-formats-error",
+		// YouTube's lists say "2 months ago", which is enough to leave out what is certainly too old.
+		"--extractor-args", "youtubetab:approximate_date",
 	)
+	if r.ListOnly > 0 {
+		args = append(args, "--playlist-end", strconv.Itoa(r.ListOnly))
+	}
 	return append(args, "--", link)
 }
 

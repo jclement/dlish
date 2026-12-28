@@ -3,6 +3,7 @@
 package model
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"net/url"
@@ -57,6 +58,10 @@ type Media struct {
 	Album       string
 	Track       string
 	TrackNumber int
+	// Season and Episode are the site's own numbers; zero when it gives none.
+	Season, Episode int
+	// IsSpecial is set when the site puts it in season 0, which is where specials go. Season is zero then.
+	IsSpecial   bool
 	Tags        []string
 	Duration    time.Duration // zero when unknown, as for a live stream
 	PublishedAt time.Time     // UTC; zero when the site gives no date
@@ -90,7 +95,23 @@ type ListingEntry struct {
 	URL       string
 	Title     string
 	Duration  time.Duration
+	Thumbnail string
+	// PublishedAt is zero when the listing gives no date. IsRough marks one worked out from words such
+	// as "2 months ago": the video is at least that old, but may be up to a month or a year older.
+	PublishedAt time.Time
+	IsRough     bool
+	// Season, Episode and IsSpecial are as in Media.
+	Season, Episode int
+	IsSpecial       bool
+	// Tab tells apart the lists a channel is made of, such as its videos and its streams.
+	Tab int
 }
+
+// Key is what tells the entries of listings apart.
+func (e ListingEntry) Key() string { return e.Extractor + " " + e.ID }
+
+// SourceID is what tells listings of one extractor apart: the site's ID, or the address without one.
+func (l Listing) SourceID() string { return cmp.Or(l.ID, l.URL) }
 
 // Probe is the answer to "what is this link?". Exactly one field is set.
 type Probe struct {
@@ -219,7 +240,7 @@ type Progress struct {
 
 // VideoID is what tells a site's videos apart. It is yt-dlp's ID, except for plain links, for which
 // that is only the last part of the address: every site's "video.mp4" would be the same video. Those
-// get a hash of their page's address as well.
+// get a hash of their page's address as well. Lists need the same.
 func VideoID(extractor, id, page string) string {
 	if !strings.EqualFold(extractor, "generic") {
 		return id

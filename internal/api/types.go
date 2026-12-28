@@ -92,6 +92,27 @@ type LookupRequest struct {
 // PreviewRequest asks where a lookup would go. Zero follows the rules as they are now.
 type PreviewRequest struct {
 	LibraryID int64 `json:"library_id"`
+	// Pick asks what a choice of videos from a listing would come to.
+	Pick *Pick `json:"pick,omitempty"`
+}
+
+// Pick is a choice of videos from a listing.
+type Pick struct {
+	// What is "all", "newest", "since", "chosen", or "none" to subscribe to new videos only.
+	What    string `json:"what"`
+	Newest  int    `json:"newest,omitempty"`
+	Since   string `json:"since,omitempty"`   // a day, such as 2026-12-27
+	Entries []int  `json:"entries,omitempty"` // for "chosen": ListingEntry.Index
+}
+
+// PickCount is what a choice comes to, so that a button can say it.
+type PickCount struct {
+	New int `json:"new"` // to download
+	// IsLimit means it may be fewer, as some videos show their date only on their own page.
+	IsLimit bool `json:"is_limit"`
+	Have    int  `json:"have"`
+	Queued  int  `json:"queued"`
+	Removed int  `json:"removed"` // deleted or skipped before; they stay that way
 }
 
 // Lookup is the answer. Exactly one of Media and Listing is set.
@@ -101,10 +122,12 @@ type Lookup struct {
 	Media    *Media   `json:"media,omitempty"`
 	Listing  *Listing `json:"listing,omitempty"`
 	Decision Decision `json:"decision"`
-	// Destination is where it would be filed. It is absent for a listing.
+	// Destination is where it would be filed. For a listing it is an example, with a guessed date.
 	Destination *Destination `json:"destination,omitempty"`
 	// Existing is set when dlish already knows this video.
 	Existing *Item `json:"existing,omitempty"`
+	// Picked answers PreviewRequest.Pick.
+	Picked *PickCount `json:"picked,omitempty"`
 }
 
 // Media is one video or track.
@@ -126,7 +149,7 @@ type Media struct {
 	Thumbnail string `json:"thumbnail,omitempty"`
 }
 
-// Listing is a playlist or channel. In step 1 it can be looked at but not downloaded.
+// Listing is a playlist or channel.
 type Listing struct {
 	URL       string         `json:"url"`
 	Site      string         `json:"site"`
@@ -134,15 +157,20 @@ type Listing struct {
 	Channel   string         `json:"channel"`
 	Source    model.Source   `json:"source"`
 	Count     int            `json:"count"`
-	Entries   []ListingEntry `json:"entries"` // at most the first 50
+	Entries   []ListingEntry `json:"entries"` // the first page of them; see GET /lookup/{id}/entries
 	Thumbnail string         `json:"thumbnail,omitempty"`
+	// SubscriptionID is set when someone subscribed to it already.
+	SubscriptionID int64 `json:"subscription_id,omitempty"`
 }
 
 // ListingEntry is one row of a listing.
 type ListingEntry struct {
+	Index           int    `json:"index"` // its place in the listing, from 0
 	Title           string `json:"title"`
 	URL             string `json:"url"`
 	DurationSeconds int64  `json:"duration_seconds"`
+	// Known is empty for a video dlish does not know, else "have", "queued" or "removed".
+	Known string `json:"known,omitempty"`
 }
 
 // Decision explains where something goes. Overridden means a person chose the library.
@@ -178,6 +206,67 @@ type AddRequest struct {
 	Again bool `json:"again,omitempty"`
 }
 
+// ---- Whole channels and playlists ----
+
+// AddShowRequest downloads videos of a listing that was looked up, and may subscribe to it.
+type AddShowRequest struct {
+	LookupID  string `json:"lookup_id"`
+	LibraryID int64  `json:"library_id,omitempty"` // zero follows the rules
+	ProfileID int64  `json:"profile_id,omitempty"` // zero uses the library's
+	Subscribe bool   `json:"subscribe"`
+	Pick      Pick   `json:"pick"`
+}
+
+// AddedShow is what came of it.
+type AddedShow struct {
+	SubscriptionID int64     `json:"subscription_id,omitempty"` // zero unless subscribed
+	Counts         PickCount `json:"counts"`
+}
+
+// Subscription is a channel or playlist dlish checks for new videos.
+type Subscription struct {
+	ID        int64        `json:"id"`
+	Title     string       `json:"title"`
+	Source    model.Source `json:"source"`
+	Site      string       `json:"site"`
+	URL       string       `json:"url"`
+	LibraryID int64        `json:"library_id"` // for new videos; zero if that library is gone
+	ProfileID int64        `json:"profile_id"` // zero uses the library's
+	Paused    bool         `json:"paused"`
+	Checking  bool         `json:"checking"` // now
+	CheckedAt *time.Time   `json:"checked_at,omitempty"`
+	NextCheck *time.Time   `json:"next_check_at,omitempty"`
+	// EveryHours is how often it is checked.
+	EveryHours int `json:"every_hours"`
+	// Problem is a sentence when the last check failed.
+	Problem      string `json:"problem,omitempty"`
+	ItemCount    int    `json:"item_count"`
+	WaitingCount int    `json:"waiting_count"`
+	// MembersCount is how many videos only paying members may watch. They are left alone.
+	MembersCount int `json:"members_count"`
+	// LoginSite is a site that wants a signed-in account before the rest is downloaded.
+	LoginSite string `json:"login_site,omitempty"`
+	NewCount  int    `json:"new_count"` // arrived in the last day
+	SizeBytes int64  `json:"size_bytes"`
+	// Watch is where to watch it, once an episode is on disk in a library of shows.
+	Watch *ShowPlace `json:"watch,omitempty"`
+	// Latest are its videos with the latest news first: 2 in the list, more for one subscription.
+	Latest []Item `json:"latest"`
+}
+
+// ShowPlace is what GET /shows wants to know.
+type ShowPlace struct {
+	LibraryID int64  `json:"library_id"`
+	Key       string `json:"key"`
+}
+
+// SubscriptionChange is what can be changed about a subscription. Videos already filed stay put.
+type SubscriptionChange struct {
+	LibraryID int64 `json:"library_id"`
+	ProfileID int64 `json:"profile_id"`
+	Paused    bool  `json:"paused"`
+}
+
 // ---- Items and jobs ----
 
 // Item is a video dlish knows, with its unfinished job if there is one.
@@ -210,6 +299,23 @@ type Job struct {
 	Error    string           `json:"error,omitempty"`  // a sentence for a person
 	Detail   string           `json:"detail,omitempty"` // yt-dlp's own text
 	Progress *Progress        `json:"progress,omitempty"`
+	// Site is what the limit of one download at a time applies to, such as youtube.com for its music too.
+	Site string `json:"site"`
+	// Held is a sentence saying why it does not start although its time has come: its library's disk is
+	// away, or its site wants someone signed in.
+	Held string `json:"held,omitempty"`
+	// Behind means it came with a show and waits behind pasted links. Adding it by its own link moves it up.
+	Behind bool `json:"behind"`
+	// Noted means it stopped at a members-only video of a show, which the show mentions and Home does not.
+	Noted bool `json:"noted"`
+}
+
+// Hold is downloads that wait for one thing a person can put right. They go on by themselves after it.
+type Hold struct {
+	Count     int    `json:"count"`
+	LibraryID int64  `json:"library_id,omitempty"` // whose disk has the problem
+	Problem   string `json:"problem,omitempty"`    // that problem, as a sentence
+	Site      string `json:"site,omitempty"`       // or the site that wants a signed-in account
 }
 
 // Progress is live. It is not stored.
@@ -226,14 +332,16 @@ type Progress struct {
 type Home struct {
 	NeedsYou    []Item `json:"needs_you"`
 	Downloading []Item `json:"downloading"`
-	Waiting     []Item `json:"waiting"`
+	Waiting     []Item `json:"waiting"`      // the next ones, in the order they run
+	QueuedCount int    `json:"queued_count"` // all that wait their turn, shown or not
+	Holds       []Hold `json:"holds"`
 	Arrived     []Item `json:"arrived"` // newest first
 }
 
 // Event is one server-sent message. Only the field named by Type is set. After "resync" the app
-// reloads what it shows.
+// reloads what it shows, and after "subscriptions" those.
 type Event struct {
-	Type   string  `json:"type"` // item, status or resync
+	Type   string  `json:"type"` // item, status, subscriptions or resync
 	Item   *Item   `json:"item,omitempty"`
 	Status *Status `json:"status,omitempty"`
 }

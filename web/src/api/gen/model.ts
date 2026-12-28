@@ -48,6 +48,18 @@ export interface Media {
   Album: string;
   Track: string;
   TrackNumber: number /* int */;
+  /**
+   * Season and Episode are the site's own numbers; zero when it gives none.
+   */
+  Season: number /* int */;
+  /**
+   * Season and Episode are the site's own numbers; zero when it gives none.
+   */
+  Episode: number /* int */;
+  /**
+   * IsSpecial is set when the site puts it in season 0, which is where specials go. Season is zero then.
+   */
+  IsSpecial: boolean;
   Tags: string[];
   Duration: number; // zero when unknown, as for a live stream
   PublishedAt: string; // UTC; zero when the site gives no date
@@ -85,6 +97,26 @@ export interface ListingEntry {
   URL: string;
   Title: string;
   Duration: number;
+  Thumbnail: string;
+  /**
+   * PublishedAt is zero when the listing gives no date. IsRough marks one worked out from words such
+   * as "2 months ago": the video is at least that old, but may be up to a month or a year older.
+   */
+  PublishedAt: string;
+  IsRough: boolean;
+  /**
+   * Season, Episode and IsSpecial are as in Media.
+   */
+  Season: number /* int */;
+  /**
+   * Season, Episode and IsSpecial are as in Media.
+   */
+  Episode: number /* int */;
+  IsSpecial: boolean;
+  /**
+   * Tab tells apart the lists a channel is made of, such as its videos and its streams.
+   */
+  Tab: number /* int */;
 }
 /**
  * Probe is the answer to "what is this link?". Exactly one field is set.

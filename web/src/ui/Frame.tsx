@@ -33,6 +33,12 @@ const NAVIGATION = [
     also: [] as string[],
   },
   {
+    to: "/subscriptions",
+    name: "Subscriptions",
+    icon: <path d="M3 5h14v8H3zM6 16h8M10 7v4M8 9h4" />,
+    also: [] as string[],
+  },
+  {
     to: "/libraries",
     name: "Libraries",
     icon: <path d="M3 4h8v4H3zM3 12h14v4H3zM14 4l3 2-3 2" />,
@@ -135,7 +141,7 @@ export function Frame({ children }: { children: ReactNode }) {
                   key={to}
                   to={to}
                   aria-current={isHere ? "page" : undefined}
-                  className={`flex flex-1 flex-col items-center justify-center gap-0.5 border-t-3 text-[13px] font-semibold no-underline hover:text-ink md:flex-none md:border-y-3 md:border-t-transparent md:px-3 md:text-[15px] ${isHere ? "border-ink text-ink" : "border-transparent text-mute"}`}
+                  className={`flex flex-auto flex-col items-center justify-center gap-0.5 border-t-3 text-[13px] font-semibold no-underline hover:text-ink md:flex-none md:border-y-3 md:border-t-transparent md:px-3 md:text-[15px] ${isHere ? "border-ink text-ink" : "border-transparent text-mute"}`}
                 >
                   <svg
                     className="size-5 md:hidden"

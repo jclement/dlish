@@ -81,6 +81,25 @@ func (f *Fake) Video(host, name string, extra map[string]any) string {
 	return link
 }
 
+// List adds a playlist and returns its link. Its entries are links from Video, or whole entries of
+// yt-dlp's flat listing. extra replaces or adds fields; a channel has "channel_id" equal to "id".
+func (f *Fake) List(host, name string, entries []any, extra map[string]any) string {
+	f.t.Helper()
+	listed := make([]any, len(entries))
+	for i, entry := range entries {
+		if link, isLink := entry.(string); isLink {
+			id := link[strings.LastIndex(link, "/")+1:]
+			entry = map[string]any{"_type": "url", "ie_key": "Fake", "id": id, "url": link, "title": "Video " + id}
+		}
+		listed[i] = entry
+	}
+	info := map[string]any{"_type": "playlist", "extractor_key": "FakeList", "title": "List " + name, "entries": listed}
+	for field, value := range extra {
+		info[field] = value
+	}
+	return f.Video(host, name, info)
+}
+
 // OnDownload runs shell commands at the start of a video's downloads. They may call fail with
 // yt-dlp's words, call progress with a file, bytes and total, and read $V, $D and $cookies.
 func (f *Fake) OnDownload(name, commands string) { f.write(name+".download", commands+"\n") }

@@ -90,6 +90,23 @@ func TestPlaylistBecomesTheSeries(t *testing.T) {
 	}
 }
 
+// Media servers read season 0 as specials.
+func TestSpecialsHaveTheirOwnSeason(t *testing.T) {
+	req := episode()
+	req.Season, req.Episode = 0, 3
+	plan, err := NewPlan(req, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "Copper Kettle [UCxxxx]/Season 00/Copper Kettle - S00E03 - Descaling [dQx3].mkv"; plan.MediaPath() != want {
+		t.Errorf("got %q", plan.MediaPath())
+	}
+	req.Episode = 0
+	if _, err := NewPlan(req, nil); err == nil {
+		t.Error("filed without a number")
+	}
+}
+
 // A renamed channel keeps its folder; only the text inside changes.
 func TestShowFolderIsFrozen(t *testing.T) {
 	req := episode()

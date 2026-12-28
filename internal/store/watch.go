@@ -160,8 +160,8 @@ func (s *Store) ListNewest(ctx context.Context, limit int) ([]Card, error) {
 // specialSeason holds what is outside a show's own order.
 const specialSeason = 0
 
-// Show is a series in a library, with the episodes on disk in order.
-type Show struct {
+// FiledShow is a series in a library, with the episodes on disk in order.
+type FiledShow struct {
 	LibraryID int64
 	SeriesKey string
 	Folder    string
@@ -173,10 +173,10 @@ type Show struct {
 	NextID int64
 }
 
-// GetShow returns a show. It is ErrNotFound if no episode is on disk.
-func (s *Store) GetShow(ctx context.Context, libraryID int64, seriesKey string) (Show, error) {
-	show := Show{LibraryID: libraryID, SeriesKey: seriesKey}
-	fail := func(err error) (Show, error) {
+// GetFiledShow returns a show. It is ErrNotFound if no episode is on disk.
+func (s *Store) GetFiledShow(ctx context.Context, libraryID int64, seriesKey string) (FiledShow, error) {
+	show := FiledShow{LibraryID: libraryID, SeriesKey: seriesKey}
+	fail := func(err error) (FiledShow, error) {
 		return show, fmt.Errorf("reading show %s: %w", seriesKey, translate(err))
 	}
 	if err := s.db.QueryRowContext(ctx, "SELECT folder FROM show_folder WHERE library_id = ? AND series_key = ?",
@@ -198,7 +198,37 @@ func (s *Store) GetShow(ctx context.Context, libraryID int64, seriesKey string) 
 	return show, nil
 }
 
-func (s *Store) nextUp(ctx context.Context, show Show) (int64, error) {
+// ShowPlace is where GetFiledShow finds a show.
+type ShowPlace struct {
+	LibraryID int64
+	SeriesKey string
+}
+
+// ShowPlaces returns the filed show of every subscription that has one, by the subscription's ID. After
+// a change of library that is the one with the newest video. Videos that another subscription filed do
+// not count, since they are episodes of that one. A pasted video joined its channel, not a playlist.
+func (s *Store) ShowPlaces(ctx context.Context) (map[int64]ShowPlace, error) {
+	// With one MAX, SQLite takes the other columns from the row that has it.
+	rows, err := s.db.QueryContext(ctx, `SELECT e.show_id, i.library_id, i.series_key, MAX(i.updated_at)
+		FROM show_entry e JOIN show ON show.id = e.show_id AND show.subscribed = 1 JOIN item i ON i.id = e.item_id
+		JOIN show_folder f ON f.library_id = i.library_id AND f.series_key = i.series_key
+		WHERE i.state = 'have' AND (i.show_id = e.show_id OR i.show_id IS NULL AND show.source = 'channel')
+		GROUP BY e.show_id`)
+	places := map[int64]ShowPlace{}
+	_, err = collect(rows, err, func(row scanner) (id int64, err error) {
+		var place ShowPlace
+		var newest int64
+		err = row.Scan(&id, &place.LibraryID, &place.SeriesKey, &newest)
+		places[id] = place
+		return id, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("looking for the shows of subscriptions: %w", err)
+	}
+	return places, nil
+}
+
+func (s *Store) nextUp(ctx context.Context, show FiledShow) (int64, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT w.item_id FROM watch w JOIN item i ON i.id = w.item_id
 		WHERE i.library_id = ? AND i.series_key = ? AND i.state = 'have' AND (w.position_ms > 0 OR w.watched_at IS NOT NULL)
 		ORDER BY w.updated_at DESC, i.season DESC, i.episode DESC`, show.LibraryID, show.SeriesKey)

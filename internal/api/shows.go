@@ -1,0 +1,287 @@
+// Whole channels and playlists: what a listing holds, adding it, and subscriptions.
+package api
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/jclement/dlish/internal/model"
+	"github.com/jclement/dlish/internal/queue"
+	"github.com/jclement/dlish/internal/store"
+)
+
+const (
+	latestInList = 2
+	latestShown  = 20
+)
+
+// ---- A listing ----
+
+// describeListing completes a lookup's answer for a channel or playlist.
+func (s *Server) describeListing(ctx context.Context, answer Lookup, listing model.Listing, thumbnail string, library model.Library) (Lookup, error) {
+	shown := &Listing{URL: listing.URL, Site: listing.Site, Title: listing.Title, Channel: listing.Channel,
+		Source: listing.Source, Count: len(listing.Entries)}
+	if listing.Thumbnail != "" {
+		shown.Thumbnail = thumbnail
+	}
+	var err error
+	if shown.Entries, err = s.showEntries(ctx, listing, 0); err != nil {
+		return answer, err
+	}
+	show, err := s.Store.FindShow(ctx, listing)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return answer, err
+	}
+	if show.Subscribed {
+		shown.SubscriptionID = show.ID
+	}
+	answer.Listing = shown
+	plan, err := s.Queue.Example(ctx, listing, library, 0)
+	if err != nil {
+		return answer, err
+	}
+	answer.Destination = showDestination(library, plan.MediaPath())
+	return answer, nil
+}
+
+// showEntries returns one page of a listing, with what dlish knows of each video.
+func (s *Server) showEntries(ctx context.Context, listing model.Listing, from int) ([]ListingEntry, error) {
+	entries := listing.Entries[min(from, len(listing.Entries)):min(from+entriesShown, len(listing.Entries))]
+	known, err := s.Store.KnownEntries(ctx, entries)
+	if err != nil {
+		return nil, err
+	}
+	shown := make([]ListingEntry, len(entries))
+	for i, entry := range entries {
+		shown[i] = ListingEntry{Index: from + i, Title: cmp.Or(entry.Title, entry.URL), URL: entry.URL,
+			DurationSeconds: int64(entry.Duration.Seconds())}
+		switch found, isKnown := known[entry.Key()]; {
+		case !isKnown:
+		case found.State == model.ItemHave:
+			shown[i].Known = "have"
+		case found.Open:
+			shown[i].Known = "queued"
+		default:
+			shown[i].Known = "removed"
+		}
+	}
+	return shown, nil
+}
+
+func (s *Server) getEntries(_ http.ResponseWriter, r *http.Request) (any, error) {
+	found, err := s.recall(r.PathValue("id"))
+	if err != nil {
+		return nil, err
+	}
+	number, err := readPage(r)
+	if err != nil {
+		return nil, err
+	}
+	if found.probe.Listing == nil {
+		return nil, invalid("This is one video, not a list.")
+	}
+	entries, err := s.showEntries(r.Context(), *found.probe.Listing, (number-1)*entriesShown)
+	return page{entries, Meta{Total: len(found.probe.Listing.Entries), Page: number, PerPage: entriesShown}}, err
+}
+
+func readPick(asked Pick) (queue.Pick, error) {
+	pick := queue.Pick{What: queue.What(asked.What), Newest: asked.Newest, Chosen: asked.Entries}
+	if asked.Since != "" {
+		since, err := time.Parse(time.DateOnly, asked.Since)
+		if err != nil {
+			return pick, invalid("Write the date as a year, month and day, such as 2026-12-27.")
+		}
+		pick.Since = since
+	}
+	return pick, nil
+}
+
+// ---- Adding ----
+
+func (s *Server) postShow(_ http.ResponseWriter, r *http.Request) (any, error) {
+	wanted, err := decode[AddShowRequest](r)
+	if err != nil {
+		return nil, err
+	}
+	found, err := s.recall(wanted.LookupID)
+	if err != nil {
+		return nil, err
+	}
+	if found.probe.Listing == nil {
+		return nil, invalid("This is one video, not a channel or playlist.")
+	}
+	pick, err := readPick(wanted.Pick)
+	if err != nil {
+		return nil, err
+	}
+	decision, _, err := s.decide(r.Context(), found.probe, wanted.LibraryID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.checkProfile(r.Context(), wanted.ProfileID); err != nil {
+		return nil, err
+	}
+	show, tally, err := s.Queue.AddShow(r.Context(), queue.NewShow{Listing: *found.probe.Listing, Pick: pick, ProfileID: wanted.ProfileID,
+		Route: store.Route{LibraryID: decision.LibraryID, RuleID: decision.RuleID, Reason: decision.Text}, Subscribe: wanted.Subscribe})
+	if err != nil {
+		return nil, err
+	}
+	added := AddedShow{Counts: PickCount{New: len(tally.Added), Have: tally.Have, Queued: tally.Queued, Removed: tally.Removed}}
+	if show.Subscribed {
+		added.SubscriptionID = show.ID
+	}
+	return added, nil
+}
+
+// ---- Subscriptions ----
+
+func (s *Server) getSubscriptions(_ http.ResponseWriter, r *http.Request) (any, error) {
+	shows, err := s.Store.ListSubscriptions(r.Context())
+	if err != nil {
+		return nil, err
+	}
+	return s.showSubscriptions(r.Context(), shows, latestInList)
+}
+
+func (s *Server) showSubscriptions(ctx context.Context, shows []store.Show, latest int) ([]Subscription, error) {
+	totals, err := s.Store.TotalsByShow(ctx)
+	if err != nil {
+		return nil, err
+	}
+	places, err := s.Store.ShowPlaces(ctx)
+	if err != nil {
+		return nil, err
+	}
+	v, err := s.newView(ctx)
+	if err != nil {
+		return nil, err
+	}
+	shown := make([]Subscription, len(shows))
+	for i, show := range shows {
+		total := totals[show.ID]
+		shown[i] = Subscription{
+			ID: show.ID, Title: show.Listing.Title, Source: show.Listing.Source, Site: show.Listing.Site, URL: show.Listing.URL,
+			LibraryID: show.LibraryID, ProfileID: show.ProfileID, Paused: show.Paused, Checking: s.Queue.IsChecking(show.ID),
+			EveryHours: int(queue.CheckEvery(show.Listing).Hours()), Problem: show.Problem, ItemCount: total.Items,
+			MembersCount: total.MembersOnly, LoginSite: show.LoginSite, WaitingCount: total.Waiting, NewCount: total.Recent, SizeBytes: total.Bytes,
+		}
+		if place, isFiled := places[show.ID]; isFiled {
+			shown[i].Watch = &ShowPlace{LibraryID: place.LibraryID, Key: place.SeriesKey}
+		}
+		if !show.CheckedAt.IsZero() {
+			shown[i].CheckedAt = &show.CheckedAt
+		}
+		if !show.NextCheckAt.IsZero() && !show.Paused {
+			shown[i].NextCheck = &show.NextCheckAt
+		}
+		items, err := s.Store.ListItems(ctx, store.ItemQuery{ShowID: show.ID, LastChanged: true, Limit: latest})
+		if err != nil {
+			return nil, err
+		}
+		if shown[i].Latest, err = v.items(ctx, items); err != nil {
+			return nil, err
+		}
+	}
+	return shown, nil
+}
+
+func (s *Server) getSubscription(_ http.ResponseWriter, r *http.Request) (any, error) {
+	id, err := pathID(r)
+	if err != nil {
+		return nil, err
+	}
+	return s.subscription(r.Context(), id)
+}
+
+func (s *Server) subscription(ctx context.Context, id int64) (any, error) {
+	show, err := s.subscribed(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	shown, err := s.showSubscriptions(ctx, []store.Show{show}, latestShown)
+	if err != nil {
+		return nil, err
+	}
+	return shown[0], nil
+}
+
+func (s *Server) subscribed(ctx context.Context, id int64) (store.Show, error) {
+	show, err := s.Store.GetShow(ctx, id)
+	if errors.Is(err, store.ErrNotFound) || err == nil && !show.Subscribed {
+		return show, notFound("You are not subscribed to this any more.")
+	}
+	return show, err
+}
+
+func (s *Server) putSubscription(_ http.ResponseWriter, r *http.Request) (any, error) {
+	return s.changeSubscription(r, func(ctx context.Context, show store.Show) error {
+		wanted, err := decode[SubscriptionChange](r)
+		if err != nil {
+			return err
+		}
+		if _, err := s.Store.GetLibrary(ctx, wanted.LibraryID); errors.Is(err, store.ErrNotFound) {
+			return invalid("That library does not exist any more. Choose another one.")
+		} else if err != nil {
+			return err
+		}
+		if err := s.checkProfile(ctx, wanted.ProfileID); err != nil {
+			return err
+		}
+		show.LibraryID, show.ProfileID, show.Paused = wanted.LibraryID, wanted.ProfileID, wanted.Paused
+		return s.Store.SaveSubscription(ctx, show)
+	})
+}
+
+func (s *Server) postCheck(_ http.ResponseWriter, r *http.Request) (any, error) {
+	return s.changeSubscription(r, func(ctx context.Context, show store.Show) error { return s.Queue.CheckNow(ctx, show.ID) })
+}
+
+// changeSubscription changes one and answers with how it is then.
+func (s *Server) changeSubscription(r *http.Request, change func(context.Context, store.Show) error) (any, error) {
+	id, err := pathID(r)
+	if err != nil {
+		return nil, err
+	}
+	show, err := s.subscribed(r.Context(), id)
+	if err != nil {
+		return nil, err
+	}
+	if err := change(r.Context(), show); err != nil {
+		return nil, err
+	}
+	s.Queue.Changes.Shows()
+	s.Queue.WakeChecks()
+	return s.subscription(r.Context(), id)
+}
+
+func (s *Server) deleteSubscription(_ http.ResponseWriter, r *http.Request) (any, error) {
+	id, err := pathID(r)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.subscribed(r.Context(), id); err != nil {
+		return nil, err
+	}
+	if err := s.Store.Unsubscribe(r.Context(), id); err != nil {
+		return nil, err
+	}
+	s.Queue.Changes.Shows()
+	return nil, nil
+}
+
+// readPage reads "page" from the address, which counts from 1.
+func readPage(r *http.Request) (int, error) {
+	text := r.URL.Query().Get("page")
+	if text == "" {
+		return 1, nil
+	}
+	number, err := strconv.Atoi(text)
+	if err != nil || number < 1 || number > 1_000_000 {
+		return 0, invalid("The page must be a number from 1.")
+	}
+	return number, nil
+}

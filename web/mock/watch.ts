@@ -4,6 +4,7 @@ import type {
   Item,
   Playback,
   ProgressReport,
+  ShowPlace,
   WatchCard,
   WatchedMark,
   WatchFront,
@@ -137,6 +138,12 @@ export class Watching {
       episodes,
       next_id: next?.item_id ?? 0,
     };
+  }
+
+  /** Where to watch the show an item belongs to, if it belongs to one. */
+  placeOf(item: Item | undefined): ShowPlace | undefined {
+    if (!item || this.episodesOf(item).length < 2) return undefined;
+    return { library_id: item.library_id, key: showKey(item) };
   }
 
   playback(item: Item): Playback {

@@ -1,7 +1,9 @@
 package store
 
 import (
+	"database/sql"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -149,7 +151,7 @@ func TestNextEpisode(t *testing.T) {
 	next := func(why string, want int64) {
 		t.Helper()
 		c.now = c.now.Add(time.Minute)
-		show, err := s.GetShow(ctx, 1, kettle)
+		show, err := s.GetFiledShow(ctx, 1, kettle)
 		must(t, err)
 		if show.NextID != want {
 			t.Errorf("%s: next is %d, not %d", why, show.NextID, want)
@@ -175,7 +177,7 @@ func TestNextEpisode(t *testing.T) {
 	if video, err = s.GetPlayable(ctx, episodes[3]); err != nil || video.Next != nil {
 		t.Errorf("after the last comes %+v, %v", video.Next, err)
 	}
-	_, err = s.GetShow(ctx, 1, "other")
+	_, err = s.GetFiledShow(ctx, 1, "other")
 	wantErr(t, err, ErrNotFound)
 	_, err = s.GetPlayable(ctx, addItem(t, s, "wanted", boxingDay).ID)
 	wantErr(t, err, ErrNotFound)
@@ -193,7 +195,7 @@ func TestSpecialsComeLast(t *testing.T) {
 	next := func(why string, want int64) {
 		t.Helper()
 		c.now = c.now.Add(time.Minute)
-		show, err := s.GetShow(ctx, 1, kettle)
+		show, err := s.GetFiledShow(ctx, 1, kettle)
 		must(t, err)
 		if show.NextID != want {
 			t.Errorf("%s: next is %d, not %d", why, show.NextID, want)
@@ -295,5 +297,78 @@ func TestBrowsingManyVideos(t *testing.T) {
 	}
 	if len(cards) != 48 || total != 2500+20 {
 		t.Errorf("%d cards of %d", len(cards), total)
+	}
+}
+
+// A subscription leads to the show its videos were filed as, and not to that of another one.
+func TestShowPlaces(t *testing.T) {
+	s, c := openTest(t)
+	ctx := t.Context()
+	channel, tally := addShow(t, s, films, true, listed("one", "two"))
+	list := model.Listing{Extractor: "youtubetab", ID: "PL1", Title: "Best of", Source: model.SourcePlaylist}
+	playlist, _ := addShow(t, s, list, true, listed("one", "two"))
+	if places, err := s.ShowPlaces(ctx); err != nil || len(places) != 0 {
+		t.Errorf("before anything is filed: %v, %v", places, err)
+	}
+	for i, id := range tally.Added {
+		c.now = c.now.Add(time.Minute)
+		library := i + 1 // the subscription changed to another library in between
+		_, err := s.db.ExecContext(ctx, "INSERT INTO show_folder (library_id, series_key, folder, folder_key) VALUES (?, ?, 'Films', 'films')", library, kettle)
+		must(t, err)
+		_, err = s.db.ExecContext(ctx, "UPDATE item SET state = 'have', library_id = ?, series_key = ?, season = 2026, episode = ?, updated_at = ? WHERE id = ?",
+			library, kettle, id, c.now.UnixMilli(), id)
+		must(t, err)
+	}
+	places, err := s.ShowPlaces(ctx)
+	must(t, err)
+	if want := (ShowPlace{LibraryID: 2, SeriesKey: kettle}); places[channel.ID] != want || len(places) != 1 {
+		t.Errorf("places are %v, want %v for %d only (not %d)", places, want, channel.ID, playlist.ID)
+	}
+	show, err := s.GetFiledShow(ctx, places[channel.ID].LibraryID, places[channel.ID].SeriesKey)
+	if err != nil || len(show.Episodes) != 1 {
+		t.Errorf("the show is %+v, %v", show, err)
+	}
+}
+
+// step2 is what a server in use has after version 2, with a subscription: a filed episode, one that waits,
+// and an entry nobody chose.
+const step2 = `
+	INSERT INTO show (id, extractor, source_id, source, url, site, title, channel, channel_id, thumbnail, library_id, subscribed, paused, problem, created_at)
+		VALUES (7, 'youtubetab', 'UCfilms', 'channel', 'https://youtube.com/@films', 'youtube.com', 'Films', 'Films', 'UCfilms', '', 1, 1, 0, '', 1);
+	INSERT INTO show_folder (library_id, series_key, folder, folder_key) VALUES (1, 'youtube:channel:UCfilms', 'Films', 'films');
+	INSERT INTO show_entry VALUES (7, 'youtube one', 1), (7, 'youtube three', 3), (7, 'youtube old', NULL);
+	UPDATE item SET show_id = 7, media_json = '{"Extractor":"youtube","ID":"one","Title":"One","Duration":90000000000}' WHERE id = 1;
+	UPDATE item SET show_id = 7, detailed = 0 WHERE id = 3;
+	PRAGMA user_version = 2;`
+
+func TestMigrationKeepsShows(t *testing.T) {
+	ctx, path := t.Context(), filepath.Join(t.TempDir(), "dlish.db")
+	db, err := sql.Open("sqlite", path)
+	must(t, err)
+	for _, step := range [][2]string{{"0001_init.sql", step1}, {"0002_shows.sql", step2}} {
+		schema, err := migrationFiles.ReadFile("migrations/" + step[0])
+		must(t, err)
+		_, err = db.Exec(string(schema) + step[1])
+		must(t, err)
+	}
+	must(t, db.Close())
+
+	s, err := Open(ctx, path, "/media")
+	must(t, err)
+	defer func() { must(t, s.Close()) }()
+	places, err := s.ShowPlaces(ctx)
+	must(t, err)
+	show, err := s.GetFiledShow(ctx, places[7].LibraryID, places[7].SeriesKey)
+	must(t, err)
+	if show.Title != "Films" || len(show.Episodes) != 1 || show.Episodes[0].Duration != 90*time.Second {
+		t.Errorf("the show is %+v", show)
+	}
+	must(t, s.SetWatched(ctx, []int64{1}, true))
+	if seen, err := s.SeenEntries(ctx, 7); err != nil || len(seen) != 3 {
+		t.Errorf("entries: %v, %v", seen, err)
+	}
+	totals, err := s.TotalsByShow(ctx)
+	if err != nil || totals[7].Items != 1 || totals[7].Waiting != 1 {
+		t.Errorf("totals: %+v, %v", totals[7], err)
 	}
 }
