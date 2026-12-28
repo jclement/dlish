@@ -9,7 +9,9 @@ that Jellyfin reads without a plugin.
 
 - **Paste and go.** See what a link is and exactly where it will be filed before it downloads.
 - **Whole shows.** Paste a channel or playlist and take all of it, the newest few, everything since a
-  date, or the ones you tick. Subscribe, and dlish checks it for new videos.
+  date, or the ones you tick. Subscribe, and dlish checks it for new videos. A subscription can skip
+  Shorts, replays, members-only videos, words in the title or lengths, and keep only the newest.
+- **Deletes only what it wrote.** A file you put in or changed yourself stays, always.
 - **Libraries and rules.** "If the channel is X or Y, file it in Kids." First match wins, and dlish
   always shows which rule matched and why.
 - **An archive that outlives the app.** Video, metadata, artwork and subtitles as ordinary files.

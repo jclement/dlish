@@ -4,6 +4,7 @@ import { QueryClient, queryOptions, useMutation, useQuery, useQueryClient } from
 import { ApiError, request, requestPage } from "./client";
 import type {
   Cookies,
+  DeletePreview,
   Home,
   Item,
   Library,
@@ -80,6 +81,15 @@ export const useCookies = () =>
   useQuery({ queryKey: keys.cookies, queryFn: () => request<Cookies[]>("GET", "/cookies") });
 export const useItem = (id: number) =>
   useQuery({ queryKey: keys.item(id), queryFn: () => request<Item>("GET", `/items/${id}`) });
+
+/** What deleting a video would do. It is asked afresh each time, since files change without a word. */
+export const useDeletePreview = (id: number) =>
+  useQuery({
+    queryKey: [...keys.item(id), "delete-preview"],
+    queryFn: () => request<DeletePreview>("GET", `/items/${id}/delete-preview`),
+    gcTime: 0,
+    staleTime: 0,
+  });
 
 export const useSubscriptions = () =>
   useQuery({ queryKey: keys.subscriptions, queryFn: () => request<Subscription[]>("GET", "/subscriptions") });

@@ -86,6 +86,9 @@ func parse(from io.Reader) ([]model.ListingEntry, error) {
 			ID        string    `xml:"http://www.youtube.com/xml/schemas/2015 videoId"`
 			Title     string    `xml:"http://www.w3.org/2005/Atom title"`
 			Published time.Time `xml:"http://www.w3.org/2005/Atom published"`
+			Link      struct {
+				Address string `xml:"href,attr"`
+			} `xml:"http://www.w3.org/2005/Atom link"`
 		} `xml:"http://www.w3.org/2005/Atom entry"`
 	}
 	if err := xml.NewDecoder(from).Decode(&found); err != nil {
@@ -102,6 +105,7 @@ func parse(from io.Reader) ([]model.ListingEntry, error) {
 		}
 		entries = append(entries, model.ListingEntry{Extractor: "youtube", ID: entry.ID, Title: title,
 			URL: "https://www.youtube.com/watch?v=" + entry.ID, PublishedAt: entry.Published.UTC(),
+			IsShort:   strings.Contains(entry.Link.Address, "/shorts/"),
 			Thumbnail: "https://i.ytimg.com/vi/" + entry.ID + "/hqdefault.jpg"})
 	}
 	return entries, nil

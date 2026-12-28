@@ -14,6 +14,7 @@ const (
 <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/" xmlns="http://www.w3.org/2005/Atom">
  <title>A channel</title><published>2008-05-29T10:18:59+00:00</published>
  <entry><id>yt:video:aaaaaaaaaa1</id><yt:videoId>aaaaaaaaaa1</yt:videoId><title>Salt &amp; steam</title>
+  <link rel="alternate" href="https://www.youtube.com/shorts/aaaaaaaaaa1"/>
   <published>2026-11-24T17:49:58+00:00</published><media:group><media:title>Another title</media:title></media:group></entry>
  <entry><yt:videoId>../../evil</yt:videoId><title>Not an ID</title><published>2026-11-24T17:49:58+00:00</published></entry>
 </feed>`
@@ -44,7 +45,7 @@ func TestRead(t *testing.T) {
 		t.Fatalf("got %+v, %v", entries, err)
 	}
 	got := entries[0]
-	if got.Key() != "youtube aaaaaaaaaa1" || got.Title != "Salt & steam" || got.URL != "https://www.youtube.com/watch?v=aaaaaaaaaa1" ||
+	if got.Key() != "youtube aaaaaaaaaa1" || got.Title != "Salt & steam" || !got.IsShort || got.URL != "https://www.youtube.com/watch?v=aaaaaaaaaa1" ||
 		!got.PublishedAt.Equal(time.Date(2026, 11, 24, 17, 49, 58, 0, time.UTC)) {
 		t.Errorf("got %+v", got)
 	}

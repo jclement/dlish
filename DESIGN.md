@@ -11,6 +11,7 @@ someone changing the code. Keep it true: a change that moves a boundary edits th
 | `internal/ytdlp` | Build arguments, run yt-dlp, parse progress and info JSON, classify errors | `model` |
 | `internal/egress` | Loopback proxy that refuses private addresses | nothing of ours |
 | `internal/feed` | Read a YouTube channel's public feed, through the egress proxy | `model` |
+| `internal/picture` | Fetch thumbnails and channel pictures, through the egress proxy | `ytdlp` |
 | `internal/updater` | Install, verify, test, switch and roll back yt-dlp versions | `ytdlp`, `model` |
 | `internal/routing` | Pure rule evaluation, with a reason for every rule | `model` |
 | `internal/filing` | Templates, safe names, sidecars, and moving files into place | `model` |
@@ -19,7 +20,7 @@ someone changing the code. Keep it true: a change that moves a boundary edits th
 | `internal/indexer` | Read chapters and subtitles from disk for the search, in the background | `store`, `filing`, `playback`, `captions` |
 | `internal/store` | SQLite and migrations. All SQL lives here | `model` |
 | `internal/queue` | Schedule and run jobs, retries, per-site limits, crash recovery | all above |
-| `internal/api` | HTTP, sign-in, server-sent events, embedded web UI | `queue`, `store`, `routing`, `filing`, `ytdlp`, `playback`, `captions` |
+| `internal/api` | HTTP, sign-in, server-sent events, embedded web UI | `queue`, `store`, `routing`, `filing`, `picture`, `ytdlp`, `playback`, `captions` |
 | `internal/app` | Read the environment, check what is needed, wire everything, start and stop | all above |
 | `internal/ytdlp/ytdlptest` | A shell script that stands in for yt-dlp, for tests only | nothing of ours |
 | `web` | React interface | the HTTP API |
@@ -44,7 +45,8 @@ someone changing the code. Keep it true: a change that moves a boundary edits th
 3. **Staging is `<library>/.dlish/<job>-<video hash>/`,** so the final rename stays on one filesystem.
    Sidecars move first and the video last.
 4. **Never overwrite, never delete without being asked.** A library whose `.dlish-library` marker is
-   absent is treated as unmounted: change nothing.
+   absent is treated as unmounted: change nothing. `filing.Remove` is the only thing that deletes a
+   filed video. See "How a video is deleted".
 5. **Routing explains itself.** Evaluation returns a verdict for every rule, not only the winner.
 6. **Secrets** (cookies, API keys) never appear in logs, API responses, exports, `info.json` or media
    files.
@@ -112,11 +114,70 @@ nobody wanted, because that is how a check knows what is new.
   was set by a wrong clock, and counts as now.
 - **Order.** Pasted links, then new videos from checks, then the rest of a show that was added.
   Pasting the link of a video that waits with a show moves it to the front, however old it is.
-- **Members-only videos** of a subscription are counted there and are not raised one by one.
+- **Members-only videos** of a subscription are counted there and are not raised one by one. One that is
+  left out only for that may open up later. dlish looks again after a day, then after 2, 4, 8 and so on, two
+  videos a check at most, by queueing it as if it were new (`show_entry.look_at`).
+- **Skipping** (`model.Skip`) is decided from the listing where it says enough, and again once the
+  video's own page was read. What a site does not say never counts against a video. It is dropped only
+  if every show that wants it skips it. `show_entry.left_out` says why, and the subscription shows how
+  many. New filters
+  apply to new and waiting videos, never to filed ones.
+- **A channel's pictures** (`queue/artwork.go`) come with the first video filed where the show's folder
+  has none. They belong to the folder, so deleting videos leaves them. A failure is only logged.
 - **Numbers** are `S{year}E{MMDD}{NN}`, in the order videos are filed. A playlist whose first filed
   video has the site's own season and episode uses those. `series` keeps the choice for good, and a
   taken or missing number gets the next free one of its season. Season 0 is specials, filed in
   `Season 00`. An episode number without a season means nothing.
+
+## How a video is deleted
+
+`store/keeping.go` decides, `queue/keeping.go` acts, `filing/remove.go` touches the disk.
+
+- **The database first.** The item becomes a tombstone (`deleted`), and its file records stay until the
+  files are gone. If dlish stops in between, the next round finishes it. If someone asks for the video
+  again first, nothing is deleted. Files are not filed and deleted at the same time (`Queue.shelves`).
+- **Only dlish's own files.** `file.found` marks one that was in the library before dlish came to file
+  it. That one stays, and so does one whose size or time has changed, a symlink, whatever else is in the
+  folder, and what the show shares. The folder goes only when it is empty. The time is read back from the
+  disk after filing, and 2 seconds of difference count as none, because FAT and some network shares round.
+- **The question comes from the same code.** `filing.Examine` says for each file what `filing.Remove` would
+  do. If no file would go, nothing is deleted and the record stays: another disk may be mounted there, or a
+  share or a restored backup may show other times than before. A video whose files are all gone can be taken
+  off the list instead (`Queue.TakeOff`), which makes it `missing` and touches no file. Files that cannot be
+  deleted stay on record, and the video's sheet says so until they are gone.
+- **Which are the newest** (`isNewer`). Dates decide. Where they are equal or missing, the order of the
+  listing does (`show_entry.place`), unless it contradicts the dates anywhere. A listing has an order only if
+  every entry has a date, or every one an episode number, and all of them run one way. Without that, only a
+  YouTube channel is known to begin with its newest video (`newestFirst`). A new video has a place only if it
+  was listed above all known ones, and known ones that are missing above it then lose theirs. If a playlist
+  grows at its other end, its places are forgotten.
+- **A number never deletes a video while it keeps an older one** (`beyond`). A video goes only if N others are
+  certainly newer, and every video that the number keeps is too. So one video of unknown age can hold up the
+  others. The question and the subscription's page say how many stay for that reason.
+- **What was told is what is saved.** Counting and deleting use one function (`findSpare`). The question names
+  every video that goes. A change of the limits, or going on after a pause, names the videos a person agreed
+  to lose, and is refused with a fresh list if it would now delete another. A change holds only what the
+  person changed, and is read and written in one transaction, so an old page or a slow line brings nothing
+  back.
+- **What a subscription no longer keeps** is deleted every hour and after each of its downloads: beyond
+  the newest N, or N days after arriving. An arrival from before the subscription or before the video was
+  published was noted by a wrong clock and does not count. It spares what a person asked for
+  (`item.asked`: pasted, moved up, or part of a list downloaded once), what another show wants, what
+  came before the present subscription, what has an open download, and what is on a disk that is away.
+  Paused subscriptions delete nothing. Ages count only once the machine's date has been steady for an
+  hour. A video that nobody has watched here stays too, unless the subscription says it may go
+  (`show.delete_unwatched`), and so does one that someone watched or marked within a day: it counts as
+  watched at 90 % and may still be playing. Files recorded before dlish noted who wrote them (`found = 2`) or when they were changed are left to
+  a person. A video whose own file someone changed, replaced or moved is passed over whole, with its
+  sidecars, its record and its place on the Watch page.
+- **It leaves the search.** Triggers take its title, and the chapters and subtitles read from it, out of the
+  index with the change to `deleted`, not when its files are gone. The indexer saves nothing for it either.
+  Its title comes back when someone asks for it again, and its files are read again once they are filed.
+- **Nothing is left to watch.** Everything on the Watch page is an item in state `have`, so a deleted video
+  is gone from it at once. Its `watch` row goes with it, and it starts afresh if it is fetched again.
+- **No download for the bin.** A video that a limit would delete at once is dropped before it downloads, by
+  the same rules, so not while unwatched ones stay. Its
+  page is still read, because only that has the true date.
 
 ## How a video plays
 
@@ -228,8 +289,9 @@ The egress proxy refuses private addresses and the networks of the machine's own
 devices at home usually have public IPv6 addresses. It cannot recognise other networks behind the same
 router. An interface that claims more than a /16 (IPv4) or /48 (IPv6) counts with its own address only.
 
-`libraries.yaml` in the config folder is rewritten after every change to libraries, rules and
-profiles. It is an export: dlish never reads it.
+`libraries.yaml` in the config folder is rewritten after every change to libraries, rules, profiles and
+subscriptions, and when a video is deleted, so that a new install can be told what not to fetch again.
+It is an export: dlish never reads it.
 
 ## Configuration
 

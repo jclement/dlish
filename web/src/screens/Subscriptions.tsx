@@ -2,8 +2,9 @@
 // side on a wide screen, and one after the other on a phone.
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { request } from "../api/client";
-import type { Subscription, SubscriptionChange } from "../api/gen/api";
+import { useRef } from "react";
+import { ApiError, request } from "../api/client";
+import type { LeftOut, Subscription, SubscriptionChange } from "../api/gen/api";
 import { keys, useLibraries, useSubscription, useSubscriptions } from "../api/queries";
 import { ago, bytes, count } from "../lib/format";
 import { siteName } from "../lib/link";
@@ -12,6 +13,8 @@ import { toast, toastError } from "../ui/messages";
 import { LoadError, Loading, Tape, Thumb, useTitle } from "../ui/parts";
 import { VideoRow } from "../ui/video";
 import { QualityOptions } from "./addParts";
+import { Keeping } from "./Keeping";
+import { KeepQuestion, unclearText } from "./KeepQuestion";
 
 export function Subscriptions({ show }: { show: number | undefined }) {
   const list = useSubscriptions();
@@ -145,6 +148,8 @@ function Details({ id }: { id: number }) {
           and dlish tries again.
         </p>
       )}
+      <LeftOutNote leftOut={subscription.left_out} />
+      {subscription.unclear_count > 0 && <p className="mt-2">{unclearText(subscription.unclear_count)}</p>}
       <Actions subscription={subscription} />
       <h3 className="mt-7 mb-3">Latest videos</h3>
       {latest.length ? (
@@ -159,6 +164,26 @@ function Details({ id }: { id: number }) {
         <p className="text-mute">Nothing yet. New videos appear here once they are published.</p>
       )}
     </article>
+  );
+}
+
+/** How many listed videos the settings leave out, and why. */
+function LeftOutNote({ leftOut: { members, skipped, no_room: noRoom } }: { leftOut: LeftOut }) {
+  return (
+    <>
+      {members > 0 && (
+        <p className="mt-2">
+          {count(members, "video")} left out, because you skip members-only ones. dlish looks now and then
+          whether they are open to everyone, and downloads those that are.
+        </p>
+      )}
+      {skipped > 0 && (
+        <p className="mt-2">{count(skipped, "video")} left out, of the kinds this subscription skips.</p>
+      )}
+      {noRoom > 0 && (
+        <p className="mt-2">{count(noRoom, "video")} left out, older than the newest ones it keeps.</p>
+      )}
+    </>
   );
 }
 
@@ -187,19 +212,20 @@ function SignIn({ site }: { site: string }) {
   );
 }
 
-/** Saves a change and puts the answer on screen. */
+/**
+ * Saves a change and puts the answer on screen. It sends nothing but the change: this page may be old, and
+ * would bring back what someone has changed since.
+ */
 function useSave(subscription: Subscription) {
   const client = useQueryClient();
   return useMutation({
-    mutationFn: (part: Partial<SubscriptionChange>) =>
-      request<Subscription>("PUT", `/subscriptions/${subscription.id}`, {
-        library_id: subscription.library_id,
-        profile_id: subscription.profile_id,
-        paused: subscription.paused,
-        ...part,
-      }),
+    mutationFn: (part: SubscriptionChange) =>
+      request<Subscription>("PUT", `/subscriptions/${subscription.id}`, part),
     onSuccess: (saved) => client.setQueryData(keys.subscription(saved.id), saved),
-    onError: toastError,
+    onError: (error, part) => {
+      const isShown = part.keep || part.skip || (error instanceof ApiError && error.keep);
+      if (!isShown) toastError(error);
+    },
     onSettled: () => client.invalidateQueries({ queryKey: keys.subscriptions }),
   });
 }
@@ -237,7 +263,10 @@ function Settings({ subscription }: { subscription: Subscription }) {
           <QualityOptions libraryID={subscription.library_id} />
         </select>
       </div>
-      <p className="mt-2 text-[13px] text-mute">Videos that are already filed stay where they are.</p>
+      <Keeping subscription={subscription} save={save.mutateAsync} />
+      <p className="mt-2 text-[13px] text-mute">
+        A new library or quality is for new videos. Those already filed stay where they are.
+      </p>
     </div>
   );
 }
@@ -263,6 +292,32 @@ function Actions({ subscription }: { subscription: Subscription }) {
     },
     onError: toastError,
   });
+  const resume = useRef<HTMLButtonElement>(null);
+  // Going on can delete at once what became too much meanwhile. The server asks first.
+  // The button is back only after a change is on screen.
+  const focusButton = () => setTimeout(() => resume.current?.focus());
+  const doomed = paused && save.error instanceof ApiError ? save.error.keep : undefined;
+  if (doomed)
+    return (
+      <div className="mt-4 bg-panel p-4.5">
+        <KeepQuestion
+          comes={doomed}
+          verb="resume"
+          safeText="Stay paused"
+          isBusy={save.isPending}
+          agree={() =>
+            save.mutate(
+              { paused: false, agreed: doomed.videos.map((video) => video.item_id) },
+              { onSuccess: focusButton },
+            )
+          }
+          refuse={() => {
+            save.reset();
+            focusButton();
+          }}
+        />
+      </div>
+    );
   return (
     <div className="mt-4 flex flex-wrap gap-2">
       {watch && (
@@ -281,6 +336,7 @@ function Actions({ subscription }: { subscription: Subscription }) {
         </button>
       )}
       <button
+        ref={resume}
         type="button"
         className={`btn ${paused ? "btn-go" : ""}`}
         disabled={save.isPending}

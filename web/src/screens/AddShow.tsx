@@ -18,13 +18,16 @@ import type {
   Lookup,
   Pick,
   PickCount,
+  PreviewRequest,
 } from "../api/gen/api";
 import { keys, lookupOptions, useLibraries, useStatus } from "../api/queries";
 import { clock, count } from "../lib/format";
+import { SKIP_NOTHING, type SkipDraft, skipOf } from "../lib/keeping";
 import { FolderTree } from "../ui/FolderTree";
 import { toast, toastError } from "../ui/messages";
 import { FormError, Tape, Thumb } from "../ui/parts";
 import { ActionBar, LibraryChoice, QualityChoice, Reason, TwoColumns } from "./addParts";
+import { SkipFields } from "./SkipFields";
 
 type What = "all" | "newest" | "since" | "chosen" | "none";
 
@@ -38,6 +41,7 @@ interface Choice {
   ticked: ReadonlySet<number>;
   libraryID: number;
   profileID: number;
+  skip: SkipDraft;
 }
 
 /** A channel can hold thousands of videos, so everything is never its first offer. */
@@ -72,6 +76,8 @@ export function AddShow({ lookup, listing, url }: { lookup: Lookup; listing: Lis
       ticked: new Set(),
       libraryID: lookup.decision.library_id,
       profileID: 0,
+      // Few people want these from a whole channel. A playlist was put together on purpose.
+      skip: listing.source === "channel" ? { ...SKIP_NOTHING, shorts: true, members: true } : SKIP_NOTHING,
     };
   });
   const change = (part: Partial<Choice>) => setChoice((old) => ({ ...old, ...part }));
@@ -96,6 +102,14 @@ export function AddShow({ lookup, listing, url }: { lookup: Lookup; listing: Lis
           />
           <HowOften listing={listing} choice={choice} change={change} />
           <WhichVideos listing={listing} choice={choice} change={change} />
+          {choice.subscribe && (
+            <div className="border-b border-line py-4.5">
+              <SkipFields
+                value={choice.skip}
+                change={(part) => change({ skip: { ...choice.skip, ...part } })}
+              />
+            </div>
+          )}
           <div className="border-b border-line py-4.5">
             <QualityChoice
               libraryID={choice.libraryID}
@@ -137,7 +151,11 @@ export function buttonLabel(subscribe: boolean, picked: PickCount | undefined): 
 /** Asks what the choices come to: the count for the button, and an example of a path. */
 function usePreview(lookup: Lookup, choice: Choice) {
   const isOwnLibrary = choice.libraryID !== lookup.decision.library_id;
-  const body = { library_id: isOwnLibrary ? choice.libraryID : 0, pick: pickOf(choice) };
+  const body: PreviewRequest = {
+    library_id: isOwnLibrary ? choice.libraryID : 0,
+    pick: pickOf(choice),
+    ...(choice.subscribe && { skip: skipOf(choice.skip) }),
+  };
   const preview = useQuery({
     queryKey: [...keys.preview, lookup.id, body],
     queryFn: () => request<Lookup>("POST", `/lookup/${lookup.id}/preview`, body),
@@ -156,6 +174,7 @@ function useAdd(lookup: Lookup, listing: Listing, choice: Choice, url: string) {
       lookup_id: lookup.id,
       subscribe: choice.subscribe,
       pick: pickOf(choice),
+      ...(choice.subscribe && { skip: skipOf(choice.skip) }),
       ...(isOwnLibrary && { library_id: choice.libraryID }),
       ...(choice.profileID && { profile_id: choice.profileID }),
     };
@@ -367,6 +386,7 @@ function NothingListed({ choice: { subscribe, what } }: { choice: Choice }) {
 /** What the button's number leaves out, and why. */
 function Outcome({ picked, subscribe }: { picked: PickCount; subscribe: boolean }) {
   const skipped = [
+    picked.skipped && `${count(picked.skipped, "video")} skipped.`,
     picked.have && `You have ${picked.have.toLocaleString("en")} already.`,
     picked.queued && `${picked.queued.toLocaleString("en")} already in the queue.`,
     picked.removed &&
@@ -376,7 +396,8 @@ function Outcome({ picked, subscribe }: { picked: PickCount; subscribe: boolean 
     <p>
       {subscribe && !picked.new && "Nothing downloads today. New videos come as they are published. "}
       {skipped.join(" ")}
-      {picked.is_limit && " Some videos show their date only when they are opened, so it may be fewer."}
+      {picked.is_limit &&
+        " Some videos show their date or length only when they are opened, so it may be fewer."}
     </p>
   );
 }

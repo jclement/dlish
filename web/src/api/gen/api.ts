@@ -26,6 +26,10 @@ export interface Error {
    * Detail is yt-dlp's own text, folded away in the interface.
    */
   detail?: string;
+  /**
+   * Keep is set if a change was refused because it would delete videos nobody agreed to: what it comes to now.
+   */
+  keep?: KeepPreview;
 }
 /**
  * Meta comes beside "data" in answers that have pages: {"data": [...], "meta": {...}}.
@@ -107,6 +111,24 @@ export interface PreviewRequest {
    * Pick asks what a choice of videos from a listing would come to.
    */
   pick?: Pick;
+  /**
+   * Skip is what a subscription would leave out. Leave it out for a download that happens once.
+   */
+  skip?: Skip;
+}
+/**
+ * Skip is what a subscription leaves out. Zero values leave out nothing.
+ */
+export interface Skip {
+  shorts: boolean;
+  replays: boolean; // of live streams
+  members_only: boolean;
+  /**
+   * Words are words or phrases in the title. Case does not matter, and only whole words count.
+   */
+  words: string[];
+  shorter_than_seconds: number /* int64 */;
+  longer_than_seconds: number /* int64 */;
 }
 /**
  * Pick is a choice of videos from a listing.
@@ -126,12 +148,13 @@ export interface Pick {
 export interface PickCount {
   new: number /* int */; // to download
   /**
-   * IsLimit means it may be fewer, as some videos show their date only on their own page.
+   * IsLimit means it may be fewer, as some videos show their date or length only on their own page.
    */
   is_limit: boolean;
   have: number /* int */;
   queued: number /* int */;
   removed: number /* int */; // deleted or skipped before; they stay that way
+  skipped: number /* int */; // left out by PreviewRequest.Skip
 }
 /**
  * Lookup is the answer. Exactly one of Media and Listing is set.
@@ -257,6 +280,7 @@ export interface AddShowRequest {
   profile_id?: number /* int64 */; // zero uses the library's
   subscribe: boolean;
   pick: Pick;
+  skip?: Skip; // only for a subscription
 }
 /**
  * AddedShow is what came of it.
@@ -277,6 +301,14 @@ export interface Subscription {
   library_id: number /* int64 */; // for new videos; zero if that library is gone
   profile_id: number /* int64 */; // zero uses the library's
   paused: boolean;
+  skip: Skip;
+  keep_last: number /* int */; // keeps this many of its newest videos; zero keeps all
+  keep_days: number /* int */; // keeps videos for so long after they arrive; zero is for ever
+  delete_unwatched: boolean; // whether those limits also delete videos nobody has watched
+  /**
+   * UnclearCount is how many videos stay although there are more than KeepLast, as in KeepPreview.
+   */
+  unclear_count: number /* int */;
   checking: boolean; // now
   checked_at?: string;
   next_check_at?: string;
@@ -291,9 +323,13 @@ export interface Subscription {
   item_count: number /* int */;
   waiting_count: number /* int */;
   /**
-   * MembersCount is how many videos only paying members may watch. They are left alone.
+   * MembersCount is how many videos dlish tried and only paying members may watch. They are left alone.
    */
   members_count: number /* int */;
+  /**
+   * LeftOut is how many listed videos the settings leave out, by why.
+   */
+  left_out: LeftOut;
   /**
    * LoginSite is a site that wants a signed-in account before the rest is downloaded.
    */
@@ -310,6 +346,17 @@ export interface Subscription {
   latest: Item[];
 }
 /**
+ * LeftOut counts the videos that a subscription lists and does not download.
+ */
+export interface LeftOut {
+  /**
+   * Members are left out only because they are for paying members. dlish looks again whether they still are.
+   */
+  members: number /* int */;
+  skipped: number /* int */; // of another kind that it skips
+  no_room: number /* int */; // older than all that it keeps
+}
+/**
  * ShowPlace is what GET /shows wants to know.
  */
 export interface ShowPlace {
@@ -317,12 +364,51 @@ export interface ShowPlace {
   key: string;
 }
 /**
- * SubscriptionChange is what can be changed about a subscription. Videos already filed stay put.
+ * SubscriptionChange changes what it names about a subscription. Everything else stays as it is, whatever the
+ * page that sends it was showing. Videos already filed stay put.
  */
 export interface SubscriptionChange {
-  library_id: number /* int64 */;
-  profile_id: number /* int64 */;
-  paused: boolean;
+  library_id?: number /* int64 */;
+  profile_id?: number /* int64 */;
+  paused?: boolean;
+  skip?: Skip;
+  /**
+   * Keep changes the limits, which delete the videos beyond them.
+   */
+  keep?: KeepRequest;
+  /**
+   * Agreed holds the videos of the KeepPreview that a person said yes to. If new limits, or going on after
+   * a pause, would delete another one, nothing changes, and the answer is an error with a fresh preview.
+   */
+  agreed?: number /* int64 */[];
+}
+/**
+ * KeepRequest names limits to change. The others stay as they are.
+ */
+export interface KeepRequest {
+  keep_last?: number /* int */;
+  keep_days?: number /* int */;
+  delete_unwatched?: boolean; // whether those limits also delete videos nobody has watched
+}
+/**
+ * KeepPreview is what limits would delete.
+ */
+export interface KeepPreview {
+  size_bytes: number /* int64 */;
+  videos: DoomedVideo[]; // the newest first
+  /**
+   * UnclearCount is how many videos stay because neither dates nor the listing tell whether they are among
+   * the newest.
+   */
+  unclear_count: number /* int */;
+}
+/**
+ * DoomedVideo is one that a limit would delete.
+ */
+export interface DoomedVideo {
+  item_id: number /* int64 */;
+  title: string;
+  published_at?: string;
 }
 /**
  * Item is a video dlish knows, with its unfinished job if there is one.
@@ -336,6 +422,36 @@ export interface Item {
   added_at: string;
   files: File[];
   job?: Job;
+}
+/**
+ * DeletePreview says what deleting a video would do now, file by file. If no file goes, deleting is refused.
+ * If none stays either, none is where dlish put it, and POST /items/{id}/missing notes that.
+ */
+export interface DeletePreview {
+  goes: File[];
+  /**
+   * Stays are files that dlish did not write, or that have changed since.
+   */
+  stays: File[];
+  missing: File[];
+  /**
+   * IsUnsure is set if nobody noted whether dlish wrote those that go, as for videos from before it did.
+   */
+  is_unsure: boolean;
+}
+/**
+ * DeletedItem is what came of deleting a video. Its entry stays, so that it is not fetched again.
+ */
+export interface DeletedItem {
+  item: Item;
+  /**
+   * Left are files that stay, because dlish did not write them or they have changed since.
+   */
+  left: string[];
+  /**
+   * Problem is a sentence if files could not be deleted yet. dlish tries again by itself.
+   */
+  problem?: string;
 }
 /**
  * File is one file on disk, as an absolute path in the container.

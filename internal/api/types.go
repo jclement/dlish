@@ -22,6 +22,8 @@ type Error struct {
 	Class model.ErrorClass `json:"class,omitempty"`
 	// Detail is yt-dlp's own text, folded away in the interface.
 	Detail string `json:"detail,omitempty"`
+	// Keep is set if a change was refused because it would delete videos nobody agreed to: what it comes to now.
+	Keep *KeepPreview `json:"keep,omitempty"`
 }
 
 // Meta comes beside "data" in answers that have pages: {"data": [...], "meta": {...}}.
@@ -94,6 +96,19 @@ type PreviewRequest struct {
 	LibraryID int64 `json:"library_id"`
 	// Pick asks what a choice of videos from a listing would come to.
 	Pick *Pick `json:"pick,omitempty"`
+	// Skip is what a subscription would leave out. Leave it out for a download that happens once.
+	Skip *Skip `json:"skip,omitempty"`
+}
+
+// Skip is what a subscription leaves out. Zero values leave out nothing.
+type Skip struct {
+	Shorts      bool `json:"shorts"`
+	Replays     bool `json:"replays"` // of live streams
+	MembersOnly bool `json:"members_only"`
+	// Words are words or phrases in the title. Case does not matter, and only whole words count.
+	Words              []string `json:"words"`
+	ShorterThanSeconds int64    `json:"shorter_than_seconds"`
+	LongerThanSeconds  int64    `json:"longer_than_seconds"`
 }
 
 // Pick is a choice of videos from a listing.
@@ -108,11 +123,12 @@ type Pick struct {
 // PickCount is what a choice comes to, so that a button can say it.
 type PickCount struct {
 	New int `json:"new"` // to download
-	// IsLimit means it may be fewer, as some videos show their date only on their own page.
+	// IsLimit means it may be fewer, as some videos show their date or length only on their own page.
 	IsLimit bool `json:"is_limit"`
 	Have    int  `json:"have"`
 	Queued  int  `json:"queued"`
 	Removed int  `json:"removed"` // deleted or skipped before; they stay that way
+	Skipped int  `json:"skipped"` // left out by PreviewRequest.Skip
 }
 
 // Lookup is the answer. Exactly one of Media and Listing is set.
@@ -215,6 +231,7 @@ type AddShowRequest struct {
 	ProfileID int64  `json:"profile_id,omitempty"` // zero uses the library's
 	Subscribe bool   `json:"subscribe"`
 	Pick      Pick   `json:"pick"`
+	Skip      *Skip  `json:"skip,omitempty"` // only for a subscription
 }
 
 // AddedShow is what came of it.
@@ -225,25 +242,33 @@ type AddedShow struct {
 
 // Subscription is a channel or playlist dlish checks for new videos.
 type Subscription struct {
-	ID        int64        `json:"id"`
-	Title     string       `json:"title"`
-	Source    model.Source `json:"source"`
-	Site      string       `json:"site"`
-	URL       string       `json:"url"`
-	LibraryID int64        `json:"library_id"` // for new videos; zero if that library is gone
-	ProfileID int64        `json:"profile_id"` // zero uses the library's
-	Paused    bool         `json:"paused"`
-	Checking  bool         `json:"checking"` // now
-	CheckedAt *time.Time   `json:"checked_at,omitempty"`
-	NextCheck *time.Time   `json:"next_check_at,omitempty"`
+	ID              int64        `json:"id"`
+	Title           string       `json:"title"`
+	Source          model.Source `json:"source"`
+	Site            string       `json:"site"`
+	URL             string       `json:"url"`
+	LibraryID       int64        `json:"library_id"` // for new videos; zero if that library is gone
+	ProfileID       int64        `json:"profile_id"` // zero uses the library's
+	Paused          bool         `json:"paused"`
+	Skip            Skip         `json:"skip"`
+	KeepLast        int          `json:"keep_last"`        // keeps this many of its newest videos; zero keeps all
+	KeepDays        int          `json:"keep_days"`        // keeps videos for so long after they arrive; zero is for ever
+	DeleteUnwatched bool         `json:"delete_unwatched"` // whether those limits also delete videos nobody has watched
+	// UnclearCount is how many videos stay although there are more than KeepLast, as in KeepPreview.
+	UnclearCount int        `json:"unclear_count"`
+	Checking     bool       `json:"checking"` // now
+	CheckedAt    *time.Time `json:"checked_at,omitempty"`
+	NextCheck    *time.Time `json:"next_check_at,omitempty"`
 	// EveryHours is how often it is checked.
 	EveryHours int `json:"every_hours"`
 	// Problem is a sentence when the last check failed.
 	Problem      string `json:"problem,omitempty"`
 	ItemCount    int    `json:"item_count"`
 	WaitingCount int    `json:"waiting_count"`
-	// MembersCount is how many videos only paying members may watch. They are left alone.
+	// MembersCount is how many videos dlish tried and only paying members may watch. They are left alone.
 	MembersCount int `json:"members_count"`
+	// LeftOut is how many listed videos the settings leave out, by why.
+	LeftOut LeftOut `json:"left_out"`
 	// LoginSite is a site that wants a signed-in account before the rest is downloaded.
 	LoginSite string `json:"login_site,omitempty"`
 	NewCount  int    `json:"new_count"` // arrived in the last day
@@ -254,17 +279,55 @@ type Subscription struct {
 	Latest []Item `json:"latest"`
 }
 
+// LeftOut counts the videos that a subscription lists and does not download.
+type LeftOut struct {
+	// Members are left out only because they are for paying members. dlish looks again whether they still are.
+	Members int `json:"members"`
+	Skipped int `json:"skipped"` // of another kind that it skips
+	NoRoom  int `json:"no_room"` // older than all that it keeps
+}
+
 // ShowPlace is what GET /shows wants to know.
 type ShowPlace struct {
 	LibraryID int64  `json:"library_id"`
 	Key       string `json:"key"`
 }
 
-// SubscriptionChange is what can be changed about a subscription. Videos already filed stay put.
+// SubscriptionChange changes what it names about a subscription. Everything else stays as it is, whatever the
+// page that sends it was showing. Videos already filed stay put.
 type SubscriptionChange struct {
-	LibraryID int64 `json:"library_id"`
-	ProfileID int64 `json:"profile_id"`
-	Paused    bool  `json:"paused"`
+	LibraryID *int64 `json:"library_id,omitempty"`
+	ProfileID *int64 `json:"profile_id,omitempty"`
+	Paused    *bool  `json:"paused,omitempty"`
+	Skip      *Skip  `json:"skip,omitempty"`
+	// Keep changes the limits, which delete the videos beyond them.
+	Keep *KeepRequest `json:"keep,omitempty"`
+	// Agreed holds the videos of the KeepPreview that a person said yes to. If new limits, or going on after
+	// a pause, would delete another one, nothing changes, and the answer is an error with a fresh preview.
+	Agreed []int64 `json:"agreed,omitempty"`
+}
+
+// KeepRequest names limits to change. The others stay as they are.
+type KeepRequest struct {
+	KeepLast        *int  `json:"keep_last,omitempty"`
+	KeepDays        *int  `json:"keep_days,omitempty"`
+	DeleteUnwatched *bool `json:"delete_unwatched,omitempty"` // whether those limits also delete videos nobody has watched
+}
+
+// KeepPreview is what limits would delete.
+type KeepPreview struct {
+	SizeBytes int64         `json:"size_bytes"`
+	Videos    []DoomedVideo `json:"videos"` // the newest first
+	// UnclearCount is how many videos stay because neither dates nor the listing tell whether they are among
+	// the newest.
+	UnclearCount int `json:"unclear_count"`
+}
+
+// DoomedVideo is one that a limit would delete.
+type DoomedVideo struct {
+	ItemID      int64      `json:"item_id"`
+	Title       string     `json:"title"`
+	PublishedAt *time.Time `json:"published_at,omitempty"`
 }
 
 // ---- Items and jobs ----
@@ -279,6 +342,26 @@ type Item struct {
 	AddedAt     time.Time       `json:"added_at"`
 	Files       []File          `json:"files"`
 	Job         *Job            `json:"job,omitempty"`
+}
+
+// DeletePreview says what deleting a video would do now, file by file. If no file goes, deleting is refused.
+// If none stays either, none is where dlish put it, and POST /items/{id}/missing notes that.
+type DeletePreview struct {
+	Goes []File `json:"goes"`
+	// Stays are files that dlish did not write, or that have changed since.
+	Stays   []File `json:"stays"`
+	Missing []File `json:"missing"`
+	// IsUnsure is set if nobody noted whether dlish wrote those that go, as for videos from before it did.
+	IsUnsure bool `json:"is_unsure"`
+}
+
+// DeletedItem is what came of deleting a video. Its entry stays, so that it is not fetched again.
+type DeletedItem struct {
+	Item Item `json:"item"`
+	// Left are files that stay, because dlish did not write them or they have changed since.
+	Left []string `json:"left"`
+	// Problem is a sentence if files could not be deleted yet. dlish tries again by itself.
+	Problem string `json:"problem,omitempty"`
 }
 
 // File is one file on disk, as an absolute path in the container.

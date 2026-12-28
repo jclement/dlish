@@ -9,10 +9,14 @@ import type {
   AddShowRequest,
   Cookies,
   Credentials,
+  DeletedItem,
+  DeletePreview,
   Event,
   Hold,
   Item,
   Job,
+  KeepPreview,
+  KeepRequest,
   Library,
   Listing,
   ListingEntry,
@@ -25,6 +29,7 @@ import type {
   Rule,
   RuleOrder,
   Settings,
+  Skip,
   Status,
   Subscription,
   SubscriptionChange,
@@ -68,7 +73,7 @@ class Failure extends Error {
     readonly status: number,
     readonly code: string,
     message: string,
-    readonly extra: { class?: string; detail?: string } = {},
+    readonly extra: { class?: string; detail?: string; keep?: KeepPreview } = {},
   ) {
     super(message);
   }
@@ -90,6 +95,14 @@ const LOOKUP_WORDS: Record<string, [string, string]> = {
 
 const MINUTE = 60_000;
 const HELD_UNTIL_SIGN_IN = 57;
+const NO_SKIP: Skip = {
+  shorts: false,
+  replays: false,
+  members_only: false,
+  words: [],
+  shorter_than_seconds: 0,
+  longer_than_seconds: 0,
+};
 
 const jobPlace = (site: string) => ({ site, behind: false, noted: false });
 const ENTRIES_SHOWN = 20;
@@ -196,7 +209,10 @@ export class World {
     if (isAway)
       this.status.ytdlp.problem =
         "The newest version could not download a test video, so dlish went back to the one before it.";
-    this.follow("Otter & Bean", 1, {});
+    this.follow("Otter & Bean", 1, {
+      skip: { ...NO_SKIP, shorts: true, members_only: true },
+      left_out: { members: 2, skipped: 14, no_room: 0 },
+    });
     this.follow("Kettle Physics", 1, { problem: "The site had a problem or could not be reached." });
     this.follow("Gravel Almanac", 5, { paused: true });
     for (const failure of FAILURES.slice(isAway ? 1 : 0, 2))
@@ -466,6 +482,12 @@ export class World {
       checked_at: new Date(this.now() - 20 * MINUTE).toISOString(),
       every_hours: 1,
       members_count: 0,
+      left_out: { members: 0, skipped: 0, no_room: 0 },
+      skip: NO_SKIP,
+      keep_last: 0,
+      keep_days: 0,
+      delete_unwatched: false,
+      unclear_count: 0,
       ...rest,
     };
     this.shows.push(show);
@@ -508,7 +530,11 @@ export class World {
     };
   }
 
-  private picked(listing: Listing, pick: Pick): { wanted: ListingEntry[]; counts: PickCount } {
+  private picked(
+    listing: Listing,
+    pick: Pick,
+    skip = NO_SKIP,
+  ): { wanted: ListingEntry[]; counts: PickCount } {
     const chosen = {
       all: listing.entries,
       newest: listing.entries.slice(0, pick.newest),
@@ -517,7 +543,12 @@ export class World {
       none: [],
     }[pick.what];
     if (!chosen) throw invalid("Choose which videos to download.");
-    const those = (known?: string) => chosen.filter((entry) => entry.known === known);
+    const isSkipped = ({ title, duration_seconds: length }: ListingEntry) =>
+      skip.words.some((word) => title.toLowerCase().includes(word.toLowerCase())) ||
+      length < skip.shorter_than_seconds ||
+      (skip.longer_than_seconds > 0 && length > skip.longer_than_seconds);
+    const kept = chosen.filter((entry) => !isSkipped(entry));
+    const those = (known?: string) => kept.filter((entry) => entry.known === known);
     return {
       wanted: those(),
       counts: {
@@ -526,6 +557,7 @@ export class World {
         have: those("have").length,
         queued: those("queued").length,
         removed: those("removed").length,
+        skipped: chosen.length - kept.length,
       },
     };
   }
@@ -534,7 +566,7 @@ export class World {
     const found = this.lookups.get(request.lookup_id) ?? fail(notFound("lookup"));
     const listing = this.listed(found);
     const { decision } = this.answer("", found, request.library_id);
-    const { wanted, counts } = this.picked(listing, request.pick);
+    const { wanted, counts } = this.picked(listing, request.pick, request.skip);
     for (const entry of wanted) {
       const key = new URL(entry.url).searchParams.get("v")?.replace("MOCK-", "") ?? "";
       const item = this.put(
@@ -550,6 +582,7 @@ export class World {
           source: listing.source,
           url: listing.url,
           profile_id: request.profile_id ?? 0,
+          skip: request.skip ?? NO_SKIP,
           checked_at: new Date(this.now()).toISOString(),
           every_hours: listing.source === "channel" ? 1 : 6,
         })
@@ -566,13 +599,103 @@ export class World {
       this.shows = this.shows.filter((other) => other !== show);
       return { data: null };
     }
-    if (method === "PUT") Object.assign(show, (await request.json()) as SubscriptionChange);
+    if (request.url.endsWith("/keep-preview"))
+      return { data: this.keepPreview(show, (await request.json()) as KeepRequest) };
+    if (method === "PUT") {
+      const { keep, agreed = [], ...change } = (await request.json()) as SubscriptionChange;
+      const next = { ...show, ...change, ...keep };
+      if (keep || (show.paused && !next.paused)) {
+        const comes = this.keepPreview(show, next);
+        if (comes.videos.some((video) => !agreed.includes(video.item_id)))
+          throw new Failure(409, "CONFLICT", "This would delete videos that you have not agreed to.", {
+            keep: comes,
+          });
+        if (!next.paused) for (const item of this.beyond(show, next)) this.bury(item);
+      }
+      Object.assign(show, next, { unclear_count: this.keepPreview(show, next).unclear_count });
+    }
     if (method === "POST") {
       show.checked_at = new Date(this.now()).toISOString();
       delete show.problem;
     }
     if (method !== "GET") this.send({ type: "subscriptions" });
     return { data: this.subscription(show, 20) };
+  }
+
+  /** Its videos beyond the newest few. Ages do not matter here. */
+  private beyond(show: Show, { keep_last: last, delete_unwatched: all }: KeepRequest): Item[] {
+    const have = this.have(show);
+    return last && !this.isUnordered
+      ? have.slice(last).filter((item) => all || this.watching.isWatched(item))
+      : [];
+  }
+
+  private have(show: Show): Item[] {
+    return this.subscription(show, Number.POSITIVE_INFINITY).latest.filter((item) => item.state === "have");
+  }
+
+  /** Tests say here that nothing tells which videos are the newest. */
+  isUnordered = false;
+
+  private keepPreview(show: Show, change: KeepRequest): KeepPreview {
+    const wanted = { ...show, ...change };
+    const items = this.beyond(show, wanted);
+    const have = this.have(show).length;
+    return {
+      size_bytes: items.reduce((sum, item) => sum + item.media.size_bytes, 0),
+      videos: items.map(({ id, media }) => ({
+        item_id: id,
+        title: media.title,
+        published_at: media.published_at,
+      })),
+      unclear_count: this.isUnordered && wanted.keep_last && have > wanted.keep_last ? have : 0,
+    };
+  }
+
+  private bury(item: Item) {
+    item.state = "deleted";
+    item.files = [];
+    this.watching.forget(item);
+    this.send({ type: "item", item });
+  }
+
+  /** Tests put files here that someone changed or moved, by their path. */
+  readonly changed = new Set<string>();
+  readonly moved = new Set<string>();
+  /** Tests say here that files cannot be deleted. */
+  isStuck = false;
+
+  private deletePreview(id: number): DeletePreview {
+    const files = (this.items.get(id) ?? fail(notFound("video"))).files;
+    const isThere = files.filter((file) => !this.moved.has(file.path));
+    return {
+      goes: isThere.filter((file) => !this.changed.has(file.path)),
+      stays: isThere.filter((file) => this.changed.has(file.path)),
+      missing: files.filter((file) => this.moved.has(file.path)),
+      is_unsure: false,
+    };
+  }
+
+  private takeOff(id: number): Item {
+    const { goes, stays } = this.deletePreview(id);
+    const item = this.items.get(id) ?? fail(notFound("video"));
+    if (goes.length + stays.length)
+      throw new Failure(409, "CONFLICT", "Some of this video's files are there after all, so it stays.");
+    item.state = "missing";
+    this.watching.forget(item);
+    this.send({ type: "item", item });
+    return item;
+  }
+
+  private remove(id: number): DeletedItem {
+    const item = this.items.get(id) ?? fail(notFound("video"));
+    const problem = this.problemOf(item);
+    if (problem) throw new Failure(409, "CONFLICT", `${problem} Nothing was deleted.`);
+    const { files } = item;
+    this.bury(item);
+    if (!this.isStuck) return { item, left: [] };
+    item.files = files;
+    return { item, left: [], problem: "Permission denied. dlish tries again by itself." };
   }
 
   // ---- HTTP ----
@@ -637,6 +760,12 @@ export class World {
         return { data: this.add(await body()) };
       case "GET /items/#":
         return { data: this.items.get(id) ?? fail(notFound("video")) };
+      case "GET /items/#/delete-preview":
+        return { data: this.deletePreview(id) };
+      case "POST /items/#/missing":
+        return { data: this.takeOff(id) };
+      case "DELETE /items/#":
+        return { data: this.remove(id) };
       case "POST /jobs/#/retry":
       case "POST /jobs/#/cancel":
         return { data: this.changeJob(id, path.endsWith("retry")) };
@@ -652,10 +781,13 @@ export class World {
       }
       case "POST /lookup/#/preview": {
         const found = this.lookups.get(segment) ?? fail(notFound("lookup"));
-        const { library_id: wanted, pick } = await body<PreviewRequest>();
+        const { library_id: wanted, pick, skip } = await body<PreviewRequest>();
         const answer = this.answer(segment, found, wanted);
         return {
-          data: { ...answer, ...(pick ? { picked: this.picked(this.listed(found), pick).counts } : {}) },
+          data: {
+            ...answer,
+            ...(pick ? { picked: this.picked(this.listed(found), pick, skip).counts } : {}),
+          },
         };
       }
       case "GET /watch":
@@ -693,6 +825,7 @@ export class World {
       case "PUT /subscriptions/#":
       case "DELETE /subscriptions/#":
       case "POST /subscriptions/#/check":
+      case "POST /subscriptions/#/keep-preview":
         return this.changeShow(method, id, request);
       case "GET /cookies":
         return { data: this.cookies };

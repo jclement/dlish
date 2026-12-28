@@ -5,9 +5,13 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jclement/dlish/internal/model"
 	"github.com/jclement/dlish/internal/queue"
@@ -17,7 +21,15 @@ import (
 const (
 	latestInList = 2
 	latestShown  = 20
+
+	mostWords    = 50 // to skip
+	longestWord  = 100
+	mostKept     = 100_000
+	mostKeptDays = 36_500
 )
+
+// longest is the most seconds that fit a time.Duration.
+const longest = int64(1<<63-1) / int64(time.Second)
 
 // ---- A listing ----
 
@@ -100,6 +112,35 @@ func readPick(asked Pick) (queue.Pick, error) {
 	return pick, nil
 }
 
+func readSkip(asked *Skip) (model.Skip, error) {
+	if asked == nil {
+		return model.Skip{}, nil
+	}
+	skip := model.Skip{Shorts: asked.Shorts, Replays: asked.Replays, MembersOnly: asked.MembersOnly,
+		ShorterThan: time.Duration(asked.ShorterThanSeconds) * time.Second, LongerThan: time.Duration(asked.LongerThanSeconds) * time.Second}
+	if asked.ShorterThanSeconds < 0 || asked.LongerThanSeconds < 0 || asked.ShorterThanSeconds > longest || asked.LongerThanSeconds > longest {
+		return skip, invalid("Write a length to skip in whole minutes, or leave it empty.")
+	}
+	if skip.LongerThan > 0 && skip.LongerThan < skip.ShorterThan {
+		return skip, invalid("Those two lengths skip every video. Make the longer one longer, or empty one of them.")
+	}
+	for _, word := range asked.Words {
+		if word = strings.TrimSpace(word); word == "" {
+			continue
+		}
+		if utf8.RuneCountInString(word) > longestWord || len(skip.Words) == mostWords {
+			return skip, invalid(fmt.Sprintf("Use at most %d words or phrases to skip, each up to %d letters long.", mostWords, longestWord))
+		}
+		skip.Words = append(skip.Words, word)
+	}
+	return skip, nil
+}
+
+func showSkip(skip model.Skip) Skip {
+	return Skip{Shorts: skip.Shorts, Replays: skip.Replays, MembersOnly: skip.MembersOnly, Words: append([]string{}, skip.Words...),
+		ShorterThanSeconds: int64(skip.ShorterThan.Seconds()), LongerThanSeconds: int64(skip.LongerThan.Seconds())}
+}
+
 // ---- Adding ----
 
 func (s *Server) postShow(_ http.ResponseWriter, r *http.Request) (any, error) {
@@ -118,6 +159,10 @@ func (s *Server) postShow(_ http.ResponseWriter, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	skip, err := readSkip(wanted.Skip)
+	if err != nil {
+		return nil, err
+	}
 	decision, _, err := s.decide(r.Context(), found.probe, wanted.LibraryID)
 	if err != nil {
 		return nil, err
@@ -126,7 +171,7 @@ func (s *Server) postShow(_ http.ResponseWriter, r *http.Request) (any, error) {
 		return nil, err
 	}
 	show, tally, err := s.Queue.AddShow(r.Context(), queue.NewShow{Listing: *found.probe.Listing, Pick: pick, ProfileID: wanted.ProfileID,
-		Route: store.Route{LibraryID: decision.LibraryID, RuleID: decision.RuleID, Reason: decision.Text}, Subscribe: wanted.Subscribe})
+		Route: store.Route{LibraryID: decision.LibraryID, RuleID: decision.RuleID, Reason: decision.Text}, Subscribe: wanted.Subscribe, Skip: skip})
 	if err != nil {
 		return nil, err
 	}
@@ -165,9 +210,16 @@ func (s *Server) showSubscriptions(ctx context.Context, shows []store.Show, late
 		total := totals[show.ID]
 		shown[i] = Subscription{
 			ID: show.ID, Title: show.Listing.Title, Source: show.Listing.Source, Site: show.Listing.Site, URL: show.Listing.URL,
-			LibraryID: show.LibraryID, ProfileID: show.ProfileID, Paused: show.Paused, Checking: s.Queue.IsChecking(show.ID),
+			LibraryID: show.LibraryID, ProfileID: show.ProfileID, Paused: show.Paused,
+			Skip: showSkip(show.Skip), KeepLast: show.Keep.Last, KeepDays: show.Keep.Days, DeleteUnwatched: show.Keep.Unwatched, Checking: s.Queue.IsChecking(show.ID),
 			EveryHours: int(queue.CheckEvery(show.Listing).Hours()), Problem: show.Problem, ItemCount: total.Items,
+			LeftOut:      LeftOut{Members: total.LeftOut[store.LeftOutMembers], Skipped: total.LeftOut[store.LeftOutSkipped], NoRoom: total.LeftOut[store.LeftOutNoRoom]},
 			MembersCount: total.MembersOnly, LoginSite: show.LoginSite, WaitingCount: total.Waiting, NewCount: total.Recent, SizeBytes: total.Bytes,
+		}
+		if show.Keep.Last > 0 {
+			if _, shown[i].UnclearCount, err = s.Store.ListSpare(ctx, show, nil); err != nil {
+				return nil, err
+			}
 		}
 		if place, isFiled := places[show.ID]; isFiled {
 			shown[i].Watch = &ShowPlace{LibraryID: place.LibraryID, Key: place.SeriesKey}
@@ -218,22 +270,126 @@ func (s *Server) subscribed(ctx context.Context, id int64) (store.Show, error) {
 }
 
 func (s *Server) putSubscription(_ http.ResponseWriter, r *http.Request) (any, error) {
+	// All of the body comes first: it may take its time, and the subscription may change meanwhile.
+	wanted, err := decode[SubscriptionChange](r)
+	if err != nil {
+		return nil, err
+	}
 	return s.changeSubscription(r, func(ctx context.Context, show store.Show) error {
-		wanted, err := decode[SubscriptionChange](r)
-		if err != nil {
+		if err := s.checkChange(ctx, wanted); err != nil {
 			return err
 		}
-		if _, err := s.Store.GetLibrary(ctx, wanted.LibraryID); errors.Is(err, store.ErrNotFound) {
+		next := show
+		if err := wanted.apply(&next); err != nil {
+			return err
+		}
+		mayDelete := next.Keep != show.Keep || show.Paused && !next.Paused
+		if mayDelete {
+			if err := s.checkAgreed(ctx, next, wanted.Agreed); err != nil {
+				return err
+			}
+		}
+		return s.Store.ChangeSubscription(ctx, show.ID, func(now *store.Show) error {
+			if mayDelete && (now.Keep != show.Keep || now.Paused != show.Paused) {
+				return conflict("Someone else has just changed this subscription. Nothing was changed. Look at it and try again.")
+			}
+			return wanted.apply(now)
+		})
+	})
+}
+
+// checkChange checks what a change refers to.
+func (s *Server) checkChange(ctx context.Context, wanted SubscriptionChange) error {
+	if wanted.LibraryID != nil {
+		if _, err := s.Store.GetLibrary(ctx, *wanted.LibraryID); errors.Is(err, store.ErrNotFound) {
 			return invalid("That library does not exist any more. Choose another one.")
 		} else if err != nil {
 			return err
 		}
-		if err := s.checkProfile(ctx, wanted.ProfileID); err != nil {
+	}
+	if wanted.ProfileID != nil {
+		return s.checkProfile(ctx, *wanted.ProfileID)
+	}
+	return nil
+}
+
+// apply puts what is named into show.
+func (c SubscriptionChange) apply(show *store.Show) (err error) {
+	set(&show.LibraryID, c.LibraryID)
+	set(&show.ProfileID, c.ProfileID)
+	set(&show.Paused, c.Paused)
+	if c.Skip != nil {
+		if show.Skip, err = readSkip(c.Skip); err != nil {
 			return err
 		}
-		show.LibraryID, show.ProfileID, show.Paused = wanted.LibraryID, wanted.ProfileID, wanted.Paused
-		return s.Store.SaveSubscription(ctx, show)
-	})
+	}
+	if c.Keep != nil {
+		return c.Keep.apply(&show.Keep)
+	}
+	return nil
+}
+
+func (k KeepRequest) apply(keep *store.Keep) error {
+	set(&keep.Last, k.KeepLast)
+	set(&keep.Days, k.KeepDays)
+	set(&keep.Unwatched, k.DeleteUnwatched)
+	if keep.Last < 0 || keep.Last > mostKept || keep.Days < 0 || keep.Days > mostKeptDays {
+		return invalid("Keep at least 1 video or 1 day, or keep everything.")
+	}
+	return nil
+}
+
+func set[T any](field *T, value *T) {
+	if value != nil {
+		*field = *value
+	}
+}
+
+// checkAgreed refuses limits that would delete a video nobody agreed to.
+func (s *Server) checkAgreed(ctx context.Context, show store.Show, agreed []int64) error {
+	comes, err := s.previewKeep(ctx, show)
+	if err != nil {
+		return err
+	}
+	for _, video := range comes.Videos {
+		if !slices.Contains(agreed, video.ItemID) {
+			return &failure{http.StatusConflict, Error{Code: codeConflict, Keep: &comes,
+				Message: "This would delete videos that you have not agreed to. Nothing was changed. Look at the list and choose."}}
+		}
+	}
+	return nil
+}
+
+func (s *Server) previewKeep(ctx context.Context, show store.Show) (KeepPreview, error) {
+	excess, unclear, err := s.Queue.Excess(ctx, show)
+	comes := KeepPreview{Videos: make([]DoomedVideo, len(excess)), UnclearCount: unclear}
+	for i, one := range excess {
+		comes.SizeBytes += one.Bytes
+		comes.Videos[i] = DoomedVideo{ItemID: one.ItemID, Title: one.Title}
+		if !one.PublishedAt.IsZero() {
+			comes.Videos[i].PublishedAt = &one.PublishedAt
+		}
+	}
+	return comes, err
+}
+
+func (s *Server) postKeepPreview(_ http.ResponseWriter, r *http.Request) (any, error) {
+	wanted, err := decode[KeepRequest](r)
+	if err != nil {
+		return nil, err
+	}
+	id, err := pathID(r)
+	if err != nil {
+		return nil, err
+	}
+	show, err := s.subscribed(r.Context(), id)
+	if err != nil {
+		return nil, err
+	}
+	if err := wanted.apply(&show.Keep); err != nil {
+		return nil, err
+	}
+	return s.previewKeep(r.Context(), show)
 }
 
 func (s *Server) postCheck(_ http.ResponseWriter, r *http.Request) (any, error) {
@@ -254,7 +410,9 @@ func (s *Server) changeSubscription(r *http.Request, change func(context.Context
 		return nil, err
 	}
 	s.Queue.Changes.Shows()
+	s.Queue.Changes.Setup()
 	s.Queue.WakeChecks()
+	s.Queue.Tidy()
 	return s.subscription(r.Context(), id)
 }
 
@@ -270,6 +428,7 @@ func (s *Server) deleteSubscription(_ http.ResponseWriter, r *http.Request) (any
 		return nil, err
 	}
 	s.Queue.Changes.Shows()
+	s.Queue.Changes.Setup()
 	return nil, nil
 }
 

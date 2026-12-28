@@ -44,12 +44,15 @@ type Item struct {
 	Detailed bool
 	// NotBefore leaves the video out if it turns out to be older. Usually zero.
 	NotBefore time.Time
+	// Asked is set if a person asked for this very video, or for a list of videos once. No subscription
+	// then leaves it out or deletes it.
+	Asked     bool
 	CreatedAt time.Time
 	UpdatedAt time.Time
 }
 
 const itemColumns = `id, media_json, state, library_id, rule_id, route_reason, series_key, season, episode, show_id, detailed,
-	not_before, created_at, updated_at`
+	not_before, asked, created_at, updated_at`
 
 func scanItem(row scanner) (Item, error) {
 	var item Item
@@ -57,7 +60,7 @@ func scanItem(row scanner) (Item, error) {
 	var library, rule, season, episode, show, notBefore, created, updated sql.NullInt64
 	var series sql.NullString
 	if err := row.Scan(&item.ID, &media, &item.State, &library, &rule, &item.Route.Reason, &series, &season, &episode,
-		&show, &item.Detailed, &notBefore, &created, &updated); err != nil {
+		&show, &item.Detailed, &notBefore, &item.Asked, &created, &updated); err != nil {
 		return item, translate(err)
 	}
 	item.Route.LibraryID, item.Route.RuleID = library.Int64, rule.Int64
@@ -67,7 +70,7 @@ func scanItem(row scanner) (Item, error) {
 	return item, json.Unmarshal([]byte(media), &item.Media)
 }
 
-// AddItem records a video as wanted. If it is already known, in any state, the existing item comes
+// AddItem records a video a person asked for as wanted. If it is already known, in any state, the existing item comes
 // back unchanged and created is false: a deleted video stays deleted.
 func (s *Store) AddItem(ctx context.Context, media model.Media, route Route) (item Item, created bool, err error) {
 	if media.Extractor == "" || media.ID == "" {
@@ -80,8 +83,8 @@ func (s *Store) AddItem(ctx context.Context, media model.Media, route Route) (it
 	err = s.inTx(ctx, func(tx *sql.Tx) error {
 		now := s.now().UnixMilli()
 		result, err := tx.ExecContext(ctx, `INSERT INTO item
-			(extractor, video_id, title, channel, published_at, live_status, media_json, state, library_id, rule_id, route_reason, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, 'wanted', ?, ?, ?, ?, ?) ON CONFLICT (extractor, video_id) DO NOTHING`,
+			(extractor, video_id, title, channel, published_at, live_status, media_json, state, library_id, rule_id, route_reason, asked, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, 'wanted', ?, ?, ?, 1, ?, ?) ON CONFLICT (extractor, video_id) DO NOTHING`,
 			media.Extractor, media.ID, media.Title, media.Channel, millis(media.PublishedAt), media.LiveStatus, encoded,
 			nullID(route.LibraryID), nullID(route.RuleID), route.Reason, now, now)
 		if err != nil {
@@ -217,7 +220,7 @@ func (s *Store) UpdateItemMedia(ctx context.Context, id int64, media model.Media
 // person asked: it is the one way back from deleted, ignored or missing.
 func (s *Store) WantItem(ctx context.Context, id int64, route Route) error {
 	err := s.changeItem(ctx, id, func(tx *sql.Tx, _ Item) error {
-		return execOne(ctx, tx, `UPDATE item SET state = 'wanted', library_id = ?, rule_id = ?, route_reason = ?, not_before = NULL, updated_at = ? WHERE id = ?`,
+		return execOne(ctx, tx, `UPDATE item SET state = 'wanted', library_id = ?, rule_id = ?, route_reason = ?, not_before = NULL, asked = 1, updated_at = ? WHERE id = ?`,
 			nullID(route.LibraryID), nullID(route.RuleID), route.Reason, s.now().UnixMilli(), id)
 	})
 	if err != nil {
@@ -226,25 +229,16 @@ func (s *Store) WantItem(ctx context.Context, id int64, route Route) error {
 	return nil
 }
 
-// DeleteItem turns an item into a tombstone and forgets its files. It deletes nothing on disk.
-func (s *Store) DeleteItem(ctx context.Context, id int64) error {
-	return s.buryItem(ctx, id, model.ItemDeleted)
-}
-
-// IgnoreItem marks a video as never wanted, such as one a filter skipped.
+// IgnoreItem marks a video as never wanted, and forgets its files. Nothing on disk changes.
 func (s *Store) IgnoreItem(ctx context.Context, id int64) error {
-	return s.buryItem(ctx, id, model.ItemIgnored)
-}
-
-func (s *Store) buryItem(ctx context.Context, id int64, state model.ItemState) error {
 	err := s.changeItem(ctx, id, func(tx *sql.Tx, _ Item) error {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM file WHERE item_id = ?", id); err != nil {
 			return err
 		}
-		return execOne(ctx, tx, "UPDATE item SET state = ?, updated_at = ? WHERE id = ?", state, s.now().UnixMilli(), id)
+		return execOne(ctx, tx, "UPDATE item SET state = 'ignored', updated_at = ? WHERE id = ?", s.now().UnixMilli(), id)
 	})
 	if err != nil {
-		return fmt.Errorf("marking item %d %s: %w", id, state, err)
+		return fmt.Errorf("ignoring item %d: %w", id, err)
 	}
 	return nil
 }
@@ -487,7 +481,18 @@ type File struct {
 	Kind      string // filing.FileKind
 	Size      int64
 	ProfileID int64 // the quality it was downloaded with; zero if unknown
+	// Found is set if it was there before dlish came to file it, so that dlish never deletes it.
+	Found bool
+	// IsUnsure is set if nobody noted that, as for files from before dlish did. They count as dlish's, but
+	// only a person deletes them.
+	IsUnsure bool
+	// ModifiedAt is when it was last changed, by the disk's own account after filing. Zero if unknown.
+	ModifiedAt time.Time
 }
+
+// sameTime is how far apart two times of one unchanged file can be. FAT and some network shares keep
+// only every second one.
+const sameTime = 2 * time.Second
 
 // ListFiles returns an item's files by path.
 func (s *Store) ListFiles(ctx context.Context, itemID int64) ([]File, error) {
@@ -499,18 +504,27 @@ func (s *Store) ListFiles(ctx context.Context, itemID int64) ([]File, error) {
 }
 
 func listFiles(ctx context.Context, q querier, itemID int64) ([]File, error) {
-	rows, err := q.QueryContext(ctx, "SELECT library_id, rel_path, kind, size, profile_id FROM file WHERE item_id = ? ORDER BY rel_path", itemID)
+	rows, err := q.QueryContext(ctx, "SELECT library_id, rel_path, kind, size, profile_id, found = 1, found = 2, modified_at FROM file WHERE item_id = ? ORDER BY rel_path", itemID)
 	return collect(rows, err, func(row scanner) (file File, err error) {
-		var profile sql.NullInt64
-		err = row.Scan(&file.LibraryID, &file.Path, &file.Kind, &file.Size, &profile)
-		file.ProfileID = profile.Int64
+		var profile, modified sql.NullInt64
+		err = row.Scan(&file.LibraryID, &file.Path, &file.Kind, &file.Size, &profile, &file.Found, &file.IsUnsure, &modified)
+		file.ProfileID, file.ModifiedAt = profile.Int64, fromMillis(modified)
 		return file, err
 	})
 }
 
 // replaceFiles records an item's files in place of any earlier ones. A path that belongs to
 // another item is an error: two items must never own one file.
+//
+// A file found in place that this item's own earlier download put there still counts as dlish's.
 func replaceFiles(ctx context.Context, tx *sql.Tx, itemID int64, files []File) error {
+	for i, file := range files {
+		if err := tx.QueryRowContext(ctx, `SELECT ? AND NOT EXISTS (SELECT 1 FROM file
+			WHERE item_id = ? AND library_id = ? AND rel_path = ? AND size = ? AND found = 0 AND ABS(modified_at - ?) <= ?)`,
+			file.Found, itemID, file.LibraryID, file.Path, file.Size, millis(file.ModifiedAt), sameTime.Milliseconds()).Scan(&files[i].Found); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM file WHERE item_id = ?", itemID); err != nil {
 		return err
 	}
@@ -518,8 +532,8 @@ func replaceFiles(ctx context.Context, tx *sql.Tx, itemID int64, files []File) e
 		if err := takePath(ctx, tx, itemID, file); err != nil {
 			return fmt.Errorf("taking over %s: %w", file.Path, err)
 		}
-		if _, err := insert(ctx, tx, "INSERT INTO file (item_id, library_id, rel_path, kind, size, profile_id) VALUES (?, ?, ?, ?, ?, ?)",
-			itemID, file.LibraryID, file.Path, file.Kind, file.Size, nullID(file.ProfileID)); err != nil {
+		if _, err := insert(ctx, tx, "INSERT INTO file (item_id, library_id, rel_path, kind, size, profile_id, found, modified_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+			itemID, file.LibraryID, file.Path, file.Kind, file.Size, nullID(file.ProfileID), file.Found, millis(file.ModifiedAt)); err != nil {
 			return fmt.Errorf("recording %s: %w", file.Path, err)
 		}
 	}

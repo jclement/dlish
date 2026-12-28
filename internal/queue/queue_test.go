@@ -3,6 +3,7 @@ package queue
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -179,7 +180,14 @@ func (w *world) job(item store.Item) store.Job {
 func (w *world) untilJob(item store.Item, state model.JobState) store.Job {
 	w.t.Helper()
 	w.until("the job to be "+string(state), func() bool { return w.job(item).State == state })
-	return w.job(item)
+	job := w.job(item)
+	if state == model.JobDone { // its folder goes just after that
+		w.until("the job's folder to go", func() bool {
+			left, err := filepath.Glob(filepath.Join(w.library.Path, ".dlish", fmt.Sprintf("%d-*", job.ID)))
+			return err == nil && len(left) == 0
+		})
+	}
+	return job
 }
 
 // tree lists the files in the library, without its marker.
@@ -498,10 +506,6 @@ func TestVideoAlreadyOnDisk(t *testing.T) {
 	if job := w.untilJob(second, model.JobDone); job.ErrorClass != "" {
 		t.Errorf("job: %+v", job)
 	}
-	// Staging goes a moment after the job is done.
-	w.until("staging to be cleared", func() bool {
-		return !slices.ContainsFunc(w.tree(), func(name string) bool { return strings.HasPrefix(name, ".dlish/") })
-	})
 	w.wantFiled(second)
 	if after := w.tree(); !slices.Equal(before, after) {
 		t.Errorf("the library changed from %q to %q", before, after)

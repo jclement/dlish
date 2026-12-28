@@ -70,6 +70,9 @@ type Media struct {
 	StartsAt    time.Time // scheduled start of an upcoming stream; zero otherwise
 	Thumbnail   string
 	SizeBytes   int64 // estimate; zero when unknown
+	IsShort     bool  // one of YouTube's Shorts
+	// IsMembersOnly is set for a video only paying members may watch, whether or not dlish may.
+	IsMembersOnly bool
 	// AudioExt is the file type an audio-only download would have, such as "opus". Empty when unknown.
 	AudioExt string
 }
@@ -85,7 +88,9 @@ type Listing struct {
 	ChannelID string
 	Source    Source // SourceChannel or SourcePlaylist
 	Thumbnail string
-	Entries   []ListingEntry
+	// Poster and Fanart are a channel's own pictures. Empty when the site gives none.
+	Poster, Fanart string
+	Entries        []ListingEntry
 }
 
 // ListingEntry is one row of a flat listing. Sites often omit everything but ID, URL and Title.
@@ -103,6 +108,10 @@ type ListingEntry struct {
 	// Season, Episode and IsSpecial are as in Media.
 	Season, Episode int
 	IsSpecial       bool
+	// IsShort, LiveStatus and IsMembersOnly are as in Media. A listing often does not say.
+	IsShort       bool
+	LiveStatus    LiveStatus
+	IsMembersOnly bool
 	// Tab tells apart the lists a channel is made of, such as its videos and its streams.
 	Tab int
 }

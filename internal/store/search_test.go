@@ -191,6 +191,69 @@ func deleteItem(t *testing.T, s *Store, id int64) {
 	}
 }
 
+// indexed counts the rows about a video in all parts of the index.
+func indexed(t *testing.T, s *Store, id int64) (rows int) {
+	t.Helper()
+	must(t, s.db.QueryRow(`SELECT (SELECT COUNT(*) FROM video_search WHERE rowid = ?1) + (SELECT COUNT(*) FROM word_search WHERE rowid = -?1)
+		+ (SELECT COUNT(*) FROM passage WHERE item_id = ?1) + (SELECT COUNT(*) FROM passages_read WHERE item_id = ?1)`, id).Scan(&rows))
+	return rows
+}
+
+func TestDeletedVideosLeaveTheSearch(t *testing.T) {
+	for name, remove := range map[string]func(t *testing.T, s *Store, show Show, id int64){
+		"deleted by a person": func(t *testing.T, s *Store, _ Show, id int64) { must(t, s.DeleteItem(t.Context(), id)) },
+		"expired": func(t *testing.T, s *Store, show Show, id int64) {
+			if gone := expire(t, s, show.ID, nil, true); !slices.Equal(gone, []int64{id}) {
+				t.Fatalf("expired %v, want %d", gone, id)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, _ := openTest(t)
+			ctx := t.Context()
+			show, all := keeping(t, s, Keep{Last: 4, Unwatched: true})
+			id := all[4] // the oldest
+			rename(t, s, id, "Zeppelins", "Films", "")
+			passage := says(SubtitlePassage, "look at that dirigible")
+			read(t, s, id, passage)
+			files, err := s.ListFiles(ctx, id)
+			must(t, err)
+			finds := func(want bool, words ...string) {
+				t.Helper()
+				for _, typed := range words {
+					if _, got := search(t, s, typed); slices.Contains(got, id) != want {
+						t.Errorf("%q finds %v; want %d: %t", typed, got, id, want)
+					}
+				}
+			}
+			finds(true, "zeppelins", "zeppeli", "dirigible", "dirigib")
+
+			remove(t, s, show, id)
+			finds(false, "zeppelins", "zeppeli", "dirigible", "dirigib")
+			// It was being read when it was deleted, and its files are still on record.
+			must(t, s.SavePassages(ctx, id, files, []Passage{passage}, true))
+			rename(t, s, id, "Zeppelins again", "Films", "")
+			if rows := indexed(t, s, id); rows != 0 {
+				t.Errorf("%d rows about it are left", rows)
+			}
+
+			// Someone asks for it again. It arrives with the files it had.
+			must(t, s.WantItem(ctx, id, Route{LibraryID: 2}))
+			finds(false, "zeppelins", "dirigible")
+			change(t, s, "UPDATE item SET state = 'have' WHERE id = ?", id)
+			finds(true, "zeppelins", "zeppeli")
+			if due, err := s.NextUnread(ctx, nil); err != nil || due == 0 {
+				t.Errorf("next to read: %d, %v", due, err)
+			}
+			read(t, s, id, passage)
+			finds(true, "dirigible", "dirigib")
+			for _, index := range []string{"video_search", "passage_search"} {
+				change(t, s, "INSERT INTO "+index+" ("+index+") VALUES ('integrity-check')")
+			}
+		})
+	}
+}
+
 // LeaveOut deletes items, and SQLite gives the ID of the newest one to the next.
 func TestAddingAfterTheNewestIsGone(t *testing.T) {
 	s, c := openTest(t)

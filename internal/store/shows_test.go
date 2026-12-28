@@ -26,9 +26,18 @@ func listed(ids ...string) []Entry {
 
 const longest = 7 * time.Hour // between two checks
 
+// keysOf is the order of a listing whose newest comes first.
+func keysOf(entries []Entry) []string {
+	keys := make([]string, len(entries))
+	for i, entry := range entries {
+		keys[i] = entry.Key()
+	}
+	return keys
+}
+
 func addShow(t *testing.T, s *Store, listing model.Listing, subscribe bool, entries []Entry) (Show, Tally) {
 	t.Helper()
-	show, tally, err := s.AddShow(t.Context(), NewShow{Listing: listing, Entries: entries, Route: Route{LibraryID: 2, Reason: "test"},
+	show, tally, err := s.AddShow(t.Context(), NewShow{Listing: listing, Entries: entries, Order: keysOf(entries), Route: Route{LibraryID: 2, Reason: "test"},
 		Subscribe: subscribe, NextCheck: s.now().Add(time.Hour)})
 	must(t, err)
 	return show, tally
@@ -83,6 +92,98 @@ func TestMigrationKeepsStep1(t *testing.T) {
 	if _, tally := addShow(t, s, films, true, listed("one", "two", "three", "four")); tally.Have != 1 || tally.Removed != 1 ||
 		tally.Queued != 1 || len(tally.Added) != 1 {
 		t.Errorf("tally: %+v", tally)
+	}
+}
+
+// step3 is a subscription with one video that someone began to watch, on top of step1.
+const step3 = `
+	INSERT INTO show (id, extractor, source_id, source, url, site, title, channel, channel_id, thumbnail,
+		library_id, subscribed, paused, checked_at, listed_at, problem, created_at)
+		VALUES (1, 'youtubetab', 'UCfilms', 'channel', 'https://www.youtube.com/channel/UCfilms', 'youtube.com', 'Films',
+			'Films', 'UCfilms', '', 1, 1, 0, 5, 5, '', 5);
+	INSERT INTO item (id, extractor, video_id, title, channel, published_at, live_status, media_json, state, library_id, rule_id, route_reason,
+		series_key, season, episode, created_at, updated_at, show_id)
+		VALUES (4, 'youtube', 'four', 'Four', 'Films', 9, 'none', '{"Extractor":"youtube","ID":"four"}', 'have', 1, NULL, 'x', NULL, NULL, NULL, 6, 7, 1);
+	INSERT INTO show_entry (show_id, entry_key, item_id) VALUES (1, 'youtube four', 4), (1, 'youtube old', NULL);
+	INSERT INTO file VALUES (2, 4, 1, 'Films/four.mkv', 'media', 10, 1);
+	INSERT INTO job VALUES (2, 4, 'download', 'done', -1, 'youtube.com', 0, 0, NULL, NULL, NULL, '', '', '', '', 1, 1);
+	INSERT INTO watch (item_id, position_ms, updated_at) VALUES (4, 60000, 8);
+	PRAGMA user_version = 3;`
+
+// step4 is what the search had read by then.
+const step4 = `
+	INSERT INTO passage (item_id, kind, starts, text) VALUES (4, 'subtitle', '[10000]', 'look at that dirigible');
+	INSERT INTO passages_read VALUES (4, 0, NULL);
+	PRAGMA user_version = 4;`
+
+// openOld opens a database that a server made with older versions of dlish, each of which left something in it.
+func openOld(t *testing.T, versions ...[2]string) *Store {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "dlish.db")
+	db, err := sql.Open("sqlite", path)
+	must(t, err)
+	for _, version := range versions {
+		schema, err := migrationFiles.ReadFile("migrations/" + version[0])
+		must(t, err)
+		_, err = db.Exec(string(schema) + version[1])
+		must(t, err)
+	}
+	must(t, db.Close())
+	s, err := Open(t.Context(), path, "/media")
+	must(t, err)
+	t.Cleanup(func() { must(t, s.Close()) })
+	return s
+}
+
+func TestMigrationKeepsStep4(t *testing.T) {
+	s := openOld(t, [2]string{"0001_init.sql", step1}, [2]string{"0002_shows.sql"}, [2]string{"0003_watching.sql", step3}, [2]string{"0004_search.sql", step4})
+	for words, want := range map[string][]int64{"four": {4}, "dirigible": {4}, "one": {1}, "two": nil} {
+		if _, got := search(t, s, words); !slices.Equal(got, want) {
+			t.Errorf("%q finds %v, want %v", words, got, want)
+		}
+	}
+	if rows := indexed(t, s, 2); rows != 0 {
+		t.Errorf("%d rows about a video that was deleted before", rows)
+	}
+	if found, _ := search(t, s, "four"); found.Unread != 1 { // only the first, which nobody had read yet
+		t.Errorf("%d unread", found.Unread)
+	}
+	if started, err := s.ListStarted(t.Context(), 9); err != nil || !slices.Equal(ids(started), []int64{4}) {
+		t.Errorf("began to watch %+v, %v", started, err)
+	}
+	must(t, s.DeleteItem(t.Context(), 4))
+	if rows := indexed(t, s, 4); rows != 0 {
+		t.Errorf("%d rows about a deleted video", rows)
+	}
+}
+
+func TestMigrationKeepsStep3(t *testing.T) {
+	ctx := t.Context()
+	s := openOld(t, [2]string{"0001_init.sql", step1}, [2]string{"0002_shows.sql"}, [2]string{"0003_watching.sql", step3})
+	for id, want := range map[int64]bool{1: true, 2: true, 3: true, 4: false} {
+		if item, err := s.GetItem(ctx, id); err != nil || item.Asked != want {
+			t.Errorf("item %d: asked %t, %v", id, item.Asked, err)
+		}
+	}
+	show, err := s.GetShow(ctx, 1)
+	must(t, err)
+	if !show.Subscribed || !show.Skip.IsZero() || !show.Keep.IsZero() {
+		t.Errorf("show: %+v", show)
+	}
+	if shows, err := s.ShowsWanting(ctx, 4); err != nil || len(shows) != 1 {
+		t.Errorf("wanted by %+v, %v", shows, err)
+	}
+	if started, err := s.ListStarted(ctx, 9); err != nil || !slices.Equal(ids(started), []int64{4}) || started[0].Position != time.Minute {
+		t.Errorf("began to watch %+v, %v", started, err)
+	}
+	// Nobody noted whether dlish wrote an old file. A person may delete it, but nothing does so by itself.
+	show.Keep = Keep{Days: 1, Unwatched: true}
+	save(t, s, show)
+	if gone, err := s.Expire(ctx, 1, []int64{4}, true); err != nil || len(gone) != 0 {
+		t.Errorf("deleted %v, %v", gone, err)
+	}
+	if files, err := s.ListFiles(ctx, 4); err != nil || len(files) != 1 || files[0].Found {
+		t.Errorf("files: %+v, %v", files, err)
 	}
 }
 
@@ -186,7 +287,7 @@ func TestMoveUp(t *testing.T) {
 	if job.ItemID != tally.Added[1] || job.Priority != PriorityPasted {
 		t.Errorf("claimed %+v", job)
 	}
-	wantErr(t, s.LeaveOut(ctx, job, 0), ErrNoLimit)
+	wantErr(t, s.LeaveOut(ctx, job, Judged{Shows: 1}), ErrWanted)
 	wantState(t, s, job.ID, model.JobRunning)
 
 	must(t, s.FailJob(ctx, job, Failure{Class: model.ErrUnknown}))
@@ -236,13 +337,16 @@ func TestLeaveOut(t *testing.T) {
 	entries := listed("old", "alias", "fine")
 	entries[0].NotBefore, entries[2].NotBefore = boxingDay, boxingDay
 	show, tally := addShow(t, s, films, true, entries)
-	for _, instead := range []int64{0, known.ID} {
-		job, err := s.ClaimJob(ctx, time.Minute, "", Skip{})
-		must(t, err)
-		must(t, s.LeaveOut(ctx, job, instead))
-		_, err = s.GetItem(ctx, job.ItemID)
+	judged := Judged{NotBefore: boxingDay, Shows: 1}
+	for _, drop := range []func(Job) error{
+		func(job Job) error { return s.LeaveOut(ctx, job, judged) },
+		func(job Job) error { return s.MergeItem(ctx, job, known.ID) },
+	} {
+		job := claim(t, s)
+		must(t, drop(job))
+		_, err := s.GetItem(ctx, job.ItemID)
 		wantErr(t, err, ErrNotFound)
-		wantErr(t, s.LeaveOut(ctx, job, instead), ErrLeaseLost)
+		wantErr(t, drop(job), ErrLeaseLost)
 	}
 	seen, err := s.SeenEntries(ctx, show.ID)
 	must(t, err)
@@ -259,11 +363,17 @@ func TestLeaveOut(t *testing.T) {
 	must(t, s.UpdateItemMedia(ctx, fine.ID, fine.Media))
 	fine.Media.ID = "another"
 	wantErr(t, s.UpdateItemMedia(ctx, fine.ID, fine.Media), ErrNotFound)
-	job, err := s.ClaimJob(ctx, time.Minute, "", Skip{})
-	must(t, err)
-	if err := s.LeaveOut(ctx, job, 0); err == nil {
-		t.Error("left out a video whose page was read")
+	job := claim(t, s)
+	if err := s.MergeItem(ctx, job, known.ID); err == nil {
+		t.Error("a video whose page was read became another one")
 	}
+	// While it was judged, another show came to want it, and then with no date limit.
+	other := films
+	other.ID, entries[2].NotBefore = "PL1", time.Time{}
+	addShow(t, s, other, true, entries[2:])
+	wantErr(t, s.LeaveOut(ctx, job, judged), ErrWanted)
+	wantErr(t, s.LeaveOut(ctx, job, Judged{NotBefore: boxingDay, Shows: 2}), ErrWanted)
+	must(t, s.LeaveOut(ctx, job, Judged{Shows: 2}))
 }
 
 func TestRecordCheck(t *testing.T) {
@@ -303,7 +413,7 @@ func TestRecordCheck(t *testing.T) {
 
 	// Moved to another library while the site was answering.
 	got.LibraryID = 3
-	must(t, s.SaveSubscription(ctx, got))
+	save(t, s, got)
 	tally, err := s.RecordCheck(ctx, show.ID, Check{Entries: listed("b"), Next: later}, route)
 	must(t, err)
 	item, err := s.GetItem(ctx, tally.Added[0])
@@ -314,7 +424,7 @@ func TestRecordCheck(t *testing.T) {
 
 	wantErr(t, s.DeleteLibrary(ctx, 3), ErrInUse)
 	got.Paused = true
-	must(t, s.SaveSubscription(ctx, got))
+	save(t, s, got)
 	for _, end := range []func() error{func() error { return nil }, func() error { return s.Unsubscribe(ctx, show.ID) }} {
 		must(t, end())
 		if tally, err = s.RecordCheck(ctx, show.ID, Check{Entries: listed("c"), Next: later}, route); err != nil || len(tally.Added) != 0 {

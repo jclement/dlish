@@ -44,6 +44,26 @@ it("shows what was begun, what is new, and everything, and filters it", async ()
   expect(await screen.findByRole("heading", { name: "Otter & Bean", level: 1 })).toBeDefined();
 });
 
+it("forgets a video that is deleted", async () => {
+  const { user, router } = openApp("/watch");
+  const title = "Soup from the back of the fridge";
+  expect((await screen.findAllByRole("link", { name: new RegExp(title) })).length).toBeGreaterThan(0);
+  const find = () => act(() => router.navigate({ to: "/watch", search: { q: "soup from" } }));
+  await find();
+  expect(await screen.findByText("1 video.")).toBeDefined();
+  await act(() => router.navigate({ to: "/" }));
+  await user.click((await screen.findAllByRole("link", { name: title }))[0] as HTMLElement);
+  const sheet = await screen.findByRole("dialog");
+  await user.click(await within(sheet).findByRole("button", { name: "Delete the video" }));
+  await user.click(await within(sheet).findByRole("button", { name: "Delete" }));
+  await within(sheet).findByText(/^This was deleted\./);
+  await act(() => router.navigate({ to: "/watch" }));
+  await screen.findByRole("region", { name: "New" });
+  await waitFor(() => expect(screen.queryAllByRole("link", { name: new RegExp(title) })).toEqual([]));
+  await find();
+  expect(await screen.findByText("Nothing on disk has “soup from”.")).toBeDefined();
+});
+
 it("finds what is said, and opens the video there", async () => {
   const { user, router } = openApp("/settings");
   await screen.findByRole("heading", { name: "Settings" });

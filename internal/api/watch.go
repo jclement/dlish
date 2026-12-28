@@ -15,6 +15,7 @@ import (
 
 	"github.com/jclement/dlish/internal/filing"
 	"github.com/jclement/dlish/internal/model"
+	"github.com/jclement/dlish/internal/picture"
 	"github.com/jclement/dlish/internal/store"
 )
 
@@ -193,7 +194,7 @@ func (s *Server) artwork(r *http.Request, show store.FiledShow, kind string) ([]
 		return nil, err
 	}
 	defer func() { _ = file.Close() }()
-	return readPicture(file)
+	return picture.Read(file)
 }
 
 // ---- Progress ----

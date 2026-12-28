@@ -1,12 +1,12 @@
 // One video, opened as a sheet over the page it was chosen from: where it is, why it is there, where
 // it came from, and what can be done about it.
 import { Link, useNavigate } from "@tanstack/react-router";
-import { type ReactNode, useEffect, useRef } from "react";
-import type { Item } from "../api/gen/api";
-import { useItem, useStatus } from "../api/queries";
-import { bytes, dayName, published, timeOfDay } from "../lib/format";
+import { type ReactNode, useEffect, useRef, useState } from "react";
+import type { DeletePreview, File, Item } from "../api/gen/api";
+import { useDeletePreview, useItem, useStatus } from "../api/queries";
+import { bytes, count, dayName, published, timeOfDay } from "../lib/format";
 import { siteName } from "../lib/link";
-import { explainItem, JobActions, useJobChange } from "../ui/jobs";
+import { explainItem, JobActions, useDelete, useJobChange, useTakeOff } from "../ui/jobs";
 import { Detail, Icon, LoadError, Loading, Tape, Thumb } from "../ui/parts";
 import { ProgressLine, percentOf } from "../ui/video";
 
@@ -77,6 +77,7 @@ function Facts({ item }: { item: Item }) {
       )}
       {job && <JobState item={item} isPaused={status?.paused ?? false} />}
       {isGone && <Gone item={item} />}
+      {item.state === "have" && !job && <Delete item={item} />}
       <dl className="grid gap-x-5 gap-y-4 border-t border-line pt-4.5 md:grid-cols-[110px_1fr]">
         <Fact name="Library">
           <Tape id={item.library_id} />
@@ -156,6 +157,148 @@ function JobState({ item, isPaused }: { item: Item; isPaused: boolean }) {
   );
 }
 
+/** Deletes the video, after asking in place. */
+function Delete({ item }: { item: Item }) {
+  const [isAsking, setAsking] = useState(false);
+  const opener = useRef<HTMLButtonElement>(null);
+  const close = () => {
+    setAsking(false);
+    // The button is back only after this change is on screen.
+    setTimeout(() => opener.current?.focus());
+  };
+  if (isAsking) return <Question item={item} close={close} />;
+  return (
+    <div>
+      <button ref={opener} type="button" className="btn btn-text -ml-2" onClick={() => setAsking(true)}>
+        Delete the video
+      </button>
+    </div>
+  );
+}
+
+/** Says what would go and what would stay, and deletes after a yes. */
+function Question({ item, close }: { item: Item; close: () => void }) {
+  const remove = useDelete(item);
+  const takeOff = useTakeOff(item);
+  const preview = useDeletePreview(item.id);
+  const safe = useRef<HTMLButtonElement>(null);
+  const isKnown = !preview.isPending;
+  useEffect(() => {
+    if (isKnown) safe.current?.focus();
+  }, [isKnown]);
+  if (preview.isPending) return <Loading />;
+  const shown = preview.data ?? NOTHING;
+  const { goes, stays, missing } = shown;
+  const isPossible = preview.isSuccess && (goes.length > 0 || stays.length + missing.length === 0);
+  const isGone = !isPossible && missing.length > 0 && stays.length === 0;
+  return (
+    <div role="alert" className="grid gap-3 bg-panel p-4.5">
+      {preview.isError ? (
+        <p>{preview.error.message}</p>
+      ) : isPossible ? (
+        <Fates preview={shown} />
+      ) : isGone ? (
+        <FilesGone />
+      ) : (
+        <NothingGoes preview={shown} />
+      )}
+      <p className="flex flex-wrap gap-2">
+        {isPossible && (
+          <button type="button" className="btn" disabled={remove.isPending} onClick={() => remove.mutate()}>
+            {remove.isPending ? "Deleting" : "Delete"}
+          </button>
+        )}
+        {isGone && (
+          <button type="button" className="btn" disabled={takeOff.isPending} onClick={() => takeOff.mutate()}>
+            Take it off the list
+          </button>
+        )}
+        <button ref={safe} type="button" className="btn btn-text" onClick={close}>
+          {isPossible ? "Keep it" : "Go back"}
+        </button>
+      </p>
+    </div>
+  );
+}
+
+function Fates({ preview: { goes, stays, missing, is_unsure: isUnsure } }: { preview: DeletePreview }) {
+  return (
+    <>
+      <p>
+        <b>
+          {goes.length
+            ? `Delete this video and ${count(goes.length, "file")}, ${bytes(total(goes))}?`
+            : "Delete this video from dlish? No file goes."}
+        </b>{" "}
+        It cannot be undone. dlish does not fetch the video again unless you ask.
+      </p>
+      <FileList title="These go:" files={goes} />
+      {isUnsure && (
+        <p>
+          This video is from before dlish noted which files it wrote itself. If one of these is your own, move
+          it away first.
+        </p>
+      )}
+      <FileList title={STAYS} files={stays} />
+      <FileList title={MISSING} files={missing} />
+    </>
+  );
+}
+
+function FilesGone() {
+  return (
+    <>
+      <p>
+        <b>None of this video’s files are where dlish put them.</b> Someone may have moved or deleted them, or
+        another disk is in place of the right one.
+      </p>
+      <p>
+        If they are only elsewhere, put them back and the video plays again. If they are gone for good, take
+        the video off the list. It leaves Watch, no file is touched, and you can download it again.
+      </p>
+    </>
+  );
+}
+
+function NothingGoes({ preview: { stays, missing } }: { preview: DeletePreview }) {
+  return (
+    <>
+      <p>
+        <b>dlish cannot delete this video.</b> It deletes only files that it wrote and that are unchanged
+        since, and none of these are. That can also happen when a disk or a backup shows other times than
+        before.
+      </p>
+      <p>To be rid of it, delete the files yourself, then come back here to take the video off the list.</p>
+      <FileList title={STAYS} files={stays} />
+      <FileList title={MISSING} files={missing} />
+    </>
+  );
+}
+
+const STAYS = "These stay, because dlish did not write them or someone has changed them:";
+const MISSING = "These are not where dlish put them:";
+
+const NOTHING: DeletePreview = { goes: [], stays: [], missing: [], is_unsure: false };
+
+const total = (files: File[]) => files.reduce((sum, file) => sum + file.size_bytes, 0);
+
+/** Names files without their folders, which the sheet has further down. */
+function FileList({ title, files }: { title: string; files: File[] }) {
+  if (!files.length) return null;
+  return (
+    <div>
+      <p>{title}</p>
+      <ul className="mt-1 grid gap-1 text-[13px]">
+        {files.map((file) => (
+          <li key={file.path}>
+            <code>{file.path.split("/").pop()}</code>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 const GONE_TEXT: Record<string, string> = {
   missing: "The file is no longer where dlish put it. It may have been moved or deleted by hand.",
   deleted: "This was deleted.",
@@ -165,6 +308,12 @@ const GONE_TEXT: Record<string, string> = {
 function Gone({ item }: { item: Item }) {
   return (
     <div className="grid gap-3">
+      {item.state === "deleted" && item.files.length > 0 && (
+        <p>
+          <span className="problem problem-mark">Its files could not all be deleted yet.</span> dlish tries
+          again by itself until they are gone. Its log says what is in the way.
+        </p>
+      )}
       <p>{GONE_TEXT[item.state]} dlish does not fetch it again unless you ask.</p>
       <div>
         <Link to="/add" search={{ url: item.media.url }} className="btn">

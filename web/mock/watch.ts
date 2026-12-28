@@ -45,6 +45,12 @@ export class Watching {
     this.marks.set(id, { ...old, ...part, at: ++this.clock });
   }
 
+  isWatched = (item: Item) => this.marks.get(item.id)?.watched ?? false;
+
+  forget(item: Item) {
+    this.marks.delete(item.id);
+  }
+
   private episodesOf(item: Item): Item[] {
     return this.items()
       .filter((other) => showKey(other) === showKey(item) && other.library_id === item.library_id)

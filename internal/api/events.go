@@ -110,6 +110,9 @@ func (s *Server) feedEvents(ctx context.Context) {
 		case <-time.After(eventsGather):
 		}
 		changed := s.Queue.Changes.Take()
+		if changed.Setup {
+			s.writeExport(ctx)
+		}
 		if s.hub.isEmpty() {
 			continue
 		}
