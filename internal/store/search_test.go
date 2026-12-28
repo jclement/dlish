@@ -150,8 +150,8 @@ func TestPassagesCannotForgeMarks(t *testing.T) {
 
 // 5,000 videos with subtitles must answer while someone types, also for a word that is everywhere.
 func TestSearchingManyVideos(t *testing.T) {
-	if testing.Short() {
-		t.Skip("fills a large database")
+	if testing.Short() || isRace {
+		t.Skip("fills a large database; test:go runs it once more without the race detector")
 	}
 	s, _ := openTest(t)
 	ctx := t.Context()
@@ -177,7 +177,7 @@ func TestSearchingManyVideos(t *testing.T) {
 		_, ids := search(t, s, words)
 		took := time.Since(began)
 		t.Logf("%q: %d videos in %v", words, len(ids), took)
-		if len(ids) < maxFoundVideos/2 || took > 5*time.Second { // generous: test machines are slow
+		if len(ids) < maxFoundVideos/2 || took > time.Second { // a laptop takes 0.08 s, and test machines are slow
 			t.Errorf("%q: %d videos in %v", words, len(ids), took)
 		}
 	}
