@@ -69,6 +69,7 @@ type Move struct {
 	// Found is set when a file was at To before this job came to it.
 	Found bool   `json:"found,omitempty"`
 	Claim string `json:"claim,omitempty"`
+	Free  bool   `json:"free,omitempty"`
 
 	PlacedAt time.Time `json:"placed_at,omitzero"`
 	modified time.Time // read from the disk once the file is in place

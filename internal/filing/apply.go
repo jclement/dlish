@@ -90,16 +90,17 @@ func Apply(ctx context.Context, job int64, req Request, journal Journal) (Result
 // filer carries one Apply call. Tests can imitate disks with no links or unreliable file
 // numbers, see what was flushed when, and interrupt any step.
 type filer struct {
-	root       *os.Root
-	journal    Journal
-	link       func(from, to string) error
-	sameFile   SameFile
-	flush      func(name string) error // writes a file or folder to the disk itself
-	checkpoint func(name string) error
+	root        *os.Root
+	journal     Journal
+	writeMarker func(*os.File, string) (int, error)
+	link        func(from, to string) error
+	sameFile    SameFile
+	flush       func(name string) error // writes a file or folder to the disk itself
+	checkpoint  func(name string) error
 }
 
 func newFiler(root *os.Root, journal Journal) *filer {
-	f := &filer{root: root, journal: journal, link: root.Link, sameFile: os.SameFile, checkpoint: func(string) error { return nil }}
+	f := &filer{root: root, journal: journal, link: root.Link, writeMarker: (*os.File).WriteString, sameFile: os.SameFile, checkpoint: func(string) error { return nil }}
 	f.flush = f.sync
 	return f
 }
@@ -124,6 +125,9 @@ func (f *filer) carryOut(ctx context.Context, entry journalEntry, resumed bool) 
 	for i := range entry.Moves {
 		m := &entry.Moves[i]
 		if m.Claim == "" {
+			// Before markers, only the interrupted step could have left
+			// an empty claim. KeepExisting may have found one instead.
+			m.Free = resumed && i == entry.Step && !m.KeepExisting
 			m.Claim = "dlish-" + rand.Text()
 			if int64(len(m.Claim)) == m.Size {
 				m.Claim += "."
@@ -132,6 +136,10 @@ func (f *filer) carryOut(ctx context.Context, entry journalEntry, resumed bool) 
 	}
 	first := entry.Step
 	for ; entry.Step < len(entry.Moves); entry.Step++ {
+		if !resumed || entry.Step != first {
+			m := &entry.Moves[entry.Step]
+			m.Free = f.isGone(m.To)
+		}
 		if err := f.save(ctx, entry); err != nil {
 			return Result{}, err
 		}
@@ -171,8 +179,8 @@ func (f *filer) confirmAll(ctx context.Context, entry *journalEntry, first int) 
 			return false, fmt.Errorf("checking %s: %w", move.To, err)
 		}
 		isGone := f.isGone(path.Join(entry.Staging, move.From))
-		inPlace := err == nil && info.Mode().IsRegular() && info.Size() == move.Size
-		claim := err == nil && f.isClaim(move, info)
+		claim := err == nil && f.isClaim(move, info, !isGone)
+		inPlace := err == nil && info.Mode().IsRegular() && info.Size() == move.Size && !claim
 		if err == nil && move.KeepExisting && !claim {
 			inPlace = true
 			if move.Found {
@@ -530,7 +538,7 @@ func (f *filer) confirmPlaced(move *Move, mayHaveBegun bool) error {
 // settle decides what a file already at the destination means.
 func (f *filer) settle(from string, move *Move, staged, existing fs.FileInfo, mayHaveBegun bool) error {
 	if existing.Mode().IsRegular() {
-		if mayHaveBegun && f.isClaim(*move, existing) {
+		if mayHaveBegun && f.isClaim(*move, existing, true) {
 			return f.rename(from, move.To)
 		}
 		if mayHaveBegun && f.sameFile(staged, existing) {
@@ -572,27 +580,36 @@ func (f *filer) moveInto(from string, move *Move) error {
 
 	// Many SMB shares and FAT disks have no hard links. Claim the name with a marker, which
 	// also fails if it is taken, then rename over our own claim.
-	err = writeNew(f.root, move.To, []byte(move.Claim))
+	file, err := f.root.OpenFile(move.To, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fileMode)
 	if errors.Is(err, fs.ErrExist) {
 		return f.lostRace(move)
 	}
 	if err != nil {
 		return fmt.Errorf("creating the destination: %w", err)
 	}
+	_, err = f.writeMarker(file, move.Claim)
+	if err = errors.Join(err, file.Close()); err != nil {
+		// Remove only what our exclusive create left behind.
+		if info, e := f.root.Lstat(move.To); e == nil && f.isClaim(*move, info, true) {
+			err = errors.Join(err, f.root.Remove(move.To))
+		}
+		return fmt.Errorf("writing the claim: %w", err)
+	}
 	if err := f.checkpoint("claimed"); err != nil {
 		return err
 	}
 	info, err := f.root.Lstat(move.To)
-	if err != nil || !f.isClaim(*move, info) {
+	if err != nil || !f.isClaim(*move, info, false) {
 		return ErrCollision
 	}
 	return f.rename(from, move.To)
 }
 
-// An empty file, even after an interrupted step, proves nothing. Only
-// the marker saved for this job and this name allows replacement.
-func (f *filer) isClaim(move Move, info fs.FileInfo) bool {
-	if move.Claim == "" || !info.Mode().IsRegular() || info.Size() != int64(len(move.Claim)) {
+// Only recovery can accept a short write, and only if the journal
+// says the name was free. A normal rename needs the entire marker.
+func (f *filer) isClaim(move Move, info fs.FileInfo, partial bool) bool {
+	partial = partial && move.Free && !move.Found && move.Size > 0
+	if move.Claim == "" || !info.Mode().IsRegular() || info.Size() > int64(len(move.Claim)) || !partial && info.Size() != int64(len(move.Claim)) {
 		return false
 	}
 	file, err := f.root.Open(move.To)
@@ -601,7 +618,8 @@ func (f *filer) isClaim(move Move, info fs.FileInfo) bool {
 	}
 	defer func() { _ = file.Close() }()
 	data, err := io.ReadAll(io.LimitReader(file, info.Size()+1))
-	return err == nil && string(data) == move.Claim
+	return err == nil && int64(len(data)) == info.Size() && (string(data) == move.Claim ||
+		partial && (strings.HasPrefix(move.Claim, string(data)) || len(bytes.Trim(data, "\x00")) == 0))
 }
 
 // lostRace handles a file that appeared between looking and moving, such as another episode of the
@@ -763,14 +781,17 @@ func (f *filer) placedHere(staging string, move Move, finished bool) bool {
 	if err != nil || !placed.Mode().IsRegular() {
 		return false
 	}
-	if f.isClaim(move, placed) {
+	staged, err := f.root.Lstat(path.Join(staging, move.From))
+	if err == nil && !finished && move.Claim == "" && !move.KeepExisting && placed.Size() == 0 {
+		return true // the interrupted step of a journal from before markers
+	}
+	if f.isClaim(move, placed, err == nil) {
 		return true
 	}
 	// Added subtitles always keep what exists. Found then says which are not ours.
 	if move.Shared || move.Found || move.KeepExisting && move.Kind != FileSubtitle {
 		return false
 	}
-	staged, err := f.root.Lstat(path.Join(staging, move.From))
 	if err == nil {
 		return placed.Size() == move.Size && f.sameFile(staged, placed) // interrupted after linking
 	}
