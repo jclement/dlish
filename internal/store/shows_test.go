@@ -281,7 +281,9 @@ func TestLongShow(t *testing.T) {
 	if totals[show.ID].Waiting != len(ids) {
 		t.Errorf("totals: %+v", totals)
 	}
-	if took := time.Since(started); took > 20*time.Second {
+	// Half a second here, but the race detector on a busy machine needs 24. This finds only what grows with
+	// the square of the count.
+	if took := time.Since(started); took > 90*time.Second {
 		t.Errorf("took %s", took)
 	}
 }

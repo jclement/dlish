@@ -411,6 +411,28 @@ func TestSignInHoldsTheRestOfAShow(t *testing.T) {
 	w.untilHave(show, "a", "b", "c", "d", "e", "f")
 }
 
+// Age-restricted videos in one channel, or pasted, do not stop another channel at its first.
+func TestRefusalsCountForOneShow(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	refused := func(name string) string {
+		w.fake.OnDownload(name, `fail "Sign in to confirm your age"`)
+		return w.fake.Video("example.test", name, nil)
+	}
+	for _, name := range []string{"p1", "p2", "p3"} {
+		w.add(refused(name))
+	}
+	first := w.fake.List("example.test", "first", []any{refused("a"), refused("b"), refused("c"), refused("d")}, nil)
+	held, _ := w.addShow(first, Pick{What: PickAll}, false)
+	second := w.fake.List("example.test", "second", []any{refused("x"), w.fake.Video("example.test", "y", nil)}, nil)
+	healthy, _ := w.addShow(second, Pick{What: PickAll}, false)
+	w.start()
+	w.untilHave(healthy, "y")
+	if w.show(healthy.ID).LoginSite != "" || w.show(held.ID).LoginSite == "" {
+		t.Errorf("held: the healthy show for %q, the other for %q", w.show(healthy.ID).LoginSite, w.show(held.ID).LoginSite)
+	}
+}
+
 func TestSuccessBetweenRefusals(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)

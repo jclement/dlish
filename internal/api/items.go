@@ -336,10 +336,8 @@ func (s *Server) postRetry(_ http.ResponseWriter, r *http.Request) (any, error) 
 
 // postSignInRetry tries a site's downloads again that wait for someone to sign in there.
 func (s *Server) postSignInRetry(_ http.ResponseWriter, r *http.Request) (any, error) {
-	site, err := cookieSite(r)
-	if err != nil {
-		return nil, err
-	}
+	// Any name will do, also one without a dot: it is only compared.
+	site := strings.ToLower(strings.TrimSpace(r.PathValue("site")))
 	return nil, s.Queue.RetrySignIn(context.WithoutCancel(r.Context()), site, false)
 }
 

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"strconv"
 	"sync"
@@ -73,7 +74,7 @@ type Queue struct {
 	// control serialises claiming, pausing, retrying and cancelling, so that none of them sees a job
 	// that another is halfway through changing.
 	control    sync.Mutex
-	refusals   map[string]int // how often in a row each site wanted a signed-in account; needs control
+	refusals   map[refuser]int // how often in a row a site wanted a signed-in account, by show; needs control
 	wake       chan struct{}
 	wakeChecks chan struct{}
 	wakeTidy   chan struct{}
@@ -105,7 +106,7 @@ func New(ctx context.Context, cfg Config) (*Queue, error) {
 	}
 	q := &Queue{
 		Config: cfg, Changes: newChanges(), wake: make(chan struct{}, 1), wakeChecks: make(chan struct{}, 1), wakeTidy: make(chan struct{}, 1),
-		refusals: map[string]int{}, runs: map[int64]*run{}, siteFree: map[string]time.Time{},
+		refusals: map[refuser]int{}, runs: map[int64]*run{}, siteFree: map[string]time.Time{},
 		crashAt: func(string) {}, schedule: defaultSchedule,
 	}
 	feeds, err := feed.New(cfg.Runner.ProxyURL)
@@ -356,7 +357,7 @@ func (q *Queue) RetrySignIn(ctx context.Context, site string, hasCookies bool) e
 	}
 	q.control.Lock()
 	defer q.control.Unlock()
-	delete(q.refusals, site)
+	maps.DeleteFunc(q.refusals, func(by refuser, _ int) bool { return by.site == site })
 	if err := q.Store.ReleaseShows(ctx, 0, site); err != nil {
 		return err
 	}
