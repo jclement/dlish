@@ -69,7 +69,10 @@ depends = ["test:go", "test:web"]
 [tasks."test:go"]
 description = "Go tests, with the race detector"
 env = { CGO_ENABLED = "1" }
-run = "go test -race ./..."
+run = [
+  "go test -race ./...",
+  "go test -run '^TestSearchingManyVideos$' ./internal/store", # its speed says nothing under the race detector
+]
 
 [tasks."test:web"]
 description = "Web unit and component tests"

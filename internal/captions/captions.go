@@ -63,7 +63,7 @@ func Read(from io.Reader) ([]Cue, error) {
 				said = append(said, line)
 			}
 		}
-		if words := cut(strings.Join(said, "\n")); words != "" && end > start {
+		if words := Cut(strings.Join(said, "\n"), maxText); words != "" && end > start {
 			cues = append(cues, Cue{Start: start, End: end, Text: words})
 		}
 	}
@@ -89,11 +89,12 @@ func plain(line string) string {
 	return strings.Join(strings.Fields(entities.Replace(markup.ReplaceAllString(line, ""))), " ")
 }
 
-func cut(text string) string {
-	if len(text) <= maxText {
+// Cut shortens a text to this many bytes, and never within a letter.
+func Cut(text string, limit int) string {
+	if len(text) <= limit {
 		return text
 	}
-	end := maxText
+	end := limit
 	for !utf8.RuneStart(text[end]) {
 		end--
 	}

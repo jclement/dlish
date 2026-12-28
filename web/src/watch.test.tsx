@@ -1,6 +1,7 @@
 // Browsing and playing as a person does it, against the mock world. jsdom has no video, so a pretend
 // element stands in; real playing is tested in e2e/ and by the server's own tests.
 import { act, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 import { openApp } from "./test-app";
 
@@ -56,6 +57,88 @@ it("forgets a video that is deleted", async () => {
   await act(() => router.navigate({ to: "/watch" }));
   await screen.findByRole("region", { name: "New" });
   await waitFor(() => expect(screen.queryAllByRole("link", { name: new RegExp(title) })).toEqual([]));
+});
+
+it("finds what is said, and opens the video there", async () => {
+  const { user, router } = openApp("/settings");
+  await screen.findByRole("heading", { name: "Settings" });
+  await user.keyboard("/");
+  const box = await screen.findByRole("searchbox");
+  await waitFor(() => expect(document.activeElement).toBe(box));
+  await user.keyboard("kettle learned/"); // the second one is only a letter
+  expect((box as HTMLInputElement).value).toBe("kettle learned/");
+  await user.keyboard("{Backspace}");
+  const [line] = await screen.findAllByRole("link", {
+    name: /^0:21.*kettle learned/,
+  });
+  expect(line?.querySelector("mark")?.textContent).toBe("kettle learned");
+  expect(router.state.location.search).toMatchObject({ q: "kettle learned" });
+  await user.click(line as HTMLElement);
+  expect(await video()).toBeDefined();
+  expect(router.state.location.search).toEqual({ t: 21 });
+});
+
+it("finds shows by name, and says when nothing is found", async () => {
+  const { user } = openApp("/watch?q=otter");
+  expect(await within(await screen.findByRole("list", { name: "Shows" })).findByRole("link")).toBeDefined();
+  await user.clear(screen.getByRole("searchbox"));
+  expect(await screen.findByRole("heading", { name: "Continue watching" })).toBeDefined();
+  await user.type(screen.getByRole("searchbox"), "zebra");
+  expect(await screen.findByText("Nothing on disk has “zebra”.")).toBeDefined();
+});
+
+/** Holds back the answers to searches. Each call of the result lets the oldest go. */
+function holdSearches() {
+  const answer = globalThis.fetch;
+  const held: { words: string; signal?: AbortSignal | null; release: () => void }[] = [];
+  vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
+    const words = new URL(input, "http://mock").searchParams.get("q");
+    if (words && input.includes("/watch/search"))
+      await new Promise<void>((release) => held.push({ words, signal: init?.signal, release }));
+    return answer(input, init);
+  });
+  return held;
+}
+
+it("says that it searches, and does not show old results as an answer", async () => {
+  const { user } = openApp("/watch?q=kettle");
+  const status = await screen.findByText(/^The best 8 videos\.|^\d+ videos?\./);
+  const held = holdSearches();
+  await user.type(screen.getByRole("searchbox"), "x");
+  expect(await screen.findByText("Searching for “kettlex”.")).toBe(status);
+  expect(screen.queryByText(/Nothing on disk/)).toBeNull();
+  await waitFor(() => expect(held).toHaveLength(1));
+  await user.type(screen.getByRole("searchbox"), "y");
+  await waitFor(() => expect(held).toHaveLength(2));
+  expect(held.map(({ signal }) => signal?.aborted)).toEqual([true, false]); // the first is given up
+  await act(async () => held[1]?.release());
+  expect(await screen.findByText("Nothing on disk has “kettlexy”.")).toBeDefined();
+  // Nothing was found, and that is not yet true of other words.
+  await user.type(screen.getByRole("searchbox"), "z");
+  await waitFor(() => expect(held).toHaveLength(3));
+  expect(screen.queryByText(/Nothing on disk/)).toBeNull();
+});
+
+it("shows lines in two languages at one time", async () => {
+  const complain = vi.spyOn(console, "error");
+  const { world } = openApp("/watch");
+  const answer = world.handle.bind(world);
+  world.handle = async (request) => {
+    const response = await answer(request);
+    if (!request.url.includes("/watch/search")) return response;
+    const body = await response.json();
+    const line = (text: string) => ({ kind: "subtitle", start_seconds: 5, text: [{ text }] });
+    for (const video of body.data.videos) video.moments = [line("a kettle"), line("ein Kessel")];
+    return Response.json({ ...body, data: { ...body.data, unread: 2, unreadable: 1 } });
+  };
+  await userEvent.setup().type(await screen.findByRole("searchbox"), "kettle");
+  expect((await screen.findAllByRole("link", { name: /ein Kessel/ })).length).toBeGreaterThan(0);
+  expect(
+    screen.getByText(
+      /subtitles of 2 videos are still to be read\. Chapters or subtitles of 1 video could not be read/,
+    ),
+  ).toBeDefined();
+  expect(complain.mock.calls.filter(([text]) => String(text).includes("same key"))).toEqual([]);
 });
 
 it("says what to do while there is nothing to watch", async () => {

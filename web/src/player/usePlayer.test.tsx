@@ -134,6 +134,29 @@ test("a network break tries the same way again where it was, and waits longer ea
   expect(source()).toBe("/v1/way1");
 });
 
+test("a way that only stands still is given up, however long it stood", async () => {
+  const { say, fail, source } = play(0);
+  await pass(1000);
+  let tries = 0;
+  for (; source() === "/v1/way0" && tries < 9; tries++) {
+    await say("playing", { readyState: 4, currentTime: 20 });
+    await say("timeupdate", { currentTime: 20.2 });
+    await pass(8000);
+    await fail(DECODE);
+    await pass(10_000);
+  }
+  expect(source()).toBe("/v1/way1");
+  expect(tries).toBe(1);
+});
+
+test("a way that played on is tried again when it fails", async () => {
+  const { say, fail, source } = play(0);
+  for (let time = 0.25; time < 7; time += 0.25) await say("timeupdate", { readyState: 4, currentTime: time });
+  await fail(DECODE);
+  await pass(1000);
+  expect(source()).toBe("/v1/way0");
+});
+
 test("a restart of dlish that takes a minute costs neither the place nor the way", async () => {
   const { say, fail, source, video, result } = play(0);
   await say("timeupdate", { readyState: 4, currentTime: 500 });

@@ -421,8 +421,14 @@ func convertOutput(info Info, start time.Duration) []string {
 		steps := fmt.Sprintf("fps=%.4f:start_time=0,tpad=stop=-1:stop_mode=clone,", rate)
 		// The shorter side at most 1080 and never enlarged, with the even sizes H.264 needs.
 		size := `scale=w='if(gt(iw,ih),-2,2*trunc(min(1080,iw)/2))':h='if(gt(iw,ih),2*trunc(min(1080,ih)/2),-2)'`
-		args = append(args, "-map", "0:v:0", "-vf", steps+size+",format=yuv420p", "-t", inSeconds(info.Duration-start),
-			"-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-maxrate", "6M", "-bufsize", "12M",
+		picture := []string{"-map", "0:v:0", "-vf", steps + size + ",format=yuv420p"}
+		if info.pictureIsOver(start) {
+			// There is no last picture to repeat. Without any, ffmpeg leaves the picture out and gets the times wrong.
+			black := fmt.Sprintf("color=c=black:s=%dx%d:r=%.4f,", info.Video.Width, info.Video.Height, rate)
+			picture = []string{"-filter_complex", black + size + ",format=yuv420p[black]", "-map", "[black]"}
+		}
+		args = append(args, picture...)
+		args = append(args, "-t", inSeconds(info.Duration-start), "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-maxrate", "6M", "-bufsize", "12M",
 			"-threads", strconv.Itoa(halfOfCores()), "-sc_threshold", "0", "-g", "100000",
 			// Without B-frames a fragment's time is that of its first picture, at any rate, and so the time to cut at.
 			"-bf", "0",
@@ -433,7 +439,20 @@ func convertOutput(info Info, start time.Duration) []string {
 		// moment before the picture and a time cannot be negative.
 		args = append(args, "-output_ts_offset", inSeconds(start), "-avoid_negative_ts", "disabled")
 	}
+	if info.Video != nil && info.Video.End > 0 && info.Video.End+time.Second < info.Duration {
+		// Else ffmpeg writes sound without its picture once that is 10 seconds behind, as happens where the
+		// picture ends first. The sound would then be in the wrong piece. Never for other videos: where the
+		// sound ends first, ffmpeg would convert all the rest before it gives out another piece.
+		args = append(args, "-max_interleave_delta", "0")
+	}
 	return append(args, "-f", "mp4", "-movflags", flags, "pipe:1")
+}
+
+// pictureIsOver says whether only sound is left at a time. From the start there is always a picture, be it
+// a single one.
+func (i Info) pictureIsOver(at time.Duration) bool {
+	twoPictures := time.Duration(2 / i.Video.Rate * float64(time.Second))
+	return at > 0 && i.Video.End > 0 && at+twoPictures > i.Video.End
 }
 
 // ---- The cache ----

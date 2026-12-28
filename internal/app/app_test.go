@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jclement/dlish/internal/filing"
+	"github.com/jclement/dlish/internal/playback"
 	"github.com/jclement/dlish/internal/store"
 	"github.com/jclement/dlish/internal/ytdlp/ytdlptest"
 	"github.com/jclement/dlish/web"
@@ -183,5 +184,32 @@ func TestResetPassword(t *testing.T) {
 	_, made, found := strings.Cut(strings.TrimSpace(out), "The new password is: ")
 	if err != nil || !found || db.CheckLogin(t.Context(), "sam", made) != nil {
 		t.Errorf("made up: %q, %v", out, err)
+	}
+}
+
+type stuck struct{ never chan struct{} }
+
+func (s stuck) Run(context.Context) { <-s.never }
+
+// A network share that does not answer holds whoever reads from it, but not dlish.
+func TestStoppingWhileADiskHangs(t *testing.T) {
+	programs(t)
+	cfg := testConfig(t)
+	disk := stuck{make(chan struct{})}
+	t.Cleanup(func() { close(disk.never) })
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	done := make(chan error, 1)
+	go func() {
+		done <- serveWith(ctx, cfg, "test", web.Files(), func(net.Addr) { stop() },
+			func(*store.Store, playback.Tools) backgroundWork { return disk })
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("dlish waits for the disk")
 	}
 }

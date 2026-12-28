@@ -85,12 +85,14 @@ interface Attempt {
 interface Whereabouts {
   at: () => number;
   plays: () => boolean;
-  /** It played for a while, so this browser does know how. */
+  /** It played on for a while since it was last tried, so this browser does know how. */
   hasWorked: boolean;
 }
 
-/** How long a way must have played to count as one that works. */
-const WORKED_MS = 5000;
+/** How many seconds of video a way must have shown to count as one that works. Standing still does not count. */
+const WORKED_SECONDS = 5;
+/** The place moves by less than this between two events while playing, also at twice the speed. More is a jump. */
+const JUMP_SECONDS = 3;
 /** How often a way that should work is tried again, each time after twice the wait. */
 const MAX_AGAIN = 3;
 const AGAIN_MS = 500;
@@ -279,13 +281,16 @@ export function usePlayer(video: RefObject<HTMLVideoElement | null>, playback: P
     const onPause = () => {
       if (!element.error) isMeantToPlay = false;
     };
-    let playingSince = 0;
-    const onPlaying = () => {
-      playingSince ||= performance.now();
+    let shown = 0;
+    let last = attempt.at;
+    const onTime = () => {
+      const step = element.currentTime - last;
+      if (step > 0 && step < JUMP_SECONDS) shown += step;
+      last = element.currentTime;
     };
     element.addEventListener("play", onPlay);
     element.addEventListener("pause", onPause);
-    element.addEventListener("playing", onPlaying);
+    element.addEventListener("timeupdate", onTime);
     const detach = attach(element, way, attempt.at, {
       onConnected: () => {
         const isFirst = !isConnected;
@@ -300,7 +305,7 @@ export function usePlayer(video: RefObject<HTMLVideoElement | null>, playback: P
         recover(way, trouble, {
           at: () => place.read(element),
           plays: () => isMeantToPlay,
-          hasWorked: playingSince > 0 && performance.now() - playingSince > WORKED_MS,
+          hasWorked: shown > WORKED_SECONDS,
         }),
     });
     const leave = () => way.kind === "convert" && tell("DELETE", `/items/${id}/convert/${VIEWER}`);
@@ -309,7 +314,7 @@ export function usePlayer(video: RefObject<HTMLVideoElement | null>, playback: P
       isOver = true;
       element.removeEventListener("play", onPlay);
       element.removeEventListener("pause", onPause);
-      element.removeEventListener("playing", onPlaying);
+      element.removeEventListener("timeupdate", onTime);
       window.removeEventListener("pagehide", leave);
       detach();
       leave();

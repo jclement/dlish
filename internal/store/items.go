@@ -496,17 +496,21 @@ const sameTime = 2 * time.Second
 
 // ListFiles returns an item's files by path.
 func (s *Store) ListFiles(ctx context.Context, itemID int64) ([]File, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT library_id, rel_path, kind, size, profile_id, found = 1, found = 2, modified_at FROM file WHERE item_id = ? ORDER BY rel_path", itemID)
-	files, err := collect(rows, err, func(row scanner) (file File, err error) {
+	files, err := listFiles(ctx, s.db, itemID)
+	if err != nil {
+		return nil, fmt.Errorf("listing files of item %d: %w", itemID, err)
+	}
+	return files, nil
+}
+
+func listFiles(ctx context.Context, q querier, itemID int64) ([]File, error) {
+	rows, err := q.QueryContext(ctx, "SELECT library_id, rel_path, kind, size, profile_id, found = 1, found = 2, modified_at FROM file WHERE item_id = ? ORDER BY rel_path", itemID)
+	return collect(rows, err, func(row scanner) (file File, err error) {
 		var profile, modified sql.NullInt64
 		err = row.Scan(&file.LibraryID, &file.Path, &file.Kind, &file.Size, &profile, &file.Found, &file.IsUnsure, &modified)
 		file.ProfileID, file.ModifiedAt = profile.Int64, fromMillis(modified)
 		return file, err
 	})
-	if err != nil {
-		return nil, fmt.Errorf("listing files of item %d: %w", itemID, err)
-	}
-	return files, nil
 }
 
 // replaceFiles records an item's files in place of any earlier ones. A path that belongs to

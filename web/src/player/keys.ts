@@ -1,6 +1,7 @@
 // The keys that video players share. They work anywhere on the page, except where a key already means
 // something, such as space on a button.
 import { useEffect, useRef } from "react";
+import { TYPING } from "../lib/keys";
 
 export interface Controls {
   toggle: () => void;
@@ -33,7 +34,6 @@ export function actionFor(key: string, controls: Controls): (() => void) | undef
   return Object.hasOwn(actions, name) ? actions[name] : undefined;
 }
 
-const TYPING = "input:not([type=range]), textarea, select, [contenteditable]";
 const PRESSABLE = "button, a, summary, input, select";
 
 /** `player` is the element inside which the up and down arrows change the volume and not the page. */

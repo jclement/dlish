@@ -172,6 +172,7 @@ const SCREENS: Record<string, string> = {
   cookies: "/cookies?mock=normal&site=youtube.com",
   videos: "/videos?mock=normal",
   watch: "/watch?mock=normal",
+  search: "/watch?mock=normal&q=kettle",
   "nothing to watch": "/watch?mock=empty",
   show: "/watch/show?mock=normal&library=1&key=youtube:channel:UC-otterbean",
   playing: "/watch/101?mock=normal",
