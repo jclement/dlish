@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -713,17 +714,8 @@ func (r *relocation) advance(ctx context.Context) error {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	// copyForMove synced and closed the writer before setting the time.
-	// Even a read-only sync here can undo that timestamp on a share.
-	if !m.Copy {
-		file, err := r.root.Open(from)
-		if err != nil {
-			return err
-		}
-		if err = errors.Join(r.disk.syncFile(file), file.Close()); err != nil {
-			return err
-		}
-	}
+	// Filing already synced the contents. Even a read-only sync before
+	// a later rename can make a share restore the original write time.
 	if err = r.syncDirs(from); err != nil {
 		return err
 	}
@@ -1015,6 +1007,24 @@ func changedAt(info fs.FileInfo) int64 {
 	return 0
 }
 
+// After the switch, a retry must see the same time in the catalog and
+// journal. Standalone filing journals have no catalog to update.
+type timeJournal interface {
+	SaveTime(ctx context.Context, entry []byte, name string, shared bool, size int64, before, after time.Time) error
+}
+
+func (r *relocation) saveTime(ctx context.Context, m Move, before time.Time) error {
+	j, ok := r.journal.(timeJournal)
+	if !ok {
+		return r.save(ctx, r.entry)
+	}
+	entry, err := json.Marshal(r.entry)
+	if err != nil {
+		return err
+	}
+	return j.SaveTime(ctx, entry, m.To, m.Shared, m.Size, before, m.PlacedAt)
+}
+
 func (r *relocation) files(ctx context.Context, mediaOnly bool) ([]File, error) {
 	var files []File
 	updated := false
@@ -1029,16 +1039,22 @@ func (r *relocation) files(ctx context.Context, mediaOnly bool) ([]File, error) 
 		if err = r.disk.copyTime(r.root, m.To, info, &m); err != nil {
 			return nil, err
 		}
-		if !m.PlacedAt.Equal(r.entry.Moves[i].PlacedAt) {
-			r.entry.Moves[i] = m
-			updated = true
-		}
 		if !fits(info, m) {
 			return nil, fmt.Errorf("%s changed during the move", m.To)
 		}
 		if m.Copy && (r.disk.Recovering || m.Changed != changedAt(info)) {
 			if err = r.disk.verifyDigest(r.root, m.To, m); err != nil {
 				return nil, err
+			}
+		}
+		if before := r.entry.Moves[i].PlacedAt; !m.PlacedAt.Equal(before) {
+			r.entry.Moves[i] = m
+			if mediaOnly {
+				if err = r.saveTime(ctx, m, before); err != nil {
+					return nil, err
+				}
+			} else {
+				updated = true
 			}
 		}
 		files = append(files, File{Path: m.To, Kind: m.Kind, Shared: m.Shared, Size: m.Size, ModifiedAt: info.ModTime()})
@@ -1313,6 +1329,7 @@ func (disk MoveFS) RemoveOriginal(ctx context.Context, from, to model.Library, t
 	if err != nil {
 		return err
 	}
+	before := m.PlacedAt
 	if err = disk.copyTime(dst, t.To, info, m); err != nil {
 		return err
 	}
@@ -1321,6 +1338,11 @@ func (disk MoveFS) RemoveOriginal(ctx context.Context, from, to model.Library, t
 	}
 	if changedAt(info) != m.Changed || disk.Recovering {
 		if err = disk.verifyDigest(dst, t.To, *m); err != nil {
+			return err
+		}
+	}
+	if !before.Equal(m.PlacedAt) {
+		if err = r.saveTime(ctx, *m, before); err != nil {
 			return err
 		}
 	}

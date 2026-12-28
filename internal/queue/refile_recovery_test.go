@@ -606,18 +606,81 @@ func TestRefileShareTimeRetry(t *testing.T) {
 			if _, err = os.Stat(gone); !os.IsNotExist(err) {
 				t.Fatal("left copy", gone, err)
 			}
-			files, err := w.store.ListFiles(ctx, n.ID)
-			w.must(err)
-			for _, f := range files {
-				if f.Kind == string(filing.FileMedia) && info.ModTime().UnixMilli() != f.ModifiedAt.UnixMilli() {
-					t.Fatal("recorded stale time", f, info.ModTime())
-				}
-			}
-			_, err = w.queue.Delete(ctx, n.ID)
-			w.must(err)
-			if _, err = os.Stat(want); !os.IsNotExist(err) {
-				t.Fatal("delete left the video", err)
-			}
+			checkMovedTime(t, w, n.ID, want)
 		})
+	}
+}
+
+func TestRefileShareTimeThenLocal(t *testing.T) {
+	t.Setenv(moveWorld, "share")
+	w, n, v := copySetup(t)
+	ctx := t.Context()
+	w.must(w.queue.moveOne(ctx, n))
+	lib, _, err := w.store.MediaFile(ctx, n.ID)
+	w.must(err)
+	lib.Template = "New/{title} [{id}]"
+	w.must(w.store.UpdateLibrary(ctx, lib))
+	scope := MoveScope{Items: []int64{n.ID}}
+	plan, err := w.queue.PlanMove(ctx, scope)
+	w.must(err)
+	w.must(w.queue.StartMove(ctx, scope, plan.Token))
+	next, err := w.store.NextMove(ctx)
+	w.must(err)
+	w.must(w.queue.moveOne(ctx, next))
+	released(t, w, n.ID)
+	if _, err = os.Stat(v.To); !os.IsNotExist(err) {
+		t.Fatal("old name remains", err)
+	}
+	checkMovedTime(t, w, n.ID, plan.Videos[0].To)
+}
+
+func TestRefileShareTimeAfterSwitch(t *testing.T) {
+	for _, stage := range []string{"move recorded", "move retired", "move removed"} {
+		t.Run(stage, func(t *testing.T) {
+			w, n, v := copySetup(t)
+			reset := false
+			w.at(stage, func() {
+				now := time.Now()
+				w.must(os.Chtimes(v.To, now, now))
+				if stage == "move recorded" {
+					var p moveSpec
+					w.must(json.Unmarshal(n.Plan, &p))
+					for _, tr := range p.Transfers {
+						w.must(os.Chtimes(filepath.Join(p.To.Path, tr.To), now, now))
+					}
+				}
+				reset = true
+			})
+			w.must(w.queue.moveOne(t.Context(), n))
+			if !reset {
+				t.Fatal("missed", stage)
+			}
+			released(t, w, n.ID)
+			checkMovedTime(t, w, n.ID, v.To)
+		})
+	}
+}
+
+func checkMovedTime(t *testing.T, w *world, id int64, name string) {
+	t.Helper()
+	ctx := t.Context()
+	lib, media, err := w.store.MediaFile(ctx, id)
+	w.must(err)
+	if filepath.Join(lib.Path, media.Path) != name {
+		t.Fatal("wrong video on record", media.Path)
+	}
+	files, err := w.store.ListFiles(ctx, id)
+	w.must(err)
+	for _, f := range files {
+		info, err := os.Stat(filepath.Join(lib.Path, f.Path))
+		w.must(err)
+		if info.ModTime().UnixMilli() != f.ModifiedAt.UnixMilli() {
+			t.Errorf("%s recorded %v, disk shows %v", f.Path, f.ModifiedAt, info.ModTime())
+		}
+	}
+	_, err = w.queue.Delete(ctx, id)
+	w.must(err)
+	if _, err = os.Stat(name); !os.IsNotExist(err) {
+		t.Fatal("delete left the video", err)
 	}
 }

@@ -510,8 +510,9 @@ func (q *Queue) useMoveTestDisk(world string) {
 		if err == nil && info.Mode().IsRegular() {
 			ino := info.Sys().(*syscall.Stat_t).Ino
 			if value, ok := writes.Load(ino); ok && value.(write).name != name {
-				writes.Delete(ino)
 				w := value.(write)
+				w.name = name
+				writes.Store(ino, w)
 				if !w.synced {
 					return info, nil
 				}
