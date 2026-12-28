@@ -46,8 +46,8 @@ func (q *Queue) Delete(ctx context.Context, itemID int64) (Deleted, error) {
 	if err != nil {
 		return Deleted{}, err
 	}
-	if len(files) > 0 && !slices.ContainsFunc(fates, func(fate filing.Fate) bool { return fate != filing.FateGone }) {
-		return Deleted{}, &Refusal{Known: true, Text: NoneFound}
+	if len(files) > 0 && !slices.Contains(fates, filing.FateGoes) {
+		return Deleted{}, &Refusal{Known: true, Text: whyNone(fates)}
 	}
 	if err := q.Store.DeleteItem(ctx, itemID); errors.Is(err, store.ErrJobOpen) {
 		return Deleted{}, &Refusal{Known: true, Text: "This is being downloaded again. Take it out of the queue first."}
@@ -68,6 +68,48 @@ func (q *Queue) Delete(ctx context.Context, itemID int64) (Deleted, error) {
 // NoneFound says that a video has no file where dlish put it. It may be another disk that is there.
 const NoneFound = "None of this video's files are where dlish put them. Someone may have moved them, or another disk is in place of the " +
 	"right one. Nothing was deleted, and dlish keeps its record of them."
+
+// NoneOurs says that nothing of a video may be deleted. On a share that shows other times than before, as some
+// do after a change to summer time, that is every file.
+const NoneOurs = "None of this video's files can be deleted: dlish did not write them, or they have changed since. Nothing was deleted, " +
+	"and dlish keeps its record of them."
+
+func whyNone(fates []filing.Fate) string {
+	if slices.Contains(fates, filing.FateStays) {
+		return NoneOurs
+	}
+	return NoneFound
+}
+
+// TakeOff notes that a video whose files are all gone is no longer on disk. It leaves Watch and can be
+// downloaded again. A *Refusal explains why not.
+func (q *Queue) TakeOff(ctx context.Context, itemID int64) error {
+	item, err := q.Store.GetItem(ctx, itemID)
+	if err != nil {
+		return err
+	}
+	if item.State != model.ItemHave {
+		return errNothingToDelete
+	}
+	files, err := q.Store.ListFiles(ctx, itemID)
+	if err != nil {
+		return err
+	}
+	fates, err := q.examine(ctx, files)
+	if err != nil {
+		return err
+	}
+	if slices.ContainsFunc(fates, func(fate filing.Fate) bool { return fate != filing.FateGone }) {
+		return &Refusal{Known: true, Text: "Some of this video's files are there after all, so it stays."}
+	}
+	if err := q.Store.MarkMissing(ctx, itemID); err != nil {
+		return err
+	}
+	q.Changes.Item(itemID)
+	q.Changes.Shows()
+	q.Changes.Setup()
+	return nil
+}
 
 // Doomed is one file of a video, and what deleting the video would do with it.
 type Doomed struct {
@@ -264,15 +306,15 @@ func (q *Queue) awayLibraries(ctx context.Context) ([]int64, error) {
 	return away, nil
 }
 
-// Excess returns what the limits of a subscription, as it is given, would delete. Videos on a disk that is
-// away count, because they go once it is back.
-func (q *Queue) Excess(ctx context.Context, show store.Show) ([]store.Spare, error) {
+// Excess returns what the limits of a subscription, as it is given, would delete, the newest first. Videos on a
+// disk that is away count, because they go once it is back. unclear is as in store.ListSpare.
+func (q *Queue) Excess(ctx context.Context, show store.Show) (spare []store.Spare, unclear int, err error) {
 	if show.Keep.IsZero() {
-		return nil, nil
+		return nil, 0, nil
 	}
 	away, err := q.awayLibraries(ctx)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	return q.spare(ctx, show, nil, away)
 }
@@ -280,23 +322,22 @@ func (q *Queue) Excess(ctx context.Context, show store.Show) ([]store.Spare, err
 // spare returns what limits delete, without the videos in the libraries skip. It passes over a video whose
 // own file someone has changed, replaced or moved: that is not dlish's to judge, so all of the video stays.
 // Of videos in the libraries unseen, that cannot be told.
-func (q *Queue) spare(ctx context.Context, show store.Show, skip, unseen []int64) ([]store.Spare, error) {
-	found, err := q.Store.ListSpare(ctx, show, skip)
+func (q *Queue) spare(ctx context.Context, show store.Show, skip, unseen []int64) (spare []store.Spare, unclear int, err error) {
+	found, unclear, err := q.Store.ListSpare(ctx, show, skip)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	var spare []store.Spare
 	for _, one := range found {
 		files, err := q.Store.ListFiles(ctx, one.ItemID)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if !slices.ContainsFunc(librariesOf(files), func(id int64) bool { return slices.Contains(unseen, id) }) && !q.isAsFiled(ctx, files) {
 			continue
 		}
 		spare = append(spare, one)
 	}
-	return spare, nil
+	return spare, unclear, nil
 }
 
 // isAsFiled reports whether a video's own file is certainly there as dlish left it.
@@ -324,7 +365,7 @@ func (q *Queue) expire(ctx context.Context, useDays bool) error {
 		if !useDays {
 			show.Keep.Days = 0
 		}
-		spare, err := q.spare(ctx, show, away, nil)
+		spare, _, err := q.spare(ctx, show, away, nil)
 		if err != nil {
 			return err
 		}

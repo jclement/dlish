@@ -65,10 +65,10 @@ func TestSubscribe(t *testing.T) {
 		t.Errorf("the show to watch: %+v", show)
 	}
 
-	change := SubscriptionChange{LibraryID: subscription.LibraryID, Paused: true}
+	change := SubscriptionChange{Paused: new(true)}
 	b.want(http.StatusOK, "PUT", path, change, &subscription)
 	b.want(http.StatusConflict, "POST", path+"/check", nil, nil)
-	b.want(http.StatusBadRequest, "PUT", path, SubscriptionChange{LibraryID: 99}, nil)
+	b.want(http.StatusBadRequest, "PUT", path, SubscriptionChange{LibraryID: new(int64(99))}, nil)
 	b.want(http.StatusConflict, "DELETE", fmt.Sprintf("/libraries/%d", subscription.LibraryID), nil, nil)
 	b.want(http.StatusOK, "DELETE", path, nil, nil)
 	b.want(http.StatusNotFound, "GET", path, nil, nil)

@@ -133,6 +133,9 @@ test("a limit says what it deletes, and a video goes only after a yes, by keyboa
   await page.getByRole("checkbox", { name: "Also delete videos that nobody has watched" }).press("Space");
   await page.getByLabel("Only the newest").press("Enter");
   await expect(page.getByRole("button", { name: "Go back" })).toBeFocused();
+  await expect(
+    page.getByRole("region", { name: "Videos that go" }).getByRole("listitem").first(),
+  ).toBeVisible();
   expect(await problems(page)).toEqual([]);
   await page.getByRole("button", { name: /^Delete \d+ videos? and save$/ }).press("Enter");
   await expect(page.getByText(/^Keep only the newest video/)).toBeVisible();

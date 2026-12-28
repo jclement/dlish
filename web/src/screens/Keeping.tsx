@@ -1,18 +1,19 @@
 // What a subscription keeps and skips: a sentence, and a form behind it. A limit that deletes videos
-// says how many first, and what is saved is exactly the limit that was counted.
+// says which first, and what is saved is exactly the limit that was counted. Only what the person changed is
+// sent: this page may be old, and would bring back what someone has changed since.
 import { useMutation } from "@tanstack/react-query";
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { ApiError, request } from "../api/client";
 import type { KeepPreview, KeepRequest, Subscription, SubscriptionChange } from "../api/gen/api";
-import { bytes, count } from "../lib/format";
 import { describeKeeping, draftOf, skipOf } from "../lib/keeping";
 import { toast } from "../ui/messages";
 import { FormError, Tick } from "../ui/parts";
+import { KeepQuestion } from "./KeepQuestion";
 import { SkipFields } from "./SkipFields";
 
 interface KeepingProps {
   subscription: Subscription;
-  save: (part: Partial<SubscriptionChange>) => Promise<unknown>;
+  save: (part: SubscriptionChange) => Promise<unknown>;
 }
 
 export function Keeping({ subscription, save }: KeepingProps) {
@@ -40,23 +41,36 @@ interface Counted {
   comes: KeepPreview;
 }
 
-const isSame = (a: KeepRequest, b: KeepRequest) =>
-  a.keep_last === b.keep_last && a.keep_days === b.keep_days && a.delete_unwatched === b.delete_unwatched;
+const isSame = (a?: KeepRequest, b?: KeepRequest) =>
+  a?.keep_last === b?.keep_last &&
+  a?.keep_days === b?.keep_days &&
+  a?.delete_unwatched === b?.delete_unwatched;
+
+/** The limits that differ from those the form began with, or nothing. */
+function changedLimits(from: Required<KeepRequest>, to: Required<KeepRequest>): KeepRequest | undefined {
+  if (isSame(from, to)) return undefined;
+  return {
+    ...(to.keep_last !== from.keep_last && { keep_last: to.keep_last }),
+    ...(to.keep_days !== from.keep_days && { keep_days: to.keep_days }),
+    ...(to.delete_unwatched !== from.delete_unwatched && { delete_unwatched: to.delete_unwatched }),
+  };
+}
 
 const whole = (text: string) => Math.max(0, Math.floor(Number(text) || 0));
 
 function KeepingForm({ subscription, save, close }: KeepingProps & { close: () => void }) {
+  const [before] = useState(subscription); // it may change while the form is open
   const [skip, setSkip] = useState(() => draftOf(subscription.skip));
   const [last, setLast] = useState(subscription.keep_last ? String(subscription.keep_last) : "");
   const [days, setDays] = useState(subscription.keep_days ? String(subscription.keep_days) : "");
   const [takesUnwatched, setTakesUnwatched] = useState(subscription.delete_unwatched);
   const [counted, setCounted] = useState<Counted>();
   const form = useRef<HTMLFormElement>(null);
-  const limits: KeepRequest = {
+  const limits = changedLimits(before, {
     keep_last: whole(last),
     keep_days: whole(days),
     delete_unwatched: takesUnwatched,
-  };
+  });
   // An answer can come after someone went on typing, so what counts is what the form says by then.
   const current = useRef(limits);
   current.current = limits;
@@ -65,18 +79,24 @@ function KeepingForm({ subscription, save, close }: KeepingProps & { close: () =
 
   const submit = useMutation({
     mutationFn: async (agreed?: Counted) => {
-      const wanted = agreed?.limits ?? limits;
+      const keep = agreed ? agreed.limits : limits;
       let comes = agreed?.comes;
-      if (!comes && (wanted.keep_last > 0 || wanted.keep_days > 0)) {
-        comes = await request<KeepPreview>("POST", `/subscriptions/${subscription.id}/keep-preview`, wanted);
-        if (comes.count) return setCounted({ limits: wanted, comes });
-        if (!isSame(wanted, current.current)) return;
+      if (keep && !comes) {
+        comes = await request<KeepPreview>("POST", `/subscriptions/${subscription.id}/keep-preview`, keep);
+        if (comes.videos.length || comes.unclear_count) return setCounted({ limits: keep, comes });
+        if (!isSame(keep, current.current)) return;
       }
+      const wanted = skipOf(skip);
+      const isSkipChanged = JSON.stringify(wanted) !== JSON.stringify(skipOf(draftOf(before.skip)));
       try {
-        await save({ keep: { ...wanted, agreed: comes?.item_ids ?? [] }, skip: skipOf(skip) });
+        if (keep || isSkipChanged)
+          await save({
+            ...(isSkipChanged && { skip: wanted }),
+            ...(keep && { keep, agreed: comes?.videos.map((video) => video.item_id) }),
+          });
       } catch (error) {
-        // The number has changed since it was told, so tell the new one.
-        if (error instanceof ApiError && error.keep) setCounted({ limits: wanted, comes: error.keep });
+        // The list has changed since it was shown, so show the new one.
+        if (keep && error instanceof ApiError && error.keep) setCounted({ limits: keep, comes: error.keep });
         throw error;
       }
       toast("Saved.");
@@ -113,8 +133,10 @@ function KeepingForm({ subscription, save, close }: KeepingProps & { close: () =
       </fieldset>
       <FormError error={submit.error} />
       {doomed ? (
-        <Confirm
-          doomed={doomed.comes}
+        <KeepQuestion
+          comes={doomed.comes}
+          verb="save"
+          safeText="Go back"
           isBusy={submit.isPending}
           agree={() => submit.mutate(doomed)}
           refuse={() => {
@@ -160,39 +182,5 @@ function Limit({
       />
       {unit}
     </label>
-  );
-}
-
-function Confirm({
-  doomed,
-  isBusy,
-  agree,
-  refuse,
-}: {
-  doomed: KeepPreview;
-  isBusy: boolean;
-  agree: () => void;
-  refuse: () => void;
-}) {
-  const safe = useRef<HTMLButtonElement>(null);
-  useEffect(() => safe.current?.focus(), []);
-  const videos = count(doomed.count, "video");
-  return (
-    <div role="alert">
-      <p>
-        <b>
-          This deletes {videos}, {bytes(doomed.size_bytes)}.
-        </b>{" "}
-        More follow by themselves as new ones arrive. dlish does not fetch them again unless you ask.
-      </p>
-      <p className="mt-3 flex flex-wrap gap-2">
-        <button type="button" className="btn" disabled={isBusy} onClick={agree}>
-          Delete {videos} and save
-        </button>
-        <button ref={safe} type="button" className="btn btn-text" onClick={refuse}>
-          Go back
-        </button>
-      </p>
-    </div>
   );
 }

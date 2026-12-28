@@ -254,9 +254,11 @@ type Subscription struct {
 	KeepLast        int          `json:"keep_last"`        // keeps this many of its newest videos; zero keeps all
 	KeepDays        int          `json:"keep_days"`        // keeps videos for so long after they arrive; zero is for ever
 	DeleteUnwatched bool         `json:"delete_unwatched"` // whether those limits also delete videos nobody has watched
-	Checking        bool         `json:"checking"`         // now
-	CheckedAt       *time.Time   `json:"checked_at,omitempty"`
-	NextCheck       *time.Time   `json:"next_check_at,omitempty"`
+	// UnclearCount is how many videos stay although there are more than KeepLast, as in KeepPreview.
+	UnclearCount int        `json:"unclear_count"`
+	Checking     bool       `json:"checking"` // now
+	CheckedAt    *time.Time `json:"checked_at,omitempty"`
+	NextCheck    *time.Time `json:"next_check_at,omitempty"`
 	// EveryHours is how often it is checked.
 	EveryHours int `json:"every_hours"`
 	// Problem is a sentence when the last check failed.
@@ -291,38 +293,41 @@ type ShowPlace struct {
 	Key       string `json:"key"`
 }
 
-// SubscriptionChange is what can be changed about a subscription. It replaces every setting except what it
-// keeps, which stays as it is without "keep". Videos already filed stay put.
+// SubscriptionChange changes what it names about a subscription. Everything else stays as it is, whatever the
+// page that sends it was showing. Videos already filed stay put.
 type SubscriptionChange struct {
-	LibraryID int64 `json:"library_id"`
-	ProfileID int64 `json:"profile_id"`
-	Paused    bool  `json:"paused"`
-	Skip      Skip  `json:"skip"`
-	// Keep changes what it keeps.
-	Keep *KeepChange `json:"keep,omitempty"`
+	LibraryID *int64 `json:"library_id,omitempty"`
+	ProfileID *int64 `json:"profile_id,omitempty"`
+	Paused    *bool  `json:"paused,omitempty"`
+	Skip      *Skip  `json:"skip,omitempty"`
+	// Keep changes the limits, which delete the videos beyond them.
+	Keep *KeepRequest `json:"keep,omitempty"`
+	// Agreed holds the videos of the KeepPreview that a person said yes to. If new limits, or going on after
+	// a pause, would delete another one, nothing changes, and the answer is an error with a fresh preview.
+	Agreed []int64 `json:"agreed,omitempty"`
 }
 
-// KeepChange sets the limits of a subscription, which deletes the videos beyond them. If that would delete
-// one that is not in agreed, nothing changes, and the answer is an error with a fresh preview.
-type KeepChange struct {
-	KeepLast        int     `json:"keep_last"`
-	KeepDays        int     `json:"keep_days"`
-	DeleteUnwatched bool    `json:"delete_unwatched"` // whether those limits also delete videos nobody has watched
-	Agreed          []int64 `json:"agreed"`           // item_ids of the KeepPreview that a person said yes to
-}
-
-// KeepRequest asks what a subscription would delete if it kept only so much. It changes nothing.
+// KeepRequest names limits to change. The others stay as they are.
 type KeepRequest struct {
-	KeepLast        int  `json:"keep_last"`
-	KeepDays        int  `json:"keep_days"`
-	DeleteUnwatched bool `json:"delete_unwatched"` // whether those limits also delete videos nobody has watched
+	KeepLast        *int  `json:"keep_last,omitempty"`
+	KeepDays        *int  `json:"keep_days,omitempty"`
+	DeleteUnwatched *bool `json:"delete_unwatched,omitempty"` // whether those limits also delete videos nobody has watched
 }
 
-// KeepPreview is the answer.
+// KeepPreview is what limits would delete.
 type KeepPreview struct {
-	Count     int     `json:"count"`
-	SizeBytes int64   `json:"size_bytes"`
-	ItemIDs   []int64 `json:"item_ids"`
+	SizeBytes int64         `json:"size_bytes"`
+	Videos    []DoomedVideo `json:"videos"` // the newest first
+	// UnclearCount is how many videos stay because neither dates nor the listing tell whether they are among
+	// the newest.
+	UnclearCount int `json:"unclear_count"`
+}
+
+// DoomedVideo is one that a limit would delete.
+type DoomedVideo struct {
+	ItemID      int64      `json:"item_id"`
+	Title       string     `json:"title"`
+	PublishedAt *time.Time `json:"published_at,omitempty"`
 }
 
 // ---- Items and jobs ----
@@ -339,8 +344,8 @@ type Item struct {
 	Job         *Job            `json:"job,omitempty"`
 }
 
-// DeletePreview says what deleting a video would do now, file by file. If goes and stays are both empty,
-// none of its files are where dlish put them, and deleting is refused.
+// DeletePreview says what deleting a video would do now, file by file. If no file goes, deleting is refused.
+// If none stays either, none is where dlish put it, and POST /items/{id}/missing notes that.
 type DeletePreview struct {
 	Goes []File `json:"goes"`
 	// Stays are files that dlish did not write, or that have changed since.

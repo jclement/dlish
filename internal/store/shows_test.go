@@ -178,7 +178,7 @@ func TestMigrationKeepsStep3(t *testing.T) {
 	}
 	// Nobody noted whether dlish wrote an old file. A person may delete it, but nothing does so by itself.
 	show.Keep = Keep{Days: 1, Unwatched: true}
-	must(t, s.SaveSubscription(ctx, show))
+	save(t, s, show)
 	if gone, err := s.Expire(ctx, 1, []int64{4}, true); err != nil || len(gone) != 0 {
 		t.Errorf("deleted %v, %v", gone, err)
 	}
@@ -413,7 +413,7 @@ func TestRecordCheck(t *testing.T) {
 
 	// Moved to another library while the site was answering.
 	got.LibraryID = 3
-	must(t, s.SaveSubscription(ctx, got))
+	save(t, s, got)
 	tally, err := s.RecordCheck(ctx, show.ID, Check{Entries: listed("b"), Next: later}, route)
 	must(t, err)
 	item, err := s.GetItem(ctx, tally.Added[0])
@@ -424,7 +424,7 @@ func TestRecordCheck(t *testing.T) {
 
 	wantErr(t, s.DeleteLibrary(ctx, 3), ErrInUse)
 	got.Paused = true
-	must(t, s.SaveSubscription(ctx, got))
+	save(t, s, got)
 	for _, end := range []func() error{func() error { return nil }, func() error { return s.Unsubscribe(ctx, show.ID) }} {
 		must(t, end())
 		if tally, err = s.RecordCheck(ctx, show.ID, Check{Entries: listed("c"), Next: later}, route); err != nil || len(tally.Added) != 0 {

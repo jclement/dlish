@@ -32,8 +32,10 @@ func (k Keep) IsZero() bool { return k.Last <= 0 && k.Days <= 0 }
 
 // Spare is a video that a limit would delete.
 type Spare struct {
-	ItemID int64
-	Bytes  int64
+	ItemID      int64
+	Title       string
+	PublishedAt time.Time // zero if unknown
+	Bytes       int64
 }
 
 // held is a video that a show has, with what decides whether it goes.
@@ -57,8 +59,8 @@ func listHeld(ctx context.Context, q querier, show Show, now time.Time, away []i
 		args = append(args, id)
 	}
 	args = append(args, show.Keep.Days, now.AddDate(0, 0, -show.Keep.Days).UnixMilli(), show.ID, show.ID)
-	rows, err := q.QueryContext(ctx, `SELECT item.id, (SELECT COALESCE(SUM(size), 0) FROM file WHERE item_id = item.id), item.published_at,
-			(SELECT MAX(place) FROM show_entry WHERE show_id = show.id AND item_id = item.id),
+	rows, err := q.QueryContext(ctx, `SELECT item.id, item.title, (SELECT COALESCE(SUM(size), 0) FROM file WHERE item_id = item.id), item.published_at,
+			(SELECT MAX(place) FROM show_entry WHERE show_id = show.id AND item_id = item.id) AS place,
 			item.show_id IS show.id AND item.asked = 0 AND item.created_at >= show.subscribed_at
 				AND (? OR EXISTS (SELECT 1 FROM watch WHERE item_id = item.id AND watched_at IS NOT NULL))
 				AND NOT EXISTS (SELECT 1 FROM watch WHERE item_id = item.id AND updated_at > ?)
@@ -70,9 +72,10 @@ func listHeld(ctx context.Context, q querier, show Show, now time.Time, away []i
 				AND item.arrived_at >= MAX(show.subscribed_at, item.created_at, COALESCE(item.published_at, 0)), 0)
 		FROM show JOIN item ON item.id IN (SELECT item_id FROM show_entry WHERE show_id = ? AND wanted = 1)
 		WHERE show.id = ? AND item.state = 'have'
-		ORDER BY item.published_at DESC, item.id`, args...)
+		ORDER BY item.published_at DESC, place DESC, item.id`, args...)
 	return collect(rows, err, func(row scanner) (one held, err error) {
-		err = row.Scan(&one.ItemID, &one.Bytes, &one.published, &one.place, &one.mayGo, &one.isOld)
+		err = row.Scan(&one.ItemID, &one.Title, &one.Bytes, &one.published, &one.place, &one.mayGo, &one.isOld)
+		one.PublishedAt = fromMillis(one.published)
 		return one, err
 	})
 }
@@ -80,18 +83,15 @@ func listHeld(ctx context.Context, q querier, show Show, now time.Time, away []i
 const day = 24 * 60 * 60 * 1000 // in milliseconds
 
 // isNewer reports whether a video is certainly newer than another. Dates decide, and where they are equal
-// or missing the listing's order does, unless that contradicts the dates elsewhere: see isInOrder. A date
+// or missing the listing's order does, unless that contradicts the dates anywhere: see isInOrder. A date
 // without a time of day says nothing about other videos of that day.
 //
 // It never runs in a circle, so of any number of videos at least one has none newer.
 func isNewer(a, b held, isOrdered bool) bool {
 	isPlaced := a.place.Valid && b.place.Valid && a.place.Int64 > b.place.Int64
-	if !a.published.Valid || !b.published.Valid {
-		return isOrdered && isPlaced
-	}
 	one, other := a.published.Int64, b.published.Int64
-	if one == other {
-		return isPlaced
+	if !a.published.Valid || !b.published.Valid || one == other {
+		return isOrdered && isPlaced
 	}
 	isWholeDay := one%day == 0 || other%day == 0
 	return one > other && (!isWholeDay || one/day != other/day)
@@ -104,46 +104,85 @@ func isInOrder(videos []held) bool {
 	return slices.IsSortedFunc(placed, func(a, b held) int { return cmp.Compare(b.published.Int64, a.published.Int64) })
 }
 
-// hasNewer reports whether at least count videos are certainly newer than one.
-func hasNewer(videos []held, one held, count int, isOrdered bool) bool {
-	for _, other := range videos {
-		if count <= 0 {
-			break
-		}
-		if isNewer(other, one, isOrdered) {
-			count--
+// beyond says which videos the limits leave over, and how many stay because nobody can tell whether they are
+// among the newest. A video is over the number if that many are certainly newer, and if every video that the
+// limit keeps is certainly newer too: a limit never deletes a video while it keeps an older one. Those that
+// something else keeps do not count for that.
+func beyond(videos []held, last int) (goes []bool, unclear int) {
+	isOrdered := isInOrder(videos)
+	goes = make([]bool, len(videos))
+	var kept []int
+	for i, one := range videos {
+		goes[i] = one.mayGo && (one.isOld || last > 0 && countNewer(videos, one, isOrdered) >= last)
+		if one.mayGo && !goes[i] {
+			kept = append(kept, i)
 		}
 	}
-	return count <= 0
+	for len(kept) > 0 { // what stays may in turn keep others
+		stays := videos[kept[0]]
+		kept = kept[1:]
+		for i, one := range videos {
+			if goes[i] && !one.isOld && !isNewer(stays, one, isOrdered) {
+				goes[i] = false
+				kept = append(kept, i)
+			}
+		}
+	}
+	for i, one := range videos {
+		if last > 0 && one.mayGo && !goes[i] && countOlder(videos, one, isOrdered) < len(videos)-last {
+			unclear++
+		}
+	}
+	return goes, unclear
 }
 
-// findSpare is the one place that decides what a limit deletes, for counting and for deleting.
-func findSpare(ctx context.Context, q querier, show Show, now time.Time, away []int64) ([]Spare, error) {
+// countNewer counts the videos that are certainly newer than one.
+func countNewer(videos []held, one held, isOrdered bool) (count int) {
+	for _, other := range videos {
+		if isNewer(other, one, isOrdered) {
+			count++
+		}
+	}
+	return count
+}
+
+func countOlder(videos []held, one held, isOrdered bool) (count int) {
+	for _, other := range videos {
+		if isNewer(one, other, isOrdered) {
+			count++
+		}
+	}
+	return count
+}
+
+// findSpare is the one place that decides what a limit deletes, for counting and for deleting. The newest
+// comes first. unclear is as in beyond.
+func findSpare(ctx context.Context, q querier, show Show, now time.Time, away []int64) (spare []Spare, unclear int, err error) {
 	if show.Keep.IsZero() {
-		return nil, nil
+		return nil, 0, nil
 	}
 	videos, err := listHeld(ctx, q, show, now, away)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	var spare []Spare
-	isOrdered := isInOrder(videos)
-	for _, one := range videos {
-		if one.mayGo && (one.isOld || show.Keep.Last > 0 && hasNewer(videos, one, show.Keep.Last, isOrdered)) {
+	goes, unclear := beyond(videos, show.Keep.Last)
+	for i, one := range videos {
+		if goes[i] {
 			spare = append(spare, one.Spare)
 		}
 	}
-	return spare, nil
+	return spare, unclear, nil
 }
 
-// ListSpare returns what the limits of show, as it is given, would delete now. It leaves out videos in the
-// libraries away.
-func (s *Store) ListSpare(ctx context.Context, show Show, away []int64) ([]Spare, error) {
-	spare, err := findSpare(ctx, s.db, show, s.now(), away)
+// ListSpare returns what the limits of show, as it is given, would delete now, the newest first. It leaves
+// out videos in the libraries away. unclear is how many others stay only because neither dates nor the
+// listing tell whether they are among the newest.
+func (s *Store) ListSpare(ctx context.Context, show Show, away []int64) (spare []Spare, unclear int, err error) {
+	spare, unclear, err = findSpare(ctx, s.db, show, s.now(), away)
 	if err != nil {
-		return nil, fmt.Errorf("looking for what subscription %d would delete: %w", show.ID, err)
+		return nil, 0, fmt.Errorf("looking for what subscription %d would delete: %w", show.ID, err)
 	}
-	return spare, nil
+	return spare, unclear, nil
 }
 
 // Expire marks as deleted those of the given videos that a subscription still does not keep, and returns
@@ -157,7 +196,7 @@ func (s *Store) Expire(ctx context.Context, showID int64, among []int64, useDays
 		if !useDays {
 			show.Keep.Days = 0
 		}
-		spare, err := findSpare(ctx, tx, show, s.now(), nil)
+		spare, _, err := findSpare(ctx, tx, show, s.now(), nil)
 		if err != nil {
 			return err
 		}
@@ -185,7 +224,7 @@ func (s *Store) HasRoom(ctx context.Context, show Show, item Item) (bool, error)
 	if show.Keep.Last <= 0 || !show.Keep.Unwatched || show.Paused || item.ShowID != show.ID {
 		return true, nil
 	}
-	one := held{published: sql.NullInt64{Int64: item.Media.PublishedAt.UnixMilli(), Valid: !item.Media.PublishedAt.IsZero()}}
+	one := held{mayGo: true, published: sql.NullInt64{Int64: item.Media.PublishedAt.UnixMilli(), Valid: !item.Media.PublishedAt.IsZero()}}
 	var isEarlier bool
 	err := s.db.QueryRowContext(ctx, `SELECT item.created_at < show.subscribed_at, (SELECT MAX(place) FROM show_entry WHERE show_id = show.id AND item_id = item.id)
 		FROM show JOIN item ON item.id = ? WHERE show.id = ?`, item.ID, show.ID).Scan(&isEarlier, &one.place)
@@ -196,8 +235,12 @@ func (s *Store) HasRoom(ctx context.Context, show Show, item Item) (bool, error)
 	if err != nil {
 		return false, fmt.Errorf("counting newer videos of show %d: %w", show.ID, err)
 	}
-	videos = slices.DeleteFunc(videos, func(other held) bool { return other.ItemID == item.ID })
-	return isEarlier || !hasNewer(videos, one, show.Keep.Last, isInOrder(append(videos, one))), nil
+	videos = append(slices.DeleteFunc(videos, func(other held) bool { return other.ItemID == item.ID }), one)
+	for i := range videos {
+		videos[i].isOld = false // only the number counts here
+	}
+	goes, _ := beyond(videos, show.Keep.Last)
+	return isEarlier || !goes[len(goes)-1], nil
 }
 
 // ShowsWanting returns the shows that want an item, rather than only list it.

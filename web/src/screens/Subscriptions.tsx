@@ -2,7 +2,8 @@
 // side on a wide screen, and one after the other on a phone.
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { request } from "../api/client";
+import { useRef } from "react";
+import { ApiError, request } from "../api/client";
 import type { LeftOut, Subscription, SubscriptionChange } from "../api/gen/api";
 import { keys, useLibraries, useSubscription, useSubscriptions } from "../api/queries";
 import { ago, bytes, count } from "../lib/format";
@@ -13,6 +14,7 @@ import { LoadError, Loading, Tape, Thumb, useTitle } from "../ui/parts";
 import { VideoRow } from "../ui/video";
 import { QualityOptions } from "./addParts";
 import { Keeping } from "./Keeping";
+import { KeepQuestion, unclearText } from "./KeepQuestion";
 
 export function Subscriptions({ show }: { show: number | undefined }) {
   const list = useSubscriptions();
@@ -147,6 +149,7 @@ function Details({ id }: { id: number }) {
         </p>
       )}
       <LeftOutNote leftOut={subscription.left_out} />
+      {subscription.unclear_count > 0 && <p className="mt-2">{unclearText(subscription.unclear_count)}</p>}
       <Actions subscription={subscription} />
       <h3 className="mt-7 mb-3">Latest videos</h3>
       {latest.length ? (
@@ -210,22 +213,19 @@ function SignIn({ site }: { site: string }) {
 }
 
 /**
- * Saves a change and puts the answer on screen. It never sends the limits unless they are what is changed:
- * this page may be old, and would bring back a limit that someone has lifted since.
+ * Saves a change and puts the answer on screen. It sends nothing but the change: this page may be old, and
+ * would bring back what someone has changed since.
  */
 function useSave(subscription: Subscription) {
   const client = useQueryClient();
   return useMutation({
-    mutationFn: (part: Partial<SubscriptionChange>) =>
-      request<Subscription>("PUT", `/subscriptions/${subscription.id}`, {
-        library_id: subscription.library_id,
-        profile_id: subscription.profile_id,
-        paused: subscription.paused,
-        skip: subscription.skip,
-        ...part,
-      }),
+    mutationFn: (part: SubscriptionChange) =>
+      request<Subscription>("PUT", `/subscriptions/${subscription.id}`, part),
     onSuccess: (saved) => client.setQueryData(keys.subscription(saved.id), saved),
-    onError: (error, part) => part.keep || toastError(error), // that form shows its own
+    onError: (error, part) => {
+      const isShown = part.keep || part.skip || (error instanceof ApiError && error.keep);
+      if (!isShown) toastError(error);
+    },
     onSettled: () => client.invalidateQueries({ queryKey: keys.subscriptions }),
   });
 }
@@ -292,6 +292,32 @@ function Actions({ subscription }: { subscription: Subscription }) {
     },
     onError: toastError,
   });
+  const resume = useRef<HTMLButtonElement>(null);
+  // Going on can delete at once what became too much meanwhile. The server asks first.
+  // The button is back only after a change is on screen.
+  const focusButton = () => setTimeout(() => resume.current?.focus());
+  const doomed = paused && save.error instanceof ApiError ? save.error.keep : undefined;
+  if (doomed)
+    return (
+      <div className="mt-4 bg-panel p-4.5">
+        <KeepQuestion
+          comes={doomed}
+          verb="resume"
+          safeText="Stay paused"
+          isBusy={save.isPending}
+          agree={() =>
+            save.mutate(
+              { paused: false, agreed: doomed.videos.map((video) => video.item_id) },
+              { onSuccess: focusButton },
+            )
+          }
+          refuse={() => {
+            save.reset();
+            focusButton();
+          }}
+        />
+      </div>
+    );
   return (
     <div className="mt-4 flex flex-wrap gap-2">
       {watch && (
@@ -310,6 +336,7 @@ function Actions({ subscription }: { subscription: Subscription }) {
         </button>
       )}
       <button
+        ref={resume}
         type="button"
         className={`btn ${paused ? "btn-go" : ""}`}
         disabled={save.isPending}

@@ -145,7 +145,7 @@ func (q *Queue) look(ctx context.Context, show store.Show) (store.Check, error) 
 			return result, err
 		}
 	}
-	result.Entries, result.Order, result.Listed = unseen(listing.Entries, show, seen), newestFirst(listing.Entries), true
+	result.Entries, result.Order, result.Listed = unseen(listing.Entries, show, seen), newestFirst(listing), true
 	result.Poster, result.Fanart = listing.Poster, listing.Fanart
 	return result, nil
 }

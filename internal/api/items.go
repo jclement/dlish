@@ -317,6 +317,22 @@ func (s *Server) deleteItem(_ http.ResponseWriter, r *http.Request) (any, error)
 	return DeletedItem{Item: shown, Left: append([]string{}, deleted.Left...), Problem: deleted.Problem}, err
 }
 
+// postMissing takes a video whose files are gone off the list of what is on disk.
+func (s *Server) postMissing(_ http.ResponseWriter, r *http.Request) (any, error) {
+	id, err := pathID(r)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.Queue.TakeOff(r.Context(), id); err != nil {
+		return nil, err
+	}
+	item, err := s.Store.GetItem(r.Context(), id)
+	if err != nil {
+		return nil, err
+	}
+	return s.showItem(r.Context(), item)
+}
+
 func (s *Server) postItem(_ http.ResponseWriter, r *http.Request) (any, error) {
 	wanted, err := decode[AddRequest](r)
 	if err != nil {

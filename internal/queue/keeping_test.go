@@ -29,9 +29,10 @@ func (w *world) again(link string) store.Item {
 // keep changes what a subscription keeps and leaves out.
 func (w *world) keep(show store.Show, keep store.Keep, skip model.Skip) {
 	w.t.Helper()
-	show = w.show(show.ID)
-	show.Keep, show.Skip = keep, skip
-	w.must(w.store.SaveSubscription(w.t.Context(), show))
+	w.must(w.store.ChangeSubscription(w.t.Context(), show.ID, func(now *store.Show) error {
+		now.Keep, now.Skip = keep, skip
+		return nil
+	}))
 	w.queue.Tidy()
 }
 
@@ -357,21 +358,31 @@ func TestKeepsTheNewestWithoutDates(t *testing.T) {
 
 func TestNewestFirst(t *testing.T) {
 	day := func(n int) time.Time { return time.Date(2026, 12, n, 0, 0, 0, 0, time.UTC) }
+	youtube := model.Listing{Source: model.SourceChannel, Site: "youtube.com", ID: filmsID}
 	for name, test := range map[string]struct {
 		entries []model.ListingEntry
 		want    string
 	}{
-		"nothing known":     {[]model.ListingEntry{{ID: "a"}, {ID: "b"}}, "a b"},
-		"the newest first":  {[]model.ListingEntry{{ID: "a", PublishedAt: day(2)}, {ID: "b", PublishedAt: day(1)}}, "a b"},
-		"the oldest first":  {[]model.ListingEntry{{ID: "a", PublishedAt: day(1)}, {ID: "b", PublishedAt: day(1)}, {ID: "c", PublishedAt: day(2)}}, "c b a"},
-		"episodes count up": {[]model.ListingEntry{{ID: "a", Season: 1, Episode: 9}, {ID: "b", Season: 2, Episode: 1}}, "b a"},
-		"mixed":             {[]model.ListingEntry{{ID: "a", PublishedAt: day(1)}, {ID: "b", PublishedAt: day(3)}, {ID: "c", PublishedAt: day(2)}}, "a b c"},
-		"several lists":     {[]model.ListingEntry{{ID: "a", Tab: 1}, {ID: "b", Tab: 2}}, ""},
-		"empty":             {nil, ""},
+		"nothing known":             {[]model.ListingEntry{{ID: "a"}, {ID: "b"}}, "a b"},
+		"the newest first":          {[]model.ListingEntry{{ID: "a", PublishedAt: day(2)}, {ID: "b", PublishedAt: day(1)}}, "a b"},
+		"the oldest first":          {[]model.ListingEntry{{ID: "a", PublishedAt: day(1)}, {ID: "b", PublishedAt: day(1)}, {ID: "c", PublishedAt: day(2)}}, "c b a"},
+		"episodes count up":         {[]model.ListingEntry{{ID: "a", Season: 1, Episode: 9}, {ID: "b", Season: 2, Episode: 1}}, "b a"},
+		"mixed":                     {[]model.ListingEntry{{ID: "a", PublishedAt: day(1)}, {ID: "b", PublishedAt: day(3)}, {ID: "c", PublishedAt: day(2)}}, ""},
+		"numbers and dates at odds": {[]model.ListingEntry{{ID: "a", PublishedAt: day(1), Episode: 2}, {ID: "b", PublishedAt: day(3), Episode: 1}}, ""},
+		"rough dates of one day": {[]model.ListingEntry{{ID: "a", PublishedAt: day(1), IsRough: true},
+			{ID: "b", PublishedAt: day(1).Add(time.Minute), IsRough: true}}, "a b"},
+		"several lists": {[]model.ListingEntry{{ID: "a", Tab: 1}, {ID: "b", Tab: 2}}, ""},
+		"empty":         {nil, ""},
 	} {
-		if got := strings.ReplaceAll(strings.Join(newestFirst(test.entries), ""), " ", ""); got != strings.ReplaceAll(test.want, " ", "") {
+		youtube.Entries = test.entries
+		if got := strings.ReplaceAll(strings.Join(newestFirst(youtube), ""), " ", ""); got != strings.ReplaceAll(test.want, " ", "") {
 			t.Errorf("%s: %s, want %s", name, got, test.want)
 		}
+	}
+	elsewhere := model.Listing{Source: model.SourceChannel, Site: "example.test", Entries: []model.ListingEntry{{ID: "a"}, {ID: "b"}}}
+	playlist := model.Listing{Source: model.SourcePlaylist, Site: "youtube.com", ID: "PL1", Entries: elsewhere.Entries}
+	if newestFirst(elsewhere) != nil || newestFirst(playlist) != nil {
+		t.Error("the order of an undated playlist or a channel elsewhere counts")
 	}
 }
 
@@ -410,7 +421,7 @@ func TestKeepingPassesOverWhatSomeoneChanged(t *testing.T) {
 			w.must(change(w, w.path("[b]", ".mkv")))
 			before := len(w.tree())
 			w.keep(show, store.Keep{Last: 1, Unwatched: true}, model.Skip{})
-			if comes, err := w.queue.Excess(t.Context(), w.show(show.ID)); err != nil || len(comes) != 1 {
+			if comes, _, err := w.queue.Excess(t.Context(), w.show(show.ID)); err != nil || len(comes) != 1 {
 				t.Errorf("would delete %+v, %v", comes, err)
 			}
 			w.queue.tidy(t.Context(), true)
@@ -447,10 +458,53 @@ func TestDeleteFindsNothing(t *testing.T) {
 	if _, err := w.queue.Delete(t.Context(), item.ID); !isKnown(err) || err.Error() != NoneFound {
 		t.Errorf("err = %v", err)
 	}
-	kept, err := w.store.ListFiles(t.Context(), item.ID)
+	w.wantRecord(item.ID, model.ItemHave, len(files))
+	// What can be done is to take it off the list, but not while one of its files is there.
+	first := filepath.Join(w.library.Path, files[0].Path)
+	w.must(os.Rename(first+".away", first))
+	if err := w.queue.TakeOff(t.Context(), item.ID); !isKnown(err) {
+		t.Errorf("taken off although a file is there: %v", err)
+	}
+	w.wantRecord(item.ID, model.ItemHave, len(files))
+	w.must(os.Rename(first, first+".away"))
+	w.must(w.queue.TakeOff(t.Context(), item.ID))
+	w.wantRecord(item.ID, model.ItemMissing, len(files))
+	if len(w.tree()) != len(files) {
+		t.Errorf("on disk: %q", w.tree())
+	}
+}
+
+func (w *world) wantRecord(id int64, state model.ItemState, files int) {
+	w.t.Helper()
+	kept, err := w.store.ListFiles(w.t.Context(), id)
 	w.must(err)
-	if got, err := w.store.GetItem(t.Context(), item.ID); err != nil || got.State != model.ItemHave || len(kept) != len(files) {
-		t.Errorf("%s with %d files, %v", got.State, len(kept), err)
+	if got, err := w.store.GetItem(w.t.Context(), id); err != nil || got.State != state || len(kept) != files {
+		w.t.Errorf("%s with %d files, %v; want %s with %d", got.State, len(kept), err, state, files)
+	}
+}
+
+// Some shares show every time an hour off after a change to summer time.
+func TestDeleteWhenEveryTimeMoved(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.start()
+	item := w.add(w.fake.Video("example.test", "one", nil))
+	w.untilJob(item, model.JobDone)
+	w.must(w.stop())
+	files, err := w.store.ListFiles(t.Context(), item.ID)
+	w.must(err)
+	for _, file := range files {
+		path := filepath.Join(w.library.Path, file.Path)
+		info, err := os.Stat(path)
+		w.must(err)
+		w.must(os.Chtimes(path, info.ModTime(), info.ModTime().Add(time.Hour)))
+	}
+	if _, err := w.queue.Delete(t.Context(), item.ID); !isKnown(err) || err.Error() != NoneOurs {
+		t.Errorf("err = %v", err)
+	}
+	w.wantRecord(item.ID, model.ItemHave, len(files))
+	if len(w.tree()) != len(files) {
+		t.Errorf("on disk: %q", w.tree())
 	}
 }
 

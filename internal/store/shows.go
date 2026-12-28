@@ -703,21 +703,35 @@ func (s *Store) TotalsByShow(ctx context.Context) (map[int64]ShowTotals, error) 
 	return totals, nil
 }
 
-// SaveSubscription changes where a subscription's new videos go, what it leaves out and keeps, and
-// whether it is paused. One that is taken up again is checked at once.
-func (s *Store) SaveSubscription(ctx context.Context, show Show) error {
+// ChangeSubscription lets change set where a subscription's new videos go, what it leaves out and keeps, and
+// whether it is paused. It reads and writes in one transaction, so nothing that someone else has just changed
+// is written back. One that is taken up again is checked at once.
+func (s *Store) ChangeSubscription(ctx context.Context, id int64, change func(*Show) error) error {
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		show, err := scanShow(tx.QueryRowContext(ctx, "SELECT "+showColumns+" FROM show WHERE id = ? AND subscribed = 1", id))
+		if err != nil {
+			return translate(err)
+		}
+		if err := change(&show); err != nil {
+			return err
+		}
+		return s.saveSubscription(ctx, tx, show)
+	})
+	if err != nil {
+		return fmt.Errorf("changing subscription %d: %w", id, err)
+	}
+	return nil
+}
+
+func (s *Store) saveSubscription(ctx context.Context, tx *sql.Tx, show Show) error {
 	skip, err := toJSON(show.Skip)
 	if err != nil {
 		return err
 	}
-	if err := execOne(ctx, s.db, `UPDATE show SET library_id = ?, profile_id = ?, skip_json = ?, keep_last = ?, keep_days = ?, delete_unwatched = ?,
+	return execOne(ctx, tx, `UPDATE show SET library_id = ?, profile_id = ?, skip_json = ?, keep_last = ?, keep_days = ?, delete_unwatched = ?,
 			next_check_at = CASE WHEN paused = 1 AND ? = 0 THEN ? ELSE next_check_at END, paused = ?
 			WHERE id = ? AND subscribed = 1`, nullID(show.LibraryID), nullID(show.ProfileID), skip, show.Keep.Last, show.Keep.Days,
-		show.Keep.Unwatched, show.Paused, s.now().UnixMilli(), show.Paused,
-		show.ID); err != nil {
-		return fmt.Errorf("changing subscription %d: %w", show.ID, err)
-	}
-	return nil
+		show.Keep.Unwatched, show.Paused, s.now().UnixMilli(), show.Paused, show.ID)
 }
 
 // HurryCheck makes a subscription due now, for a look at its whole listing.

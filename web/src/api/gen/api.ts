@@ -305,6 +305,10 @@ export interface Subscription {
   keep_last: number /* int */; // keeps this many of its newest videos; zero keeps all
   keep_days: number /* int */; // keeps videos for so long after they arrive; zero is for ever
   delete_unwatched: boolean; // whether those limits also delete videos nobody has watched
+  /**
+   * UnclearCount is how many videos stay although there are more than KeepLast, as in KeepPreview.
+   */
+  unclear_count: number /* int */;
   checking: boolean; // now
   checked_at?: string;
   next_check_at?: string;
@@ -360,44 +364,51 @@ export interface ShowPlace {
   key: string;
 }
 /**
- * SubscriptionChange is what can be changed about a subscription. It replaces every setting except what it
- * keeps, which stays as it is without "keep". Videos already filed stay put.
+ * SubscriptionChange changes what it names about a subscription. Everything else stays as it is, whatever the
+ * page that sends it was showing. Videos already filed stay put.
  */
 export interface SubscriptionChange {
-  library_id: number /* int64 */;
-  profile_id: number /* int64 */;
-  paused: boolean;
-  skip: Skip;
+  library_id?: number /* int64 */;
+  profile_id?: number /* int64 */;
+  paused?: boolean;
+  skip?: Skip;
   /**
-   * Keep changes what it keeps.
+   * Keep changes the limits, which delete the videos beyond them.
    */
-  keep?: KeepChange;
+  keep?: KeepRequest;
+  /**
+   * Agreed holds the videos of the KeepPreview that a person said yes to. If new limits, or going on after
+   * a pause, would delete another one, nothing changes, and the answer is an error with a fresh preview.
+   */
+  agreed?: number /* int64 */[];
 }
 /**
- * KeepChange sets the limits of a subscription, which deletes the videos beyond them. If that would delete
- * one that is not in agreed, nothing changes, and the answer is an error with a fresh preview.
- */
-export interface KeepChange {
-  keep_last: number /* int */;
-  keep_days: number /* int */;
-  delete_unwatched: boolean; // whether those limits also delete videos nobody has watched
-  agreed: number /* int64 */[]; // item_ids of the KeepPreview that a person said yes to
-}
-/**
- * KeepRequest asks what a subscription would delete if it kept only so much. It changes nothing.
+ * KeepRequest names limits to change. The others stay as they are.
  */
 export interface KeepRequest {
-  keep_last: number /* int */;
-  keep_days: number /* int */;
-  delete_unwatched: boolean; // whether those limits also delete videos nobody has watched
+  keep_last?: number /* int */;
+  keep_days?: number /* int */;
+  delete_unwatched?: boolean; // whether those limits also delete videos nobody has watched
 }
 /**
- * KeepPreview is the answer.
+ * KeepPreview is what limits would delete.
  */
 export interface KeepPreview {
-  count: number /* int */;
   size_bytes: number /* int64 */;
-  item_ids: number /* int64 */[];
+  videos: DoomedVideo[]; // the newest first
+  /**
+   * UnclearCount is how many videos stay because neither dates nor the listing tell whether they are among
+   * the newest.
+   */
+  unclear_count: number /* int */;
+}
+/**
+ * DoomedVideo is one that a limit would delete.
+ */
+export interface DoomedVideo {
+  item_id: number /* int64 */;
+  title: string;
+  published_at?: string;
 }
 /**
  * Item is a video dlish knows, with its unfinished job if there is one.
@@ -413,8 +424,8 @@ export interface Item {
   job?: Job;
 }
 /**
- * DeletePreview says what deleting a video would do now, file by file. If goes and stays are both empty,
- * none of its files are where dlish put them, and deleting is refused.
+ * DeletePreview says what deleting a video would do now, file by file. If no file goes, deleting is refused.
+ * If none stays either, none is where dlish put it, and POST /items/{id}/missing notes that.
  */
 export interface DeletePreview {
   goes: File[];

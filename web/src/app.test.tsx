@@ -2,7 +2,8 @@
 import { act, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { request } from "./api/client";
-import type { Item, Subscription, SubscriptionChange, WatchFront } from "./api/gen/api";
+import type { Item, Subscription, WatchFront } from "./api/gen/api";
+import { published } from "./lib/format";
 import { FakeEventSource, openApp } from "./test-app";
 
 const DEPOT = "https://www.youtube.com/watch?v=MOCK-new";
@@ -432,9 +433,6 @@ describe("subscriptions", () => {
     expect(await screen.findByText(/^Keep only the newest video, watched or not, but skip/)).toBeDefined();
   });
 
-  const limitsSent = (saved: unknown[]) =>
-    saved.map((change) => (change as SubscriptionChange).keep).filter((keep) => keep !== undefined);
-
   /** Notes what is saved, and lets a test hold back the answer to a preview. */
   function watchSaves() {
     const saved: unknown[] = [];
@@ -474,7 +472,7 @@ describe("subscriptions", () => {
     const agree = screen.queryByRole("button", { name: /and save$/ });
     if (agree) await user.click(agree);
     await screen.findByText(/^Keep only the newest 2 videos/);
-    expect(limitsSent(saved)).toMatchObject([{ keep_last: 2, delete_unwatched: true }]);
+    expect(saved).toEqual([{ keep: { keep_last: 2, delete_unwatched: true }, agreed: expect.any(Array) }]);
   });
 
   it("does not save a limit that was changed while an empty count was on its way", async () => {
@@ -509,19 +507,81 @@ describe("subscriptions", () => {
     await waitFor(() => expect(answers).toHaveLength(1));
     await mark(true); // after the server counted none, someone finishes watching it
     await act(async () => answers[0]?.());
-    expect(await screen.findByText(/other videos than you agreed to/)).toBeDefined();
+    expect(await screen.findByText(/videos that you have not agreed to/)).toBeDefined();
     await user.click(await screen.findByRole("button", { name: "Delete 1 video and save" }));
     expect(await screen.findByText(/^Keep only the newest video/)).toBeDefined();
   });
 
-  it("does not send the limits with any other change", async () => {
+  it("sends only what was changed", async () => {
     const { user } = openApp("/subscriptions");
     const pause = await screen.findByRole("button", { name: "Pause" });
     const { saved } = watchSaves();
     await user.click(pause);
-    await screen.findByRole("button", { name: "Resume" });
-    expect(saved).toHaveLength(1);
-    expect(limitsSent(saved)).toEqual([]);
+    await user.click(await screen.findByRole("button", { name: "Resume" }));
+    await screen.findByRole("button", { name: "Pause" });
+    await user.click(screen.getByRole("button", { name: "Change what it keeps" }));
+    await user.click(screen.getByRole("checkbox", { name: "Shorts" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByRole("button", { name: "Change what it keeps" });
+    expect(saved).toEqual([
+      { paused: true },
+      { paused: false },
+      { skip: expect.objectContaining({ shorts: false, members_only: true }) },
+    ]);
+  });
+
+  it("names the videos that a limit deletes, the newest first", async () => {
+    const { user } = openApp("/subscriptions");
+    const [show] = await request<Subscription[]>("GET", "/subscriptions");
+    const { latest } = await request<Subscription>("GET", `/subscriptions/${show?.id}`);
+    const [, ...rest] = latest.filter((item) => item.state === "have");
+    await user.click(await screen.findByRole("button", { name: "Change what it keeps" }));
+    await user.type(screen.getByLabelText(/Only the newest/), "1");
+    await user.click(screen.getByRole("checkbox", { name: "Also delete videos that nobody has watched" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    const list = await screen.findByRole("region", { name: "Videos that go" });
+    const lines = within(list).getAllByRole("listitem");
+    expect(rest.length).toBeGreaterThan(0);
+    expect(lines).toHaveLength(rest.length);
+    rest.forEach((item, i) => {
+      expect(lines[i]?.textContent).toContain(item.media.title);
+      expect(lines[i]?.textContent).toContain(published(item.media.published_at ?? ""));
+    });
+  });
+
+  it("says that a limit deletes nothing because the order is unknown", async () => {
+    const { user, world } = openApp("/subscriptions");
+    world.isUnordered = true;
+    await user.click(await screen.findByRole("button", { name: "Change what it keeps" }));
+    await user.type(screen.getByLabelText(/Only the newest/), "1");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText("This deletes nothing now.")).toBeDefined();
+    expect(screen.getByText(/cannot tell whether they are among the newest/)).toBeDefined();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByText(/^Keep only the newest video/);
+    expect(screen.getByText(/cannot tell whether they are among the newest/)).toBeDefined();
+  });
+
+  it("asks before going on deletes what became too much during a pause", async () => {
+    const { user } = openApp("/subscriptions");
+    await user.click(await screen.findByRole("button", { name: "Pause" }));
+    const resume = await screen.findByRole("button", { name: "Resume" });
+    const [show] = await request<Subscription[]>("GET", "/subscriptions");
+    const { latest } = await request<Subscription>("GET", `/subscriptions/${show?.id}`);
+    const doomed = latest.filter((item) => item.state === "have").slice(1);
+    await request("PUT", `/subscriptions/${show?.id}`, {
+      keep: { keep_last: 1, delete_unwatched: true },
+      agreed: doomed.map((item) => item.id),
+    });
+    const { saved } = watchSaves();
+    await user.click(resume);
+    expect(await screen.findByRole("region", { name: "Videos that go" })).toBeDefined();
+    expect(document.activeElement?.textContent).toBe("Stay paused");
+    await user.click(screen.getByRole("button", { name: "Stay paused" }));
+    await user.click(await screen.findByRole("button", { name: "Resume" }));
+    await user.click(await screen.findByRole("button", { name: /^Delete \d+ videos? and resume$/ }));
+    expect(await screen.findByRole("button", { name: "Pause" })).toBeDefined();
+    expect(saved.at(-1)).toEqual({ paused: false, agreed: doomed.map((item) => item.id) });
   });
 
   it("says how many videos it leaves out, and why", async () => {
@@ -603,6 +663,19 @@ describe("the rest", () => {
     await user.click(await within(sheet).findByRole("button", { name: "Delete the video" }));
     expect(await within(sheet).findByText(/^None of this video’s files are where/)).toBeDefined();
     expect(within(sheet).queryByRole("button", { name: "Delete" })).toBeNull();
+    await user.click(within(sheet).getByRole("button", { name: "Take it off the list" }));
+    expect(await within(sheet).findByText(/^The file is no longer where dlish put it/)).toBeDefined();
+    expect(within(sheet).queryByRole("link", { name: "Watch" })).toBeNull();
+  });
+
+  it("says why it cannot delete a video whose files all changed", async () => {
+    const { user, world } = openApp("/?item=102");
+    const sheet = await screen.findByRole("dialog");
+    for (const file of (await request<Item>("GET", "/items/102")).files) world.changed.add(file.path);
+    await user.click(await within(sheet).findByRole("button", { name: "Delete the video" }));
+    expect(await within(sheet).findByText("dlish cannot delete this video.")).toBeDefined();
+    expect(within(sheet).queryByRole("button", { name: "Delete" })).toBeNull();
+    expect(within(sheet).queryByRole("button", { name: "Take it off the list" })).toBeNull();
   });
 
   it("keeps saying that files could not be deleted yet", async () => {

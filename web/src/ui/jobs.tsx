@@ -51,6 +51,20 @@ export function useDelete(item: Item) {
   });
 }
 
+/** Takes a video whose files are gone off the list of what is on disk. */
+export function useTakeOff(item: Item) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: () => request<Item>("POST", `/items/${item.id}/missing`),
+    onSuccess: (changed) => {
+      applyEvent(client, { type: "item", item: changed });
+      for (const queryKey of [keys.home, keys.subscriptions]) client.invalidateQueries({ queryKey });
+      toast(`Took ${item.media.title} off the list.`);
+    },
+    onError: toastError,
+  });
+}
+
 /** Retries several downloads that one cause stopped. */
 export function useRetryAll(items: Item[]) {
   const client = useQueryClient();

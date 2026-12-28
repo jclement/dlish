@@ -25,8 +25,8 @@ same-origin and carry `Content-Type: application/json`, also when they have no b
 | `GET /lookup/{id}/entries?page=` | → `[ListingEntry]` with `meta`: `Meta` | A long listing, 100 at a time |
 | `POST /shows` | `AddShowRequest` → `AddedShow` | Downloads videos of a listing, and may subscribe to it |
 | `GET /subscriptions` | → `[Subscription]` | By title, each with its 2 latest videos |
-| `GET`, `PUT /subscriptions/{id}` | `SubscriptionChange` → `Subscription` | With its 20 latest videos. `watch` is what `GET /shows` needs to show its episodes. `left_out` counts the videos its settings leave out. `PUT` replaces every setting except the limits, which only `keep` changes. Videos beyond them are deleted soon after, unwatched ones only with `delete_unwatched`. If one of those is not in `keep.agreed`, the answer is `CONFLICT` with a fresh preview in `error.keep`, and nothing changes |
-| `POST /subscriptions/{id}/keep-preview` | `KeepRequest` → `KeepPreview` | What a limit would delete. Changes nothing. Its `item_ids` are what `keep.agreed` wants after a yes |
+| `GET`, `PUT /subscriptions/{id}` | `SubscriptionChange` → `Subscription` | With its 20 latest videos. `watch` is what `GET /shows` needs to show its episodes. `left_out` counts the videos its settings leave out. `PUT` changes only what it names. Videos beyond the limits in `keep` are deleted soon after, unwatched ones only with `delete_unwatched`. If new limits, or `paused: false`, would delete one that is not in `agreed`, the answer is `CONFLICT` with a fresh preview in `error.keep`, and nothing changes. `unclear_count` videos stay because nothing tells whether they are among the newest |
+| `POST /subscriptions/{id}/keep-preview` | `KeepRequest` → `KeepPreview` | What a limit would delete, the newest first. Changes nothing. The `item_id`s of its `videos` are what `agreed` wants after a yes |
 | `DELETE /subscriptions/{id}` | | Unsubscribes. Videos and downloads stay |
 | `POST /subscriptions/{id}/check` | → `Subscription` | `CONFLICT` while it is paused, its site wants calm or its library has a problem |
 | `GET /home` | → `Home` | Of a long queue only the start; `queued_count` counts all. `holds` says what keeps downloads from starting: a library whose disk is away, or a site that wants someone signed in |
@@ -34,7 +34,8 @@ same-origin and carry `Content-Type: application/json`, also when they have no b
 | `POST /items` | `AddRequest` → `Item` | One that waits with a show moves to the front and stays in its library. `CONFLICT` if it is among the pasted ones already, if dlish still has the file, or if it was removed and `again` is false |
 | `GET /items/{id}` | → `Item` | |
 | `GET /items/{id}/delete-preview` | → `DeletePreview` | Which files would go, which would stay, and which are not there. Changes nothing |
-| `DELETE /items/{id}` | → `DeletedItem` | Deletes the files that dlish wrote and leaves a tombstone. `CONFLICT`, with nothing deleted, if there is no file, none is where dlish put it, it is being downloaded again, or its library is away. A deleted item that still has `files` waits for them to be deleted |
+| `POST /items/{id}/missing` | → `Item` | Takes a video whose files are all gone off the list of what is on disk. `CONFLICT` if one of them is there |
+| `DELETE /items/{id}` | → `DeletedItem` | Deletes the files that dlish wrote and leaves a tombstone. `CONFLICT`, with nothing deleted, if none of its files would go, it is being downloaded again, or its library is away. A deleted item that still has `files` waits for them to be deleted |
 | `POST /jobs/{id}/retry`, `POST /jobs/{id}/cancel` | → `Item` | |
 | `POST /sites/{site}/retry` | | Tries again what stopped because the site wants someone signed in, and lets the shows go on that wait for it |
 | `POST /queue/pause`, `POST /queue/resume` | → `Status` | Running downloads stop and resume |

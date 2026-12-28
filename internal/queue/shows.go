@@ -138,9 +138,11 @@ func byDate(entries []model.ListingEntry) []int {
 }
 
 // newestFirst returns the keys of a listing from the newest video to the oldest, going by the order it has
-// them in. The first is the newest, unless their dates or numbers run the other way. It returns nothing
-// for a listing made of several, since nothing tells how those fit together.
-func newestFirst(entries []model.ListingEntry) []string {
+// them in, or nothing if that says nothing about their age. Dates or numbers in it show which way it runs.
+// Without any, only a YouTube channel is known to begin with its newest video. Nothing tells how the parts of
+// a listing made of several fit together.
+func newestFirst(listing model.Listing) []string {
+	entries := listing.Entries
 	keys := make([]string, len(entries))
 	for i, entry := range entries {
 		if entry.Tab != entries[0].Tab {
@@ -148,34 +150,45 @@ func newestFirst(entries []model.ListingEntry) []string {
 		}
 		keys[i] = entry.Key()
 	}
-	if startsWithOldest(entries) {
+	rises, falls := directions(entries)
+	switch {
+	case rises && falls, !rises && !falls && !isYouTubeChannel(listing):
+		return nil
+	case rises:
 		slices.Reverse(keys)
 	}
 	return keys
 }
 
-func startsWithOldest(entries []model.ListingEntry) bool {
-	isRising := false
-	for i := 1; i < len(entries); i++ {
-		switch order := compareAge(entries[i-1], entries[i]); {
-		case order > 0:
-			return false
-		case order < 0:
-			isRising = true
+// directions reports whether entries become newer anywhere on the way down a listing, and whether they become
+// older. Each date is compared with the one before it, and each number too, however far up that is.
+func directions(entries []model.ListingEntry) (rises, falls bool) {
+	var dated, numbered *model.ListingEntry
+	note := func(order int) { rises, falls = rises || order > 0, falls || order < 0 }
+	for i := range entries {
+		entry := &entries[i]
+		if !entry.PublishedAt.IsZero() {
+			if dated != nil {
+				note(compareDates(*entry, *dated))
+			}
+			dated = entry
+		}
+		if entry.Episode > 0 && !entry.IsSpecial {
+			if numbered != nil {
+				note(cmp.Or(cmp.Compare(entry.Season, numbered.Season), cmp.Compare(entry.Episode, numbered.Episode)))
+			}
+			numbered = entry
 		}
 	}
-	return isRising
+	return rises, falls
 }
 
-// compareAge is negative if a is the older of two entries, and 0 if nothing in them tells.
-func compareAge(a, b model.ListingEntry) int {
-	switch {
-	case !a.PublishedAt.IsZero() && !b.PublishedAt.IsZero():
-		return a.PublishedAt.Compare(b.PublishedAt)
-	case a.Episode > 0 && b.Episode > 0:
-		return cmp.Or(cmp.Compare(a.Season, b.Season), cmp.Compare(a.Episode, b.Episode))
+// compareDates is 0 for rough dates less than a day apart, which can come from the time of asking.
+func compareDates(a, b model.ListingEntry) int {
+	if (a.IsRough || b.IsRough) && a.PublishedAt.Sub(b.PublishedAt).Abs() < 24*time.Hour {
+		return 0
 	}
-	return 0
+	return a.PublishedAt.Compare(b.PublishedAt)
 }
 
 // leftOutBy says why a subscription does not want a listed video, or nothing if it may.
@@ -283,7 +296,7 @@ func (q *Queue) AddShow(ctx context.Context, wanted NewShow) (store.Show, store.
 		wanted.Skip = model.Skip{}
 	}
 	request := store.NewShow{Listing: wanted.Listing, Entries: wanted.Pick.apply(wanted.Listing, wanted.Skip),
-		Order: newestFirst(wanted.Listing.Entries), Skip: wanted.Skip, Route: wanted.Route,
+		Order: newestFirst(wanted.Listing), Skip: wanted.Skip, Route: wanted.Route,
 		ProfileID: wanted.ProfileID, Subscribe: wanted.Subscribe, Since: wanted.Pick.checksSince(wanted.Listing, time.Now()),
 		// An empty answer can be a passing fault. What the site lists after it is not new.
 		Unlisted: len(wanted.Listing.Entries) == 0 && (wanted.Pick.What == PickNone || wanted.Pick.What == PickNewest)}

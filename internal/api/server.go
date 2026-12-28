@@ -116,6 +116,7 @@ func (s *Server) routes() []route {
 		{method: "GET", path: "/items/{id}", answer: s.getItem},
 		{method: "DELETE", path: "/items/{id}", answer: s.deleteItem},
 		{method: "GET", path: "/items/{id}/delete-preview", answer: s.getDeletePreview},
+		{method: "POST", path: "/items/{id}/missing", answer: s.postMissing},
 		{method: "POST", path: "/jobs/{id}/retry", answer: s.postRetry},
 		{method: "POST", path: "/jobs/{id}/cancel", answer: s.postCancel},
 		{method: "POST", path: "/sites/{site}/retry", answer: s.postSignInRetry},

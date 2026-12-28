@@ -3,6 +3,7 @@ package store
 import (
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,8 +32,14 @@ func keeping(t *testing.T, s *Store, keep Keep) (Show, []int64) {
 	_, err := s.db.Exec("UPDATE show SET subscribed_at = ? WHERE id = ?", s.now().AddDate(0, 0, -100).UnixMilli(), show.ID)
 	must(t, err)
 	show.Keep = keep
-	must(t, s.SaveSubscription(t.Context(), show))
+	save(t, s, show)
 	return show, tally.Added
+}
+
+// save changes a subscription to what show says.
+func save(t *testing.T, s *Store, show Show) {
+	t.Helper()
+	must(t, s.ChangeSubscription(t.Context(), show.ID, func(now *Show) error { *now = show; return nil }))
 }
 
 // expire does what the queue does, without a look at the disk.
@@ -40,7 +47,7 @@ func expire(t *testing.T, s *Store, showID int64, away []int64, useDays bool) []
 	t.Helper()
 	show, err := s.GetShow(t.Context(), showID)
 	must(t, err)
-	spare, err := s.ListSpare(t.Context(), show, away)
+	spare, _, err := s.ListSpare(t.Context(), show, away)
 	must(t, err)
 	var among []int64
 	for _, one := range spare {
@@ -115,7 +122,7 @@ func TestExpire(t *testing.T) {
 		}, nil, []int{4}},
 		"paused": {Keep{Last: 1, Unwatched: true}, func(t *testing.T, s *Store, show Show, _ []int64) {
 			show.Paused = true
-			must(t, s.SaveSubscription(t.Context(), show))
+			save(t, s, show)
 		}, nil, nil},
 		"unsubscribed": {Keep{Last: 1, Unwatched: true}, func(t *testing.T, s *Store, show Show, _ []int64) {
 			must(t, s.Unsubscribe(t.Context(), show.ID))
@@ -145,10 +152,10 @@ func TestExpire(t *testing.T) {
 		"one without a date, in its place": {Keep{Last: 3, Unwatched: true}, func(t *testing.T, s *Store, _ Show, ids []int64) {
 			change(t, s, "UPDATE item SET published_at = NULL WHERE id = ?", ids[3])
 		}, nil, []int{3, 4}},
-		"one without a date, in a list that is not by date": {Keep{Last: 2, Unwatched: true}, func(t *testing.T, s *Store, _ Show, ids []int64) {
+		"one without a date, in a list that is not by date, may be older than all": {Keep{Last: 2, Unwatched: true}, func(t *testing.T, s *Store, _ Show, ids []int64) {
 			change(t, s, "UPDATE item SET published_at = NULL WHERE id = ?", ids[4])
 			change(t, s, "UPDATE show_entry SET place = 99 WHERE item_id = ?", ids[1])
-		}, nil, []int{2, 3}},
+		}, nil, nil},
 		"a day without a time says nothing about that day": {Keep{Last: 1, Unwatched: true}, func(t *testing.T, s *Store, _ Show, ids []int64) {
 			change(t, s, "UPDATE item SET published_at = published_at / 86400000 * 86400000 WHERE id = ?", ids[1])
 			change(t, s, "UPDATE item SET published_at = (SELECT published_at FROM item WHERE id = ?) + 5 WHERE id = ?", ids[1], ids[0])
@@ -202,7 +209,7 @@ func TestExpireSparesAnEarlierSubscription(t *testing.T) {
 		t.Errorf("subscribed again: %+v, %+v", again, tally)
 	}
 	again.Keep = Keep{Last: 1, Unwatched: true}
-	must(t, s.SaveSubscription(t.Context(), again))
+	save(t, s, again)
 	if gone := expire(t, s, again.ID, nil, true); len(gone) != 0 {
 		t.Errorf("deleted %v", gone)
 	}
@@ -212,19 +219,40 @@ func TestListSpare(t *testing.T) {
 	s, _ := openTest(t)
 	show, ids := keeping(t, s, Keep{})
 	show.Keep = Keep{Last: 2, Days: 300, Unwatched: true}
-	if got, err := s.ListSpare(t.Context(), show, nil); err != nil || len(got) != 3 || got[0] != (Spare{ids[2], 10}) {
-		t.Errorf("%+v, %v", got, err)
+	want := Spare{ItemID: ids[2], PublishedAt: s.now().AddDate(0, 0, -2), Bytes: 10}
+	if got, unclear, err := s.ListSpare(t.Context(), show, nil); err != nil || len(got) != 3 || !got[0].PublishedAt.Equal(want.PublishedAt) || got[0].Title == "" ||
+		got[0].ItemID != want.ItemID || got[0].Bytes != want.Bytes || unclear != 0 {
+		t.Errorf("%+v, %d unclear, %v", got, unclear, err)
 	}
 	if gone := expire(t, s, show.ID, nil, true); len(gone) != 0 {
 		t.Errorf("counting saved the limit: %v", gone)
 	}
 	show.Keep = Keep{Days: 2, Unwatched: true}
-	must(t, s.SaveSubscription(t.Context(), show))
+	save(t, s, show)
 	if gone := expire(t, s, show.ID, nil, false); len(gone) != 0 {
 		t.Errorf("counted days although the clock may be wrong: %v", gone)
 	}
 	if gone, err := s.Expire(t.Context(), show.ID, ids[:1], true); err != nil || len(gone) != 0 {
 		t.Errorf("deleted what it keeps: %v, %v", gone, err)
+	}
+}
+
+// A change reads and writes in one go, so that two at the same time both last.
+func TestChangeSubscriptionLosesNothing(t *testing.T) {
+	s, _ := openTest(t)
+	show, _ := keeping(t, s, Keep{})
+	const changes = 20
+	var all sync.WaitGroup
+	for range changes {
+		all.Go(func() {
+			if err := s.ChangeSubscription(t.Context(), show.ID, func(now *Show) error { now.Keep.Last++; return nil }); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	all.Wait()
+	if got, err := s.GetShow(t.Context(), show.ID); err != nil || got.Keep.Last != changes {
+		t.Errorf("%d of %d changes lasted, %v", got.Keep.Last, changes, err)
 	}
 }
 
@@ -401,7 +429,7 @@ func TestSkipIsKept(t *testing.T) {
 	s, _ := openTest(t)
 	show, _ := addShow(t, s, films, true, nil)
 	show.Skip = model.Skip{Shorts: true, Words: []string{"trailer"}, LongerThan: time.Hour}
-	must(t, s.SaveSubscription(t.Context(), show))
+	save(t, s, show)
 	got, err := s.GetShow(t.Context(), show.ID)
 	must(t, err)
 	if !got.Skip.Shorts || !slices.Equal(got.Skip.Words, show.Skip.Words) || got.Skip.LongerThan != time.Hour {

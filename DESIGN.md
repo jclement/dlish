@@ -141,17 +141,23 @@ nobody wanted, because that is how a check knows what is new.
   folder, and what the show shares. The folder goes only when it is empty. The time is read back from the
   disk after filing, and 2 seconds of difference count as none, because FAT and some network shares round.
 - **The question comes from the same code.** `filing.Examine` says for each file what `filing.Remove` would
-  do. If no file is where dlish put it, perhaps because another disk is mounted there, nothing is deleted and
-  the record stays. Files that cannot be deleted stay on record, and the video's sheet says so until they
-  are gone.
+  do. If no file would go, nothing is deleted and the record stays: another disk may be mounted there, or a
+  share or a restored backup may show other times than before. A video whose files are all gone can be taken
+  off the list instead (`Queue.TakeOff`), which makes it `missing` and touches no file. Files that cannot be
+  deleted stay on record, and the video's sheet says so until they are gone.
 - **Which are the newest** (`isNewer`). Dates decide. Where they are equal or missing, the order of the
-  listing does (`show_entry.place`): the first is the newest, unless dates or episode numbers in it run the
-  other way. A new video has a place only if it was listed above all known ones. If a playlist grows at its
-  other end, its places are forgotten. A limit deletes a video only if N others are certainly newer, so one
-  whose place is unclear stays.
-- **What was told is what is saved.** Counting and deleting use one function (`findSpare`). A change of the
-  limits names the videos a person agreed to lose, and is refused with a fresh count if it would now delete
-  another. Other changes never carry the limits, so an old page cannot bring one back.
+  listing does (`show_entry.place`), unless it contradicts the dates anywhere. A listing has an order only if
+  its dates or episode numbers all run one way. Without any, only a YouTube channel is known to begin with its
+  newest video (`newestFirst`). A new video has a place only if it was listed above all known ones. If a
+  playlist grows at its other end, its places are forgotten.
+- **A number never deletes a video while it keeps an older one** (`beyond`). A video goes only if N others are
+  certainly newer, and every video that the number keeps is too. So one video of unknown age can hold up the
+  others. The question and the subscription's page say how many stay for that reason.
+- **What was told is what is saved.** Counting and deleting use one function (`findSpare`). The question names
+  every video that goes. A change of the limits, or going on after a pause, names the videos a person agreed
+  to lose, and is refused with a fresh list if it would now delete another. A change holds only what the
+  person changed, and is read and written in one transaction, so an old page or a slow line brings nothing
+  back.
 - **What a subscription no longer keeps** is deleted every hour and after each of its downloads: beyond
   the newest N, or N days after arriving. An arrival from before the subscription or before the video was
   published was noted by a wrong clock and does not count. It spares what a person asked for

@@ -6,7 +6,7 @@ import type { DeletePreview, File, Item } from "../api/gen/api";
 import { useDeletePreview, useItem, useStatus } from "../api/queries";
 import { bytes, count, dayName, published, timeOfDay } from "../lib/format";
 import { siteName } from "../lib/link";
-import { explainItem, JobActions, useDelete, useJobChange } from "../ui/jobs";
+import { explainItem, JobActions, useDelete, useJobChange, useTakeOff } from "../ui/jobs";
 import { Detail, Icon, LoadError, Loading, Tape, Thumb } from "../ui/parts";
 import { ProgressLine, percentOf } from "../ui/video";
 
@@ -179,6 +179,7 @@ function Delete({ item }: { item: Item }) {
 /** Says what would go and what would stay, and deletes after a yes. */
 function Question({ item, close }: { item: Item; close: () => void }) {
   const remove = useDelete(item);
+  const takeOff = useTakeOff(item);
   const preview = useDeletePreview(item.id);
   const safe = useRef<HTMLButtonElement>(null);
   const isKnown = !preview.isPending;
@@ -186,46 +187,30 @@ function Question({ item, close }: { item: Item; close: () => void }) {
     if (isKnown) safe.current?.focus();
   }, [isKnown]);
   if (preview.isPending) return <Loading />;
-  const { goes, stays, missing, is_unsure: isUnsure } = preview.data ?? NOTHING;
-  const isPossible = preview.isSuccess && (goes.length > 0 || stays.length > 0 || missing.length === 0);
+  const shown = preview.data ?? NOTHING;
+  const { goes, stays, missing } = shown;
+  const isPossible = preview.isSuccess && (goes.length > 0 || stays.length + missing.length === 0);
+  const isGone = !isPossible && missing.length > 0 && stays.length === 0;
   return (
     <div role="alert" className="grid gap-3 bg-panel p-4.5">
       {preview.isError ? (
         <p>{preview.error.message}</p>
-      ) : !isPossible ? (
-        <p>
-          <b>None of this video’s files are where dlish put them.</b> Someone may have moved them, or another
-          disk is in place of the right one. So there is nothing to delete, and dlish keeps its record of
-          them.
-        </p>
+      ) : isPossible ? (
+        <Fates preview={shown} />
+      ) : isGone ? (
+        <FilesGone />
       ) : (
-        <>
-          <p>
-            <b>
-              {goes.length
-                ? `Delete this video and ${count(goes.length, "file")}, ${bytes(total(goes))}?`
-                : "Delete this video from dlish? No file goes."}
-            </b>{" "}
-            It cannot be undone. dlish does not fetch the video again unless you ask.
-          </p>
-          <FileList title="These go:" files={goes} />
-          {isUnsure && (
-            <p>
-              This video is from before dlish noted which files it wrote itself. If one of these is your own,
-              move it away first.
-            </p>
-          )}
-          <FileList
-            title="These stay, because dlish did not write them or someone has changed them:"
-            files={stays}
-          />
-          <FileList title="These are not where dlish put them:" files={missing} />
-        </>
+        <NothingGoes preview={shown} />
       )}
       <p className="flex flex-wrap gap-2">
         {isPossible && (
           <button type="button" className="btn" disabled={remove.isPending} onClick={() => remove.mutate()}>
             {remove.isPending ? "Deleting" : "Delete"}
+          </button>
+        )}
+        {isGone && (
+          <button type="button" className="btn" disabled={takeOff.isPending} onClick={() => takeOff.mutate()}>
+            Take it off the list
           </button>
         )}
         <button ref={safe} type="button" className="btn btn-text" onClick={close}>
@@ -235,6 +220,63 @@ function Question({ item, close }: { item: Item; close: () => void }) {
     </div>
   );
 }
+
+function Fates({ preview: { goes, stays, missing, is_unsure: isUnsure } }: { preview: DeletePreview }) {
+  return (
+    <>
+      <p>
+        <b>
+          {goes.length
+            ? `Delete this video and ${count(goes.length, "file")}, ${bytes(total(goes))}?`
+            : "Delete this video from dlish? No file goes."}
+        </b>{" "}
+        It cannot be undone. dlish does not fetch the video again unless you ask.
+      </p>
+      <FileList title="These go:" files={goes} />
+      {isUnsure && (
+        <p>
+          This video is from before dlish noted which files it wrote itself. If one of these is your own, move
+          it away first.
+        </p>
+      )}
+      <FileList title={STAYS} files={stays} />
+      <FileList title={MISSING} files={missing} />
+    </>
+  );
+}
+
+function FilesGone() {
+  return (
+    <>
+      <p>
+        <b>None of this video’s files are where dlish put them.</b> Someone may have moved or deleted them, or
+        another disk is in place of the right one.
+      </p>
+      <p>
+        If they are only elsewhere, put them back and the video plays again. If they are gone for good, take
+        the video off the list. It leaves Watch, no file is touched, and you can download it again.
+      </p>
+    </>
+  );
+}
+
+function NothingGoes({ preview: { stays, missing } }: { preview: DeletePreview }) {
+  return (
+    <>
+      <p>
+        <b>dlish cannot delete this video.</b> It deletes only files that it wrote and that are unchanged
+        since, and none of these are. That can also happen when a disk or a backup shows other times than
+        before.
+      </p>
+      <p>To be rid of it, delete the files yourself, then come back here to take the video off the list.</p>
+      <FileList title={STAYS} files={stays} />
+      <FileList title={MISSING} files={missing} />
+    </>
+  );
+}
+
+const STAYS = "These stay, because dlish did not write them or someone has changed them:";
+const MISSING = "These are not where dlish put them:";
 
 const NOTHING: DeletePreview = { goes: [], stays: [], missing: [], is_unsure: false };
 

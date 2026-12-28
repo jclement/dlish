@@ -487,6 +487,7 @@ export class World {
       keep_last: 0,
       keep_days: 0,
       delete_unwatched: false,
+      unclear_count: 0,
       ...rest,
     };
     this.shows.push(show);
@@ -601,18 +602,17 @@ export class World {
     if (request.url.endsWith("/keep-preview"))
       return { data: this.keepPreview(show, (await request.json()) as KeepRequest) };
     if (method === "PUT") {
-      const { keep, ...change } = (await request.json()) as SubscriptionChange;
-      if (keep) {
-        const { agreed, ...limits } = keep;
-        const comes = this.keepPreview(show, limits);
-        if (comes.item_ids.some((item) => !agreed.includes(item)))
-          throw new Failure(409, "CONFLICT", "This would now delete other videos than you agreed to.", {
+      const { keep, agreed = [], ...change } = (await request.json()) as SubscriptionChange;
+      const next = { ...show, ...change, ...keep };
+      if (keep || (show.paused && !next.paused)) {
+        const comes = this.keepPreview(show, next);
+        if (comes.videos.some((video) => !agreed.includes(video.item_id)))
+          throw new Failure(409, "CONFLICT", "This would delete videos that you have not agreed to.", {
             keep: comes,
           });
-        for (const item of this.beyond(show, limits)) this.bury(item);
-        Object.assign(show, limits);
+        if (!next.paused) for (const item of this.beyond(show, next)) this.bury(item);
       }
-      Object.assign(show, change);
+      Object.assign(show, next, { unclear_count: this.keepPreview(show, next).unclear_count });
     }
     if (method === "POST") {
       show.checked_at = new Date(this.now()).toISOString();
@@ -624,18 +624,31 @@ export class World {
 
   /** Its videos beyond the newest few. Ages do not matter here. */
   private beyond(show: Show, { keep_last: last, delete_unwatched: all }: KeepRequest): Item[] {
-    const have = this.subscription(show, Number.POSITIVE_INFINITY).latest.filter(
-      (item) => item.state === "have",
-    );
-    return last ? have.slice(last).filter((item) => all || this.watching.isWatched(item)) : [];
+    const have = this.have(show);
+    return last && !this.isUnordered
+      ? have.slice(last).filter((item) => all || this.watching.isWatched(item))
+      : [];
   }
 
-  private keepPreview(show: Show, wanted: KeepRequest): KeepPreview {
+  private have(show: Show): Item[] {
+    return this.subscription(show, Number.POSITIVE_INFINITY).latest.filter((item) => item.state === "have");
+  }
+
+  /** Tests say here that nothing tells which videos are the newest. */
+  isUnordered = false;
+
+  private keepPreview(show: Show, change: KeepRequest): KeepPreview {
+    const wanted = { ...show, ...change };
     const items = this.beyond(show, wanted);
+    const have = this.have(show).length;
     return {
-      count: items.length,
       size_bytes: items.reduce((sum, item) => sum + item.media.size_bytes, 0),
-      item_ids: items.map((item) => item.id),
+      videos: items.map(({ id, media }) => ({
+        item_id: id,
+        title: media.title,
+        published_at: media.published_at,
+      })),
+      unclear_count: this.isUnordered && wanted.keep_last && have > wanted.keep_last ? have : 0,
     };
   }
 
@@ -661,6 +674,17 @@ export class World {
       missing: files.filter((file) => this.moved.has(file.path)),
       is_unsure: false,
     };
+  }
+
+  private takeOff(id: number): Item {
+    const { goes, stays } = this.deletePreview(id);
+    const item = this.items.get(id) ?? fail(notFound("video"));
+    if (goes.length + stays.length)
+      throw new Failure(409, "CONFLICT", "Some of this video's files are there after all, so it stays.");
+    item.state = "missing";
+    this.watching.forget(item);
+    this.send({ type: "item", item });
+    return item;
   }
 
   private remove(id: number): DeletedItem {
@@ -738,6 +762,8 @@ export class World {
         return { data: this.items.get(id) ?? fail(notFound("video")) };
       case "GET /items/#/delete-preview":
         return { data: this.deletePreview(id) };
+      case "POST /items/#/missing":
+        return { data: this.takeOff(id) };
       case "DELETE /items/#":
         return { data: this.remove(id) };
       case "POST /jobs/#/retry":

@@ -141,13 +141,6 @@ func showSkip(skip model.Skip) Skip {
 		ShorterThanSeconds: int64(skip.ShorterThan.Seconds()), LongerThanSeconds: int64(skip.LongerThan.Seconds())}
 }
 
-func readKeep(last, days int, unwatched bool) (store.Keep, error) {
-	if last < 0 || last > mostKept || days < 0 || days > mostKeptDays {
-		return store.Keep{}, invalid("Keep at least 1 video or 1 day, or keep everything.")
-	}
-	return store.Keep{Last: last, Days: days, Unwatched: unwatched}, nil
-}
-
 // ---- Adding ----
 
 func (s *Server) postShow(_ http.ResponseWriter, r *http.Request) (any, error) {
@@ -223,6 +216,11 @@ func (s *Server) showSubscriptions(ctx context.Context, shows []store.Show, late
 			LeftOut:      LeftOut{Members: total.LeftOut[store.LeftOutMembers], Skipped: total.LeftOut[store.LeftOutSkipped], NoRoom: total.LeftOut[store.LeftOutNoRoom]},
 			MembersCount: total.MembersOnly, LoginSite: show.LoginSite, WaitingCount: total.Waiting, NewCount: total.Recent, SizeBytes: total.Bytes,
 		}
+		if show.Keep.Last > 0 {
+			if _, shown[i].UnclearCount, err = s.Store.ListSpare(ctx, show, nil); err != nil {
+				return nil, err
+			}
+		}
 		if place, isFiled := places[show.ID]; isFiled {
 			shown[i].Watch = &ShowPlace{LibraryID: place.LibraryID, Key: place.SeriesKey}
 		}
@@ -272,33 +270,79 @@ func (s *Server) subscribed(ctx context.Context, id int64) (store.Show, error) {
 }
 
 func (s *Server) putSubscription(_ http.ResponseWriter, r *http.Request) (any, error) {
+	// All of the body comes first: it may take its time, and the subscription may change meanwhile.
+	wanted, err := decode[SubscriptionChange](r)
+	if err != nil {
+		return nil, err
+	}
 	return s.changeSubscription(r, func(ctx context.Context, show store.Show) error {
-		wanted, err := decode[SubscriptionChange](r)
-		if err != nil {
+		if err := s.checkChange(ctx, wanted); err != nil {
 			return err
 		}
-		if _, err := s.Store.GetLibrary(ctx, wanted.LibraryID); errors.Is(err, store.ErrNotFound) {
+		next := show
+		if err := wanted.apply(&next); err != nil {
+			return err
+		}
+		mayDelete := next.Keep != show.Keep || show.Paused && !next.Paused
+		if mayDelete {
+			if err := s.checkAgreed(ctx, next, wanted.Agreed); err != nil {
+				return err
+			}
+		}
+		return s.Store.ChangeSubscription(ctx, show.ID, func(now *store.Show) error {
+			if mayDelete && (now.Keep != show.Keep || now.Paused != show.Paused) {
+				return conflict("Someone else has just changed this subscription. Nothing was changed. Look at it and try again.")
+			}
+			return wanted.apply(now)
+		})
+	})
+}
+
+// checkChange checks what a change refers to.
+func (s *Server) checkChange(ctx context.Context, wanted SubscriptionChange) error {
+	if wanted.LibraryID != nil {
+		if _, err := s.Store.GetLibrary(ctx, *wanted.LibraryID); errors.Is(err, store.ErrNotFound) {
 			return invalid("That library does not exist any more. Choose another one.")
 		} else if err != nil {
 			return err
 		}
-		if err := s.checkProfile(ctx, wanted.ProfileID); err != nil {
+	}
+	if wanted.ProfileID != nil {
+		return s.checkProfile(ctx, *wanted.ProfileID)
+	}
+	return nil
+}
+
+// apply puts what is named into show.
+func (c SubscriptionChange) apply(show *store.Show) (err error) {
+	set(&show.LibraryID, c.LibraryID)
+	set(&show.ProfileID, c.ProfileID)
+	set(&show.Paused, c.Paused)
+	if c.Skip != nil {
+		if show.Skip, err = readSkip(c.Skip); err != nil {
 			return err
 		}
-		if show.Skip, err = readSkip(&wanted.Skip); err != nil {
-			return err
-		}
-		if wanted.Keep != nil {
-			if show.Keep, err = readKeep(wanted.Keep.KeepLast, wanted.Keep.KeepDays, wanted.Keep.DeleteUnwatched); err != nil {
-				return err
-			}
-			if err := s.checkAgreed(ctx, show, wanted.Keep.Agreed); err != nil {
-				return err
-			}
-		}
-		show.LibraryID, show.ProfileID, show.Paused = wanted.LibraryID, wanted.ProfileID, wanted.Paused
-		return s.Store.SaveSubscription(ctx, show)
-	})
+	}
+	if c.Keep != nil {
+		return c.Keep.apply(&show.Keep)
+	}
+	return nil
+}
+
+func (k KeepRequest) apply(keep *store.Keep) error {
+	set(&keep.Last, k.KeepLast)
+	set(&keep.Days, k.KeepDays)
+	set(&keep.Unwatched, k.DeleteUnwatched)
+	if keep.Last < 0 || keep.Last > mostKept || keep.Days < 0 || keep.Days > mostKeptDays {
+		return invalid("Keep at least 1 video or 1 day, or keep everything.")
+	}
+	return nil
+}
+
+func set[T any](field *T, value *T) {
+	if value != nil {
+		*field = *value
+	}
 }
 
 // checkAgreed refuses limits that would delete a video nobody agreed to.
@@ -307,21 +351,24 @@ func (s *Server) checkAgreed(ctx context.Context, show store.Show, agreed []int6
 	if err != nil {
 		return err
 	}
-	for _, id := range comes.ItemIDs {
-		if !slices.Contains(agreed, id) {
+	for _, video := range comes.Videos {
+		if !slices.Contains(agreed, video.ItemID) {
 			return &failure{http.StatusConflict, Error{Code: codeConflict, Keep: &comes,
-				Message: "This would now delete other videos than you agreed to. Nothing was changed. Look at the new number and choose again."}}
+				Message: "This would delete videos that you have not agreed to. Nothing was changed. Look at the list and choose."}}
 		}
 	}
 	return nil
 }
 
 func (s *Server) previewKeep(ctx context.Context, show store.Show) (KeepPreview, error) {
-	excess, err := s.Queue.Excess(ctx, show)
-	comes := KeepPreview{Count: len(excess), ItemIDs: []int64{}}
-	for _, one := range excess {
+	excess, unclear, err := s.Queue.Excess(ctx, show)
+	comes := KeepPreview{Videos: make([]DoomedVideo, len(excess)), UnclearCount: unclear}
+	for i, one := range excess {
 		comes.SizeBytes += one.Bytes
-		comes.ItemIDs = append(comes.ItemIDs, one.ItemID)
+		comes.Videos[i] = DoomedVideo{ItemID: one.ItemID, Title: one.Title}
+		if !one.PublishedAt.IsZero() {
+			comes.Videos[i].PublishedAt = &one.PublishedAt
+		}
 	}
 	return comes, err
 }
@@ -339,7 +386,7 @@ func (s *Server) postKeepPreview(_ http.ResponseWriter, r *http.Request) (any, e
 	if err != nil {
 		return nil, err
 	}
-	if show.Keep, err = readKeep(wanted.KeepLast, wanted.KeepDays, wanted.DeleteUnwatched); err != nil {
+	if err := wanted.apply(&show.Keep); err != nil {
 		return nil, err
 	}
 	return s.previewKeep(r.Context(), show)
