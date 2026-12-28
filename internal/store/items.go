@@ -567,11 +567,12 @@ func isFound(ctx context.Context, tx *sql.Tx, itemID int64, file File) (isFound 
 
 // takePath removes the records of a path before an item gets it. Filing never overwrites, so another item's file
 // was gone before this one took its place. That item is then missing, unless the file was from an earlier copy of it.
+// A path that this very copy has already stays, so that naming it twice is an error.
 func takePath(ctx context.Context, tx *sql.Tx, itemID int64, file File) error {
 	if _, err := tx.ExecContext(ctx, `UPDATE item SET state = 'missing' WHERE state = 'have' AND id =
 		(SELECT item_id FROM file WHERE library_id = ? AND rel_path = ? AND item_id <> ? AND kind <> 'old')`, file.LibraryID, file.Path, itemID); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, "DELETE FROM file WHERE library_id = ? AND rel_path = ?", file.LibraryID, file.Path)
+	_, err := tx.ExecContext(ctx, "DELETE FROM file WHERE library_id = ? AND rel_path = ? AND (item_id <> ? OR kind = 'old')", file.LibraryID, file.Path, itemID)
 	return err
 }
