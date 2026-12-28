@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -295,6 +296,13 @@ func (disk MoveFS) input(src *os.Root, t Transfer) (io.ReadCloser, error) {
 	return disk.open(src, t.Source.Path)
 }
 
+func (disk MoveFS) syncFile(file *os.File) error {
+	if disk.SyncFile != nil {
+		return disk.SyncFile(file)
+	}
+	return file.Sync()
+}
+
 func (disk MoveFS) copyForMove(src, dst *os.Root, t Transfer, m *Move) error {
 	name := m.From
 	if err := disk.room(dst, t.bytes()); err != nil {
@@ -317,11 +325,7 @@ func (disk MoveFS) copyForMove(src, dst *os.Root, t Transfer, m *Move) error {
 	h := sha256.New()
 	_, err = copyBytes(out, io.TeeReader(in, h))
 	m.Digest = fmt.Sprintf("%x", h.Sum(nil))
-	syncFile := disk.SyncFile
-	if syncFile == nil {
-		syncFile = (*os.File).Sync
-	}
-	if err = errors.Join(err, syncFile(out), out.Close()); err != nil {
+	if err = errors.Join(err, disk.syncFile(out), out.Close()); err != nil {
 		return err
 	}
 	if t.Content == nil {
@@ -389,6 +393,19 @@ func (disk MoveFS) compareCopy(src, dst *os.Root, t Transfer, name string, m Mov
 // may match. In particular an occupied destination is never proof by itself.
 func fits(info fs.FileInfo, m Move) bool {
 	return info != nil && info.Mode().IsRegular() && info.Size() == m.Size && info.ModTime().Sub(m.PlacedAt).Abs() <= sameTime
+}
+
+// Some shares restore the write time on rename. Only a copy made by
+// this move has a digest that can vouch for it under a different time.
+func (disk MoveFS) copyTime(root *os.Root, name string, info fs.FileInfo, m *Move) error {
+	if !m.Copy || m.Incomplete || m.Found || info == nil || !info.Mode().IsRegular() || info.Size() != m.Size || info.ModTime().Equal(m.PlacedAt) {
+		return nil
+	}
+	if err := disk.verifyDigest(root, name, *m); err != nil {
+		return err
+	}
+	m.PlacedAt, m.Changed = info.ModTime(), changedAt(info)
+	return nil
 }
 
 var ErrUnclearMove = errors.New("cannot tell which file to move")
@@ -582,13 +599,13 @@ func (r *relocation) finishLink(from, to string) error {
 	return r.disk.remove(r.root, from)
 }
 
-func (r *relocation) endpoints() (Move, string, string) {
+func (r *relocation) endpoints() (*Move, string, string) {
 	e := &r.entry
 	if e.Undo {
-		m := e.Moves[e.Step-1]
+		m := &e.Moves[e.Step-1]
 		return m, m.To, m.From
 	}
-	m := e.Moves[e.Step]
+	m := &e.Moves[e.Step]
 	return m, m.From, m.To
 }
 
@@ -604,16 +621,24 @@ func (r *relocation) settle(ctx context.Context, proceed bool) error {
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if m.Linked && fits(a, m) && fits(b, m) && r.sameNames(from, to) {
+	if err = r.disk.copyTime(r.root, from, a, m); err != nil {
+		return err
+	}
+	if a == nil {
+		if err = r.disk.copyTime(r.root, to, b, m); err != nil {
+			return err
+		}
+	}
+	if m.Linked && fits(a, *m) && fits(b, *m) && r.sameNames(from, to) {
 		if err = r.finishLink(from, to); err != nil {
 			return err
 		}
 		a = nil
 	}
-	if fits(a, m) == fits(b, m) {
+	if fits(a, *m) == fits(b, *m) {
 		return fmt.Errorf("%w. Check both %s and %s", ErrUnclearMove, from, to)
 	}
-	if a != nil && !fits(a, m) {
+	if a != nil && !fits(a, *m) {
 		return fmt.Errorf("%w. %s changed", ErrUnclearMove, from)
 	}
 	if a != nil && !proceed {
@@ -625,19 +650,22 @@ func (r *relocation) settle(ctx context.Context, proceed bool) error {
 			return ErrCollision
 		}
 		if m.Copy && (r.entry.Undo || r.disk.Recovering || changedAt(a) != m.Changed) {
-			if err = r.disk.verifyDigest(r.root, from, m); err != nil {
+			if err = r.disk.verifyDigest(r.root, from, *m); err != nil {
 				return err
 			}
 		}
 		if err = r.rename(ctx, from, to); err != nil {
 			return err
 		}
-		if m.Copy && !e.Undo {
+		if m.Copy {
 			info, err := r.disk.stat(r.root, to)
 			if err != nil {
 				return err
 			}
-			e.Moves[e.Step].Changed = changedAt(info)
+			if err = r.disk.copyTime(r.root, to, info, m); err != nil {
+				return err
+			}
+			m.Changed = changedAt(info)
 		}
 		r.checkpoint("move renamed")
 	}
@@ -648,7 +676,7 @@ func (r *relocation) settle(ctx context.Context, proceed bool) error {
 		return err
 	}
 	if m.Copy && a == nil {
-		if err = r.disk.verifyDigest(r.root, to, m); err != nil {
+		if err = r.disk.verifyDigest(r.root, to, *m); err != nil {
 			return err
 		}
 	}
@@ -675,7 +703,10 @@ func (r *relocation) advance(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if !fits(info, m) {
+	if err = r.disk.copyTime(r.root, from, info, m); err != nil {
+		return err
+	}
+	if !fits(info, *m) {
 		return fmt.Errorf("%s has changed", from)
 	}
 	if _, err = r.disk.stat(r.root, to); err == nil {
@@ -683,9 +714,8 @@ func (r *relocation) advance(ctx context.Context) error {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if err = r.flush(from); err != nil {
-		return err
-	}
+	// Filing already synced the contents. Even a read-only sync before
+	// a later rename can make a share restore the original write time.
 	if err = r.syncDirs(from); err != nil {
 		return err
 	}
@@ -798,7 +828,7 @@ func (r *relocation) prepareCopy(ctx context.Context, src *os.Root, t Transfer, 
 	if info.Size() != t.bytes() {
 		return io.ErrShortWrite
 	}
-	if t.Content == nil || src.Name() != r.root.Name() {
+	if !m.Incomplete || t.Content == nil || src.Name() != r.root.Name() {
 		if err = r.disk.verifyDigest(r.root, m.From, *m); err != nil {
 			return err
 		}
@@ -865,6 +895,26 @@ func (disk MoveFS) Refile(ctx context.Context, from, to model.Library, transfers
 		saved := e.Moves[i]
 		if saved.Index != m.Index || saved.Retire != m.Retire || saved.From != m.From || saved.To != m.To || saved.Copy != m.Copy || saved.Temporary != m.Temporary {
 			return nil, fmt.Errorf("%w. The move journal and plan disagree", ErrUnclearMove)
+		}
+	}
+	// Older workers began rollback when a share reset a copy's time,
+	// then stopped on that same mismatch before the reverse rename.
+	if e.Undo && !e.Pending && e.Step > 0 && len(e.Rejected) == 0 && from.ID != to.ID {
+		m := &e.Moves[e.Step-1]
+		info, err := disk.stat(dst, m.To)
+		if err != nil {
+			return nil, err
+		}
+		if !fits(info, *m) {
+			if err = disk.copyTime(dst, m.To, info, m); err != nil {
+				return nil, err
+			}
+			if fits(info, *m) {
+				e.Undo = false
+				if err = r.save(ctx, *e); err != nil {
+					return nil, err
+				}
+			}
 		}
 	}
 	if e.Undo {
@@ -947,7 +997,7 @@ func (disk MoveFS) Refile(ctx context.Context, from, to model.Library, transfers
 		}
 		ours[m.To] = true
 	}
-	return r.files(false)
+	return r.files(ctx, false)
 }
 
 func changedAt(info fs.FileInfo) int64 {
@@ -957,14 +1007,36 @@ func changedAt(info fs.FileInfo) int64 {
 	return 0
 }
 
-func (r *relocation) files(mediaOnly bool) ([]File, error) {
+// After the switch, a retry must see the same time in the catalog and
+// journal. Standalone filing journals have no catalog to update.
+type timeJournal interface {
+	SaveTime(ctx context.Context, entry []byte, name string, shared bool, size int64, before, after time.Time) error
+}
+
+func (r *relocation) saveTime(ctx context.Context, m Move, before time.Time) error {
+	j, ok := r.journal.(timeJournal)
+	if !ok {
+		return r.save(ctx, r.entry)
+	}
+	entry, err := json.Marshal(r.entry)
+	if err != nil {
+		return err
+	}
+	return j.SaveTime(ctx, entry, m.To, m.Shared, m.Size, before, m.PlacedAt)
+}
+
+func (r *relocation) files(ctx context.Context, mediaOnly bool) ([]File, error) {
 	var files []File
-	for _, m := range r.entry.Moves {
+	updated := false
+	for i, m := range r.entry.Moves {
 		if m.Temporary || mediaOnly && m.Kind != FileMedia {
 			continue
 		}
 		info, err := r.disk.stat(r.root, m.To)
 		if err != nil {
+			return nil, err
+		}
+		if err = r.disk.copyTime(r.root, m.To, info, &m); err != nil {
 			return nil, err
 		}
 		if !fits(info, m) {
@@ -975,7 +1047,20 @@ func (r *relocation) files(mediaOnly bool) ([]File, error) {
 				return nil, err
 			}
 		}
+		if before := r.entry.Moves[i].PlacedAt; !m.PlacedAt.Equal(before) {
+			r.entry.Moves[i] = m
+			if mediaOnly {
+				if err = r.saveTime(ctx, m, before); err != nil {
+					return nil, err
+				}
+			} else {
+				updated = true
+			}
+		}
 		files = append(files, File{Path: m.To, Kind: m.Kind, Shared: m.Shared, Size: m.Size, ModifiedAt: info.ModTime()})
+	}
+	if updated {
+		return files, r.save(ctx, r.entry)
 	}
 	return files, nil
 }
@@ -1005,7 +1090,7 @@ func (disk MoveFS) FinishRefile(ctx context.Context, from, to model.Library, tra
 		return err
 	}
 	if recorded {
-		if _, err = r.files(true); err != nil {
+		if _, err = r.files(ctx, true); err != nil {
 			return err
 		}
 	} else {
@@ -1027,7 +1112,7 @@ func (disk MoveFS) FinishRefile(ctx context.Context, from, to model.Library, tra
 					if _, statErr := disk.stat(root, from); errors.Is(statErr, fs.ErrNotExist) {
 						from = to
 					}
-					if err = disk.checkPair(src, root, transfers[m.Index], m, from); err != nil {
+					if err = disk.checkPair(src, root, transfers[m.Index], *m, from); err != nil {
 						return err
 					}
 				}
@@ -1098,25 +1183,26 @@ func (disk MoveFS) FinishRefile(ctx context.Context, from, to model.Library, tra
 	return err
 }
 
-func (disk MoveFS) VerifyTransfer(ctx context.Context, from, to model.Library, transfers []Transfer, j Journal) error {
+func (disk MoveFS) VerifyTransfer(ctx context.Context, from, to model.Library, transfers []Transfer, j Journal) ([]File, error) {
 	dst, err := openLibrary(to)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { _ = dst.Close() }()
 	r := relocation{filer: newFiler(dst, j), disk: disk}
 	var ok bool
 	r.entry, ok, err = r.load(ctx, to)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !ok || r.entry.Step != len(r.entry.Moves) || r.entry.Undo {
-		return errors.New("the move has not finished")
+		return nil, errors.New("the move has not finished")
 	}
-	if _, err = r.files(false); err != nil {
-		return err
+	files, err := r.files(ctx, false)
+	if err != nil {
+		return nil, err
 	}
-	return disk.checkOriginals(from, to, transfers)
+	return files, disk.checkOriginals(from, to, transfers)
 }
 
 // Before unpublishing a copy, make sure its original still exists. A disk
@@ -1243,11 +1329,20 @@ func (disk MoveFS) RemoveOriginal(ctx context.Context, from, to model.Library, t
 	if err != nil {
 		return err
 	}
+	before := m.PlacedAt
+	if err = disk.copyTime(dst, t.To, info, m); err != nil {
+		return err
+	}
 	if !fits(info, *m) {
 		return ErrUnclearMove
 	}
 	if changedAt(info) != m.Changed || disk.Recovering {
 		if err = disk.verifyDigest(dst, t.To, *m); err != nil {
+			return err
+		}
+	}
+	if !before.Equal(m.PlacedAt) {
+		if err = r.saveTime(ctx, *m, before); err != nil {
 			return err
 		}
 	}

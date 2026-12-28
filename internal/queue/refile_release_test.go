@@ -297,6 +297,7 @@ func TestRefileReleaseGhost(t *testing.T) {
 
 func filmMoves(t *testing.T) (*world, int64, func(string) bool, func()) {
 	w := newWorld(t)
+	w.oldMoveFiles()
 	ctx := t.Context()
 	w.library.Layout, w.library.Template = model.LayoutVideo, "Name/{title} [{id}]"
 	w.must(w.store.UpdateLibrary(ctx, w.library))
@@ -400,6 +401,10 @@ func TestRefileReleaseSpace(t *testing.T) {
 }
 
 func TestRefileReleaseGiveUp(t *testing.T) {
+	onAllMoveDisks(t, testRefileReleaseGiveUp)
+}
+
+func testRefileReleaseGiveUp(t *testing.T) {
 	for _, stage := range []string{"move written", "move filed", "move recorded", "move retired"} {
 		for _, side := range []string{"old", "new"} {
 			t.Run(stage+"/"+side, func(t *testing.T) {
@@ -532,7 +537,9 @@ func TestRefileReleaseEarlierNames(t *testing.T) {
 	}
 }
 
-func TestRefileReleaseLocalUndo(t *testing.T) {
+func TestRefileReleaseLocalUndo(t *testing.T) { onAllMoveDisks(t, testRefileReleaseLocalUndo) }
+
+func testRefileReleaseLocalUndo(t *testing.T) {
 	w, id, _, _ := filmMoves(t)
 	ctx := t.Context()
 	w.library.Template = "New/{title} [{id}]"

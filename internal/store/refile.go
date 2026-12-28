@@ -101,6 +101,23 @@ func (j MoveJournal) Save(ctx context.Context, b []byte) error {
 	return execOne(ctx, j.Store.db, "UPDATE refile SET journal=?,started=1 WHERE seq=? AND outcome=''", b, j.Seq)
 }
 
+// SaveTime records a digest-verified correction only for the destination
+// still owned by this recorded move.
+func (j MoveJournal) SaveTime(ctx context.Context, entry []byte, name string, shared bool, size int64, before, after time.Time) error {
+	return j.Store.inTx(ctx, func(tx *sql.Tx) error {
+		if err := execOne(ctx, tx, "UPDATE refile SET journal=? WHERE seq=? AND recorded=1 AND outcome=''", entry, j.Seq); err != nil {
+			return err
+		}
+		query := `UPDATE file SET modified_at=? WHERE rel_path=? AND size=? AND modified_at=?
+ AND (library_id,item_id)=(SELECT target,item_id FROM refile WHERE seq=?)`
+		if shared {
+			query = `UPDATE show_file SET modified_at=? WHERE rel_path=? AND size=? AND modified_at=?
+ AND library_id=(SELECT target FROM refile WHERE seq=?)`
+		}
+		return execOne(ctx, tx, query, millis(after), name, size, millis(before), j.Seq)
+	})
+}
+
 func (s *Store) MoveBusy(ctx context.Context, id int64) (bool, error) { return moveBusy(ctx, s.db, id) }
 func moveBusy(ctx context.Context, q querier, id int64) (busy bool, err error) {
 	err = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM deletion_item WHERE item_id=? AND outcome='')

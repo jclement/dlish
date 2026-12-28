@@ -20,17 +20,23 @@ const oldFolder, newFolder = "a", "new"
 // The fake downloader gives successive copies the same size. Date the first download
 // before filing so that both its record and the disk distinguish it from the next.
 func (w *world) dateDownload(then time.Time) {
-	w.at("downloaded", func() {
-		err := filepath.WalkDir(filepath.Join(w.library.Path, ".dlish"), func(name string, entry os.DirEntry, err error) error {
-			if err != nil || !entry.Type().IsRegular() {
-				return err
-			}
-			return os.Chtimes(name, then, then)
-		})
-		if err != nil {
-			w.t.Error(err)
+	w.at("downloaded", func() { w.dateStaged(then, then) })
+}
+
+func (w *world) dateStaged(video, sidecar time.Time) {
+	err := filepath.WalkDir(filepath.Join(w.library.Path, ".dlish"), func(name string, entry os.DirEntry, err error) error {
+		if err != nil || !entry.Type().IsRegular() {
+			return err
 		}
+		stamp := sidecar
+		if filepath.Ext(name) == ".mkv" {
+			stamp = video
+		}
+		return os.Chtimes(name, stamp, stamp)
 	})
+	if err != nil {
+		w.t.Error(err)
+	}
 }
 
 func olderCopy(t *testing.T) (*world, store.Show, []int64) {

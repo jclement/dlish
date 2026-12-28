@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -24,6 +25,7 @@ func copySetup(t *testing.T) (*world, store.MoveWork, MoveVideo) {
 }
 func copyLayout(t *testing.T, layout model.Layout) (*world, store.MoveWork, MoveVideo) {
 	w := newWorld(t)
+	w.oldMoveFiles()
 	w.library.Layout = layout
 	w.must(w.store.UpdateLibrary(t.Context(), w.library))
 	ctx := t.Context()
@@ -452,8 +454,7 @@ func TestRefileRecoveryWriter(t *testing.T) {
 // Kill the real worker repeatedly during the same transfer. Check the actual
 // bytes at durable names before allowing any recovery code to run.
 func TestRefileRecoveryEachStep(t *testing.T) {
-	onMoveDisks(t, crashCopy)
-	t.Run("links", func(t *testing.T) { t.Setenv(moveWorld, "links"); crashCopy(t) })
+	onAllMoveDisks(t, crashCopy)
 }
 
 func crashCopy(t *testing.T) {
@@ -516,4 +517,170 @@ func crashCopy(t *testing.T) {
 	settledBatch(t, w)
 	emptyStage(t, spec.From)
 	emptyStage(t, spec.To)
+}
+
+// Older workers saved Undo before the first reverse rename failed on
+// the share's write time. A retry must still publish the verified copy.
+func TestRefileShareTimeRetry(t *testing.T) {
+	for _, phase := range []string{"pending", "filed", "undo", "retry", "late", "sync"} {
+		t.Run(phase, func(t *testing.T) {
+			w, n, v := copySetup(t)
+			ctx := t.Context()
+			reset := func() {
+				now := time.Now()
+				w.must(os.Chtimes(v.To, now, now))
+			}
+			switch phase {
+			case "sync":
+				// Force the old read-only sync to test a correction at rename.
+				w.queue.useMoveTestDisk("share")
+				disk := &w.queue.moveDisk
+				set := disk.Times
+				disk.Times = func(root *os.Root, name string, a, b time.Time) error {
+					w.must(set(root, name, a, b))
+					f, err := root.Open(name)
+					w.must(err)
+					return errors.Join(disk.SyncFile(f), f.Close())
+				}
+			case "late":
+				w.at("move filed", reset)
+			default:
+				stage := "move filed 1"
+				if phase == "pending" {
+					var p moveSpec
+					w.must(json.Unmarshal(n.Plan, &p))
+					stage = fmt.Sprintf("move renamed %d", len(p.Transfers))
+				}
+				if !w.crash(stage) {
+					t.Fatal("missed", stage)
+				}
+				reset()
+				if phase == "retry" {
+					j := store.MoveJournal{Store: w.store, Seq: n.Seq}
+					data, err := j.Load(ctx)
+					w.must(err)
+					var entry map[string]json.RawMessage
+					w.must(json.Unmarshal(data, &entry))
+					entry["undo"] = json.RawMessage("true")
+					data, err = json.Marshal(entry)
+					w.must(err)
+					w.must(j.Save(ctx, data))
+				}
+				w.must(w.store.DeferMove(ctx, n.Seq, "changed during the move"))
+				w.open(w.dir)
+				if phase == "undo" {
+					w.must(w.store.GiveUpMoves(ctx))
+				} else {
+					w.must(w.store.RetryMoves(ctx, true))
+				}
+				var err error
+				n, err = w.store.NextMove(ctx)
+				w.must(err)
+			}
+			at := w.queue.crashAt
+			w.queue.crashAt = func(stage string) {
+				at(stage)
+				if stage == "move recorded" {
+					row, err := w.store.MoveBySeq(ctx, n.Seq)
+					w.must(err)
+					var j struct{ Moves []filing.Move }
+					w.must(json.Unmarshal(row.Journal, &j))
+					info, err := os.Stat(v.To)
+					w.must(err)
+					if !j.Moves[len(j.Moves)-1].PlacedAt.Equal(info.ModTime()) {
+						t.Fatal("journal kept the old time")
+					}
+				}
+			}
+			w.must(w.queue.moveOne(ctx, n))
+			released(t, w, n.ID)
+			want, gone := v.To, v.From
+			if phase == "undo" {
+				want, gone = gone, want
+			}
+			info, err := os.Stat(want)
+			w.must(err)
+			if phase == "sync" && time.Since(info.ModTime()) > time.Hour {
+				t.Fatal("share did not restore the write time")
+			}
+			if _, err = os.Stat(gone); !os.IsNotExist(err) {
+				t.Fatal("left copy", gone, err)
+			}
+			checkMovedTime(t, w, n.ID, want)
+		})
+	}
+}
+
+func TestRefileShareTimeThenLocal(t *testing.T) {
+	t.Setenv(moveWorld, "share")
+	w, n, v := copySetup(t)
+	ctx := t.Context()
+	w.must(w.queue.moveOne(ctx, n))
+	lib, _, err := w.store.MediaFile(ctx, n.ID)
+	w.must(err)
+	lib.Template = "New/{title} [{id}]"
+	w.must(w.store.UpdateLibrary(ctx, lib))
+	scope := MoveScope{Items: []int64{n.ID}}
+	plan, err := w.queue.PlanMove(ctx, scope)
+	w.must(err)
+	w.must(w.queue.StartMove(ctx, scope, plan.Token))
+	next, err := w.store.NextMove(ctx)
+	w.must(err)
+	w.must(w.queue.moveOne(ctx, next))
+	released(t, w, n.ID)
+	if _, err = os.Stat(v.To); !os.IsNotExist(err) {
+		t.Fatal("old name remains", err)
+	}
+	checkMovedTime(t, w, n.ID, plan.Videos[0].To)
+}
+
+func TestRefileShareTimeAfterSwitch(t *testing.T) {
+	for _, stage := range []string{"move recorded", "move retired", "move removed"} {
+		t.Run(stage, func(t *testing.T) {
+			w, n, v := copySetup(t)
+			reset := false
+			w.at(stage, func() {
+				now := time.Now()
+				w.must(os.Chtimes(v.To, now, now))
+				if stage == "move recorded" {
+					var p moveSpec
+					w.must(json.Unmarshal(n.Plan, &p))
+					for _, tr := range p.Transfers {
+						w.must(os.Chtimes(filepath.Join(p.To.Path, tr.To), now, now))
+					}
+				}
+				reset = true
+			})
+			w.must(w.queue.moveOne(t.Context(), n))
+			if !reset {
+				t.Fatal("missed", stage)
+			}
+			released(t, w, n.ID)
+			checkMovedTime(t, w, n.ID, v.To)
+		})
+	}
+}
+
+func checkMovedTime(t *testing.T, w *world, id int64, name string) {
+	t.Helper()
+	ctx := t.Context()
+	lib, media, err := w.store.MediaFile(ctx, id)
+	w.must(err)
+	if filepath.Join(lib.Path, media.Path) != name {
+		t.Fatal("wrong video on record", media.Path)
+	}
+	files, err := w.store.ListFiles(ctx, id)
+	w.must(err)
+	for _, f := range files {
+		info, err := os.Stat(filepath.Join(lib.Path, f.Path))
+		w.must(err)
+		if info.ModTime().UnixMilli() != f.ModifiedAt.UnixMilli() {
+			t.Errorf("%s recorded %v, disk shows %v", f.Path, f.ModifiedAt, info.ModTime())
+		}
+	}
+	_, err = w.queue.Delete(ctx, id)
+	w.must(err)
+	if _, err = os.Stat(name); !os.IsNotExist(err) {
+		t.Fatal("delete left the video", err)
+	}
 }

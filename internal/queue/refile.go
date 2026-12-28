@@ -836,12 +836,13 @@ func (q *Queue) publish(ctx context.Context, w store.MoveWork, p moveSpec, j sto
 			return err
 		}
 	}
-	files, err := disk.Refile(ctx, p.From, p.To, p.Transfers, q.noteFolders(ctx, p.To, j), q.crashAt)
+	_, err = disk.Refile(ctx, p.From, p.To, p.Transfers, q.noteFolders(ctx, p.To, j), q.crashAt)
 	if err != nil {
 		return err
 	}
 	q.crashAt("move filed")
-	if err := disk.VerifyTransfer(ctx, p.From, p.To, p.Transfers, j); err != nil {
+	files, err := disk.VerifyTransfer(ctx, p.From, p.To, p.Transfers, j)
+	if err != nil {
 		return err
 	}
 	r := store.Replacement{Work: w, Before: p.Files, OldShared: p.Shared, Route: p.Route, Key: p.Key, Folder: p.Folder, OldFolder: p.OldFolder, Season: p.Season, Episode: p.Episode, SiteNumbers: p.SiteNumbers}
