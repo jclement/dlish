@@ -38,10 +38,11 @@ async function send(method: Method, path: string, body?: BodyInit, type?: string
   }
   const answer = await response.json().catch(() => null);
   if (response.ok) return answer;
-  // Something in between, such as a reverse proxy, may answer without the envelope.
+  // Something in between, such as a reverse proxy, may answer without the envelope. It does so with one of
+  // these while dlish itself is away.
   throw new ApiError(
     answer?.error ?? {
-      code: "INTERNAL_ERROR",
+      code: [502, 503, 504].includes(response.status) ? "NO_ANSWER" : "INTERNAL_ERROR",
       message: `dlish answered with an error (${response.status}). Try again in a moment.`,
     },
   );

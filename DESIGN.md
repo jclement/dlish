@@ -81,7 +81,9 @@ own browser about each, starts with the first it accepts, and steps down by itse
 
 1. **The file itself,** with `Range`.
 2. **The same streams repackaged** as fragmented MP4 in an HLS playlist (`remux.go`). Nothing is
-   stored: the key frame index of the Matroska file gives the pieces, and each request copies one.
+   kept: the key frame index of the Matroska file gives the pieces, and each request copies one. It goes
+   through a nameless file under `/config/cache`, so that a viewer on a slow line does not hold one of the
+   four places for ffmpeg.
 3. **H.264 and AAC, up to 1080p** (`convert.go`), in pieces of 4 seconds under `/config/cache`.
 
 - **The playlist is complete from the start,** so the browser can seek anywhere. A seek to a piece that
@@ -94,6 +96,11 @@ own browser about each, starts with the first it accepts, and steps down by itse
 - **Stored files are hostile.** ffmpeg gets the open file, never a path: `filing.OpenFiled` opens it
   through `os.Root` and refuses anything but a regular file. The only protocol allowed is `fd` and
   the formats are limited, so a file cannot make ffmpeg open another one or an address.
+- **A lost connection is not a video that cannot play.** The page asks until dlish answers, for up to a
+  minute and a half, and then connects the same way at the same place. Only a way that fails while dlish
+  answers is given up. The page keeps the place itself: an element forgets it with every new source, and
+  Firefox takes a lost connection for the end of the video.
+- **Specials (season 0) are played last,** and never start by themselves after a regular episode.
 - **Subtitles are text.** They are parsed and written again with everything escaped; the page shows
   them as text and never as HTML.
 - **Playing never holds up filing.** Reading a video takes no lock. Saving how far one is waits at most

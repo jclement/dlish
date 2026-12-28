@@ -17,6 +17,7 @@ jobs:
       - run: mise run setup
       - run: mise run check
       - run: mise run build
+      - run: cd web && bunx playwright install-deps chromium firefox webkit
       - run: mise run test:e2e
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: failure()

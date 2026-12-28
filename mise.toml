@@ -80,7 +80,7 @@ run = "bun run --bun test"
 description = "The built interface in a real browser, against the mock server. Not part of check"
 depends = ["build:web"]
 dir = "web"
-run = ["bunx playwright install chromium", "bunx playwright test"]
+run = ["bunx playwright install chromium firefox webkit", "bunx playwright test"]
 
 [tasks.lint]
 description = "Formatting, linters, types, and generated files. Never writes"
