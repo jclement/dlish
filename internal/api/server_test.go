@@ -413,6 +413,14 @@ func TestRecordingDiscard(t *testing.T) {
 	if len(home.Waiting) != 1 || home.Waiting[0].Job.RecordedBytes != 4 {
 		t.Fatal(home.Waiting)
 	}
+	v, err := w.server.newView(t.Context())
+	w.must(err)
+	v.health[lib.ID] = queue.LibraryHealth{Problem: "The disk is not answering."}
+	j, err := w.store.GetJob(t.Context(), added.Job.ID)
+	w.must(err)
+	if shown := v.job(j, item); shown.RecordedBytes != 0 || shown.Held == "" {
+		t.Fatal(shown)
+	}
 	path := "/jobs/" + strconv.FormatInt(added.Job.ID, 10) + "/cancel"
 	b.want(http.StatusBadRequest, "POST", path, nil, nil)
 	b.want(http.StatusBadRequest, "POST", path+"?discard_bytes=3", nil, nil)

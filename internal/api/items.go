@@ -101,7 +101,7 @@ func (v *view) job(job store.Job, item store.Item) *Job {
 		if rec := item.Media.Recording; rec != nil {
 			shown.Site = rec.Site
 		}
-		if job.State != model.JobRunning {
+		if job.State != model.JobRunning && v.health[item.Route.LibraryID].Problem == "" {
 			shown.RecordedBytes, _ = queue.RecordedBytes(v.libraries[item.Route.LibraryID], job.ID, item.Media)
 		}
 	}

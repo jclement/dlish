@@ -22,11 +22,19 @@ import (
 func (t Tracks) Backup(dir string) error {
 	for _, name := range t.names() {
 		path := filepath.Join(dir, name+".ytdl")
-		index, count := checkpoint(path)
+		index, count, err := readPosition(path)
+		if err != nil {
+			return err
+		}
 		if index <= 0 {
 			continue
 		}
-		if old, _ := checkpoint(path + ".saved"); old == index {
+		old, known, err := readPosition(path + ".saved")
+		if err != nil {
+			return err
+		}
+		count = max(count, known)
+		if old == index && known == count {
 			continue
 		}
 		if err := savePosition(path+".saved", index, count); err != nil {
@@ -77,10 +85,15 @@ func (t Tracks) Resume(dir string) error {
 		if info.Size() == 0 {
 			continue
 		}
-		if i, _ := checkpoint(path + ".ytdl"); i > 0 {
+		if i, _, e := readPosition(path + ".ytdl"); e != nil {
+			return e
+		} else if i > 0 {
 			continue
 		}
-		index, count := checkpoint(path + ".ytdl.saved")
+		index, count, err := readPosition(path + ".ytdl.saved")
+		if err != nil {
+			return err
+		}
 		if err = savePosition(path+".ytdl", index, count); err != nil {
 			return err
 		}
@@ -159,6 +172,42 @@ func (r Runner) PassMissing(ctx context.Context, dir string, t Tracks, rec *mode
 			}
 			rec.Stalled[i] = model.Fragment{}
 			return true, t.Backup(dir)
+		}
+	}
+	return false, nil
+}
+
+// Behind checks each track against its own last known end. A successful
+// static download removes its checkpoint when it renames the finished file.
+// A live generator can do the same while behind, so consult our copy then.
+func (t Tracks) Behind(dir string, staticSuccess bool) (bool, error) {
+	for _, name := range t.names() {
+		path := filepath.Join(dir, name)
+		index, count, err := readPosition(path + ".ytdl")
+		if err != nil {
+			return false, err
+		}
+		if index == 0 {
+			if staticSuccess {
+				info, e := os.Lstat(path)
+				if e == nil && info.Mode().IsRegular() && info.Size() > 0 {
+					continue
+				}
+				if e != nil && !errors.Is(e, os.ErrNotExist) {
+					return false, e
+				}
+			}
+		}
+		saved, known, err := readPosition(path + ".ytdl.saved")
+		if err != nil {
+			return false, err
+		}
+		if index == 0 {
+			index = saved
+		}
+		count = max(count, known)
+		if index < count || staticSuccess && (index == 0 || count == 0) {
+			return true, nil
 		}
 	}
 	return false, nil

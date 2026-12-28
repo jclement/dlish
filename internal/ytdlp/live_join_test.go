@@ -131,3 +131,54 @@ func TestTracksRestore(t *testing.T) {
 		t.Fatal(n)
 	}
 }
+
+func TestTracksBehind(t *testing.T) {
+	dir := t.TempDir()
+	tracks := Tracks{Video: "134", Audio: "140"}
+	for i, name := range tracks.names() {
+		path := filepath.Join(dir, name)
+		if err := savePosition(path+".ytdl", int64(12-i), 12); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(static, want bool) {
+		t.Helper()
+		got, err := tracks.Behind(dir, static)
+		if err != nil || got != want {
+			t.Fatalf("static %v, behind %v, want %v, error %v", static, got, want, err)
+		}
+	}
+	check(false, true)
+	if err := tracks.Backup(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range tracks.names() {
+		path := filepath.Join(dir, name)
+		if err := os.Remove(path + ".ytdl"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("track"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(false, true)
+	check(true, false)
+	path := filepath.Join(dir, tracks.names()[1]+".ytdl")
+	if err := savePosition(path, 11, 0); err != nil {
+		t.Fatal(err)
+	}
+	check(false, true)
+	if err := savePosition(path, 12, 12); err != nil {
+		t.Fatal(err)
+	}
+	check(false, false)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tracks.Behind(dir, false); err == nil {
+		t.Fatal("a disk error was treated as a finished track")
+	}
+}

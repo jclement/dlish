@@ -265,10 +265,13 @@ func VideoID(extractor, id, page string) string {
 
 // Recording survives a restart with the rest of the item's metadata.
 type Recording struct {
-	Site            string
-	Until, OddSince time.Time
-	Late, Finish    bool
-	Stalled         [2]Fragment
+	Site                string
+	Until, Scheduled    time.Time
+	LastOdd, GoneSince  time.Time
+	OddFor              time.Duration
+	OddCount, GoneCount int
+	Late, Finish        bool
+	Stalled             [2]Fragment
 }
 
 // Fragment counts consecutive interruptions at the same track position.

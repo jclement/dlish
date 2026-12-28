@@ -25,14 +25,14 @@ const progressEvery = time.Second
 
 // run is one job at work.
 type run struct {
-	retryLive, grew bool
-	stopped         chan struct{}
-	capture         context.Context
-	stopCapture     context.CancelFunc
-	job             store.Job
-	ctx             context.Context // ends early on pause, shutdown, cancel or a lost lease; the cause says which
-	cancel          context.CancelCauseFunc
-	meter           meter
+	live        *verdict
+	stopped     chan struct{}
+	capture     context.Context
+	stopCapture context.CancelFunc
+	job         store.Job
+	ctx         context.Context // ends early on pause, shutdown, cancel or a lost lease; the cause says which
+	cancel      context.CancelCauseFunc
+	meter       meter
 
 	item    store.Item
 	version string // yt-dlp used; empty if none ran
@@ -432,9 +432,11 @@ func (q *Queue) fail(ctx context.Context, r *run, failure failed) {
 			slog.Error("judging a refusal", "error", err)
 		}
 	}
-	verdict := q.schedule.decide(failure, r.job, r.item, time.Now())
-	if r.retryLive {
-		verdict = q.schedule.liveWait(failure, r.job.Attempt, r.grew)
+	var verdict verdict
+	if r.live != nil {
+		verdict = *r.live
+	} else {
+		verdict = q.schedule.decide(failure, r.job, r.item, time.Now())
 	}
 	if failure.class == model.ErrExtractor && r.capture == nil && r.job.Kind == store.JobDownload {
 		_, release, hasPrevious := q.Versions.UsePrevious()
@@ -445,7 +447,9 @@ func (q *Queue) fail(ctx context.Context, r *run, failure failed) {
 	}
 	if verdict.freshen && !q.updateIsDue(ctx) {
 		verdict.freshen = false
-		verdict.RunAfter = time.Now().Add(q.schedule.soon)
+		if r.live == nil {
+			verdict.RunAfter = time.Now().Add(q.schedule.soon)
+		}
 	}
 	if verdict.holdForDisk && !q.holdFor(ctx, r.item) {
 		// The library has room, so another disk is full. Nothing here can tell when that ends.

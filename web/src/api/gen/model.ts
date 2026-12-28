@@ -265,7 +265,12 @@ export interface Progress {
 export interface Recording {
   Site: string;
   Until: string;
-  OddSince: string;
+  Scheduled: string;
+  LastOdd: string;
+  GoneSince: string;
+  OddFor: number;
+  OddCount: number /* int */;
+  GoneCount: number /* int */;
   Late: boolean;
   Finish: boolean;
   Stalled: Fragment[];

@@ -51,7 +51,7 @@ func TestRecordAdmission(t *testing.T) {
 	if j := w.untilJob(next, model.JobWaiting); !j.RunAfter.Equal(future) || j.Attempt != 0 || w.fake.Count("probe scheduled") != 1 {
 		t.Fatal(j)
 	}
-	other := w.record(w.stream("mixed", "is_live", "m3u8_native", time.Now()))
+	other := w.record(w.stream("mixed", "is_live", "m3u8_native", time.Now().Add(-20*time.Minute)))
 	if j := w.untilJob(other, model.JobNeedsUser); !strings.Contains(j.ErrorText, "can't record") || w.fake.Count("download") != 0 {
 		t.Fatal(j, w.fake.Log())
 	}
@@ -120,7 +120,7 @@ echo '{"downloader":{"current_fragment":{"index":4},"fragment_count":8}}' > medi
 	item := w.record(w.stream("a", "is_live", dashLive, time.Now().Add(-time.Minute)))
 	w.start()
 	w.until("both tracks", func() bool { _, err := os.Stat(filepath.Join(w.fake.Dir, "growing")); return err == nil })
-	another := w.record(w.stream("b", "is_live", "m3u8", time.Now()))
+	another := w.record(w.stream("b", "is_live", "m3u8", time.Now().Add(-20*time.Minute)))
 	normal := w.add(w.fake.Video("example.test", "ordinary", nil))
 	w.untilJob(normal, model.JobDone)
 	if w.job(another).State != model.JobQueued {
@@ -156,7 +156,7 @@ echo '{"id":"a","cookies":"private","http_headers":{"secret":"private"}}' >media
 	w.untilJob(item, model.JobDone)
 	got, err := w.store.GetItem(t.Context(), item.ID)
 	w.must(err)
-	if got.Media.Duration < 3*time.Second || got.Media.LiveStatus != model.LiveWas {
+	if got.Media.Partial || got.Media.Duration < 3*time.Second || got.Media.LiveStatus != model.LiveWas {
 		t.Fatal(got)
 	}
 	files, err := w.store.ListFiles(t.Context(), item.ID)
@@ -209,6 +209,11 @@ func TestRecordLowDisk(t *testing.T) {
 	w.untilJob(item, model.JobDone)
 	files, err := w.store.ListFiles(t.Context(), item.ID)
 	w.must(err)
+	got, err := w.store.GetItem(t.Context(), item.ID)
+	w.must(err)
+	if !got.Media.Partial {
+		t.Fatal("no disk warning")
+	}
 	if w.fake.Count("subs disk") != 1 {
 		t.Error("no attempt to get sidecars")
 	}
@@ -263,6 +268,12 @@ test -s media.f134.mp4.ytdl && test -s media.f140.mp4.ytdl && touch "$D/continue
 fail "server returned 503"
 `)
 	w.start()
+	j := w.untilJob(item, model.JobWaiting)
+	w.fake.OnDownload("lost", `for id in 134 140; do
+ echo '{"downloader":{"current_fragment":{"index":12},"fragment_count":12}}' >media.f$id.mp4.ytdl
+ done
+ exit 0`)
+	w.must(w.queue.Retry(t.Context(), j.ID))
 	w.untilJob(item, model.JobDone)
 	if _, err := os.Stat(filepath.Join(w.fake.Dir, "continued")); err != nil {
 		t.Fatal("did not try the remaining fragments")
@@ -291,7 +302,7 @@ func TestRecordAtStartAndFinishAtLimit(t *testing.T) {
 	w.untilJob(item, model.JobDone)
 	got, err := w.store.GetItem(t.Context(), item.ID)
 	w.must(err)
-	if !got.Media.PublishedAt.Equal(start) || time.Now().Before(start.Add(liveLimit)) {
+	if !got.Media.Partial || !got.Media.PublishedAt.Equal(start) || time.Now().Before(start.Add(liveLimit)) {
 		t.Fatal(got.Media)
 	}
 }

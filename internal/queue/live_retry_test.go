@@ -269,12 +269,12 @@ func TestRecordGoneFragment(t *testing.T) {
 
 func TestRecordWaits(t *testing.T) {
 	for attempt, delay := range []time.Duration{5 * time.Second, 15 * time.Second, time.Minute, 2 * time.Minute, 2 * time.Minute} {
-		v := defaultSchedule.liveWait(failed{}, attempt, false)
+		v := defaultSchedule.liveWait(failed{}, attempt, false, time.Now())
 		if time.Until(v.RunAfter).Round(time.Second) != delay {
 			t.Fatal(v)
 		}
 	}
-	v := defaultSchedule.liveWait(failed{class: model.ErrRateLimited, detail: "Retry-After: 127"}, 7, false)
+	v := defaultSchedule.liveWait(failed{class: model.ErrRateLimited, detail: "Retry-After: 127"}, 7, false, time.Now())
 	if time.Until(v.pauseSite).Round(time.Second) != 127*time.Second {
 		t.Fatal(v)
 	}
@@ -303,10 +303,11 @@ func TestRecordOddAnswers(t *testing.T) {
 	}
 	got, err := w.store.GetItem(t.Context(), item.ID)
 	w.must(err)
-	if got.Media.Recording.OddSince.IsZero() {
+	if got.Media.Recording.OddCount != 4 {
 		t.Fatal("no first failure time")
 	}
-	got.Media.Recording.OddSince = time.Now().Add(-61 * time.Minute)
+	got.Media.Recording.OddCount = 5
+	got.Media.Recording.OddFor = time.Hour
 	w.must(w.store.UpdateItemMedia(t.Context(), item.ID, got.Media))
 	w.must(w.queue.Retry(t.Context(), j.ID))
 	w.untilJob(item, model.JobDone)

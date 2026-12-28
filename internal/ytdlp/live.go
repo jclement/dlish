@@ -41,27 +41,27 @@ func unsupportedLive() error {
 func (r Runner) Live(ctx context.Context, req Request, want model.Media, saved Tracks) (model.Media, Tracks, error) {
 	link, err := ParseURL(req.URL)
 	if err != nil {
-		return want, saved, err
+		return model.Media{}, saved, err
 	}
 	r.FFmpeg = "/dev/null/ffmpeg"
 	out := limitedBuffer{limit: maxInfoBytes}
 	args := append(r.commonArgs(), "--live-from-start", "--dump-single-json", "--ignore-no-formats-error", "--playlist-items", "1", "--", link.String())
 	if err = r.run(ctx, invocation{args: args, cookies: req.Cookies, stdout: &out}); err != nil {
-		return want, saved, err
+		return model.Media{}, saved, err
 	}
 	data, err := parseInfo(out.data.Bytes())
 	if err != nil {
-		return want, saved, err
+		return model.Media{}, saved, err
 	}
 	media := data.media(link)
 	if media.ID != want.ID || media.Extractor != want.Extractor || data.isList() {
-		return want, saved, unsupportedLive()
+		return model.Media{}, saved, unsupportedLive()
 	}
 	if data.text("live_status") == string(model.LiveWas) || data.text("live_status") == string(model.LiveNone) {
 		return media, saved, nil
 	}
 	if media.LiveStatus == model.LiveNone || media.LiveStatus == model.LiveWas {
-		return want, saved, unsupportedLive()
+		return model.Media{}, saved, unsupportedLive()
 	}
 	if media.LiveStatus == model.LiveUpcoming {
 		return media, saved, nil
@@ -191,6 +191,11 @@ func (t Tracks) clearFragments(dir string) error {
 }
 
 func checkpoint(path string) (int64, int64) {
+	index, count, _ := readPosition(path)
+	return index, count
+}
+
+func readPosition(path string) (int64, int64, error) {
 	var state struct {
 		Downloader struct {
 			Current struct{ Index int64 } `json:"current_fragment"`
@@ -198,10 +203,13 @@ func checkpoint(path string) (int64, int64) {
 		}
 	}
 	data, err := os.ReadFile(path)
-	if err != nil || json.Unmarshal(data, &state) != nil {
-		return 0, 0
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return 0, 0, err
 	}
-	return state.Downloader.Current.Index, state.Downloader.Count
+	if json.Unmarshal(data, &state) != nil {
+		return 0, 0, nil
+	}
+	return state.Downloader.Current.Index, state.Downloader.Count, nil
 }
 
 // Recorded estimates how much can be played with both picture and sound.

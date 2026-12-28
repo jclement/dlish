@@ -17,7 +17,8 @@ that Jellyfin reads without a plugin.
   finish sooner. While catching up, the queue estimates how much has both picture and
   sound. After an interruption dlish resumes automatically. You can keep a waiting or failed
   recording, or confirm how much to discard. The saved video ends with the shorter track.
-  Missing pieces can leave gaps. Subscriptions still wait for the replay.
+  dlish warns if pieces are missing or a time or space limit cuts the recording short.
+  Subscriptions still wait for the replay.
 - **Whole shows.** Paste a channel or playlist and take all of it, the newest few, everything since a
   date, or the ones you tick. Subscribe, and dlish checks it for new videos. A subscription can skip
   Shorts, replays, members-only videos, words in the title or lengths, and keep only the newest.

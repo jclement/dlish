@@ -115,6 +115,7 @@ type Queue struct {
 	crashAt     func(stage string) // replaced in tests, to die at a chosen moment
 	space       func(string) (int64, int64, error)
 	schedule    schedule
+	started     time.Time
 }
 
 // New prepares a queue and reads whether it is paused. Call Run to start it.
@@ -126,7 +127,7 @@ func New(ctx context.Context, cfg Config) (*Queue, error) {
 		Config: cfg, Changes: newChanges(), wake: make(chan struct{}, 1), wakeChecks: make(chan struct{}, 1), wakeTidy: make(chan struct{}, 1),
 		wakeDelete: make(chan struct{}, 1),
 		refusals:   map[refuser]int{}, runs: map[int64]*run{}, siteFree: map[string]time.Time{}, searchFree: map[string]time.Time{},
-		space: filing.DiskSpace, sameFile: os.SameFile, crashAt: func(string) {}, schedule: defaultSchedule,
+		space: filing.DiskSpace, sameFile: os.SameFile, crashAt: func(string) {}, schedule: defaultSchedule, started: time.Now(),
 	}
 	feeds, err := feed.New(cfg.Runner.ProxyURL)
 	if err != nil {
@@ -434,11 +435,32 @@ func (q *Queue) Discard(ctx context.Context, jobID, confirmed int64) error {
 		if err != nil {
 			return err
 		}
-		if err = filing.CheckLibrary(lib.Path); err != nil {
-			return err
-		}
+		// A blocked filesystem call cannot be interrupted. Only inspect in
+		// the background, never authorize a discard after the caller timed out.
+		bounded, cancel := context.WithTimeout(ctx, q.schedule.discard)
+		defer cancel()
+		timeout := &Refusal{Text: "The recording did not stop in time. Try again."}
 		check := func() error {
-			n, err := RecordedBytes(lib, jobID, item.Media)
+			type snapshot struct {
+				size int64
+				err  error
+			}
+			done := make(chan snapshot, 1)
+			go func() {
+				if e := filing.CheckLibrary(lib.Path); e != nil {
+					done <- snapshot{err: e}
+					return
+				}
+				n, e := RecordedBytes(lib, jobID, item.Media)
+				done <- snapshot{n, e}
+			}()
+			var got snapshot
+			select {
+			case got = <-done:
+			case <-bounded.Done():
+				return timeout
+			}
+			n, err := got.size, got.err
 			if err != nil {
 				return err
 			}
@@ -461,8 +483,8 @@ func (q *Queue) Discard(ctx context.Context, jobID, confirmed int64) error {
 			// Check again after the last write, while fill and record are excluded.
 			select {
 			case <-active.stopped:
-			case <-ctx.Done():
-				return ctx.Err()
+			case <-bounded.Done():
+				return timeout
 			}
 			if err = check(); err != nil {
 				return err

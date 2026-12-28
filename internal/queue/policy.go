@@ -17,6 +17,7 @@ import (
 
 // schedule holds every waiting time, so that tests can shorten them.
 type schedule struct {
+	discard   time.Duration
 	stall     time.Duration
 	live      []time.Duration
 	poll      time.Duration   // how often to look for jobs whose time has come
@@ -46,7 +47,7 @@ type schedule struct {
 }
 
 var defaultSchedule = schedule{
-	stall: 5 * time.Minute, live: []time.Duration{5 * time.Second, 15 * time.Second, time.Minute, 2 * time.Minute},
+	discard: 15 * time.Second, stall: 5 * time.Minute, live: []time.Duration{5 * time.Second, 15 * time.Second, time.Minute, 2 * time.Minute},
 	poll:       5 * time.Second,
 	network:    []time.Duration{time.Minute, 10 * time.Minute, time.Hour, 6 * time.Hour, 24 * time.Hour},
 	unknown:    10 * time.Minute,
@@ -191,18 +192,18 @@ func (s schedule) decide(failure failed, job store.Job, item store.Item, now tim
 
 var retryAfter = regexp.MustCompile(`(?im)retry-after:\s*([^\r\n]+)`)
 
-func (s schedule) liveWait(f failed, attempt int, grew bool) verdict {
+func (s schedule) liveWait(f failed, attempt int, grew bool, now time.Time) verdict {
 	if grew {
 		attempt = 0
 	}
-	next := time.Now().Add(s.live[min(attempt, len(s.live)-1)])
-	v := verdict{Failure: store.Failure{Class: f.class, Text: f.text, Detail: f.detail, ResetAttempts: grew, RunAfter: next}}
+	next := now.Add(s.live[min(attempt, len(s.live)-1)])
+	v := verdict{freshen: f.class == model.ErrExtractor, Failure: store.Failure{Class: f.class, Text: f.text, Detail: f.detail, ResetAttempts: grew, RunAfter: next}}
 	if f.class == model.ErrRateLimited {
-		v.RunAfter = time.Now().Add(10 * time.Minute)
+		v.RunAfter = now.Add(10 * time.Minute)
 		if match := retryAfter.FindStringSubmatch(f.detail); match != nil {
 			if seconds, err := strconv.ParseInt(match[1], 10, 32); err == nil && seconds > 0 {
-				v.RunAfter = time.Now().Add(time.Duration(seconds) * time.Second)
-			} else if when, err := http.ParseTime(match[1]); err == nil && when.After(time.Now()) {
+				v.RunAfter = now.Add(time.Duration(seconds) * time.Second)
+			} else if when, err := http.ParseTime(match[1]); err == nil && when.After(now) {
 				v.RunAfter = when
 			}
 		}

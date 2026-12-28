@@ -127,8 +127,13 @@ This changes often: rely on yt-dlp's defaults and never hard-code a `player_clie
   wait. A 429 pauses the actual site as requested or for ten minutes. Restart a track pair
   after five minutes without progress on either track. After repeated failures over five
   minutes, skip one missing YouTube fragment only if the next one answers. Mark gaps.
-  Wait an hour on inconclusive answers with parts. Try matching post-live DASH at the end,
-  then join what survived. Waiting parts can be kept or discarded after confirmation.
+  Network and library errors keep the parts and wait. Only answers from the site count.
+  With parts, six odd answers spanning an hour of active checks allow a partial join.
+  Without parts, scheduled streams and the first 15 minutes of live streams allow time for
+  formats to appear. Three private, deleted or cancelled answers over half an hour end
+  an empty recording. The three-day deadline covers all scheduled jobs still empty.
+  Resume matching post-live DASH until both tracks finish. Warn if a track is behind
+  at the end or the disk or time limit cuts the recording short. Waiting parts can be kept or discarded after confirmation.
 - **Stop and keep** leaves a marker before stopping capture. Retry a failed join locally.
   Stop at 12 hours or when less than 5 GB or the space for joining remains. One recording
   has its own slot alongside downloads. A stream still live after waiting past the
