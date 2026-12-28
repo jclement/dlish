@@ -92,7 +92,7 @@ func TestHolds(t *testing.T) {
 			b.want(http.StatusOK, "GET", "/home", nil, &home)
 		}
 	}
-	untilHome("the hold", func() bool { return len(home.Holds) == 1 })
+	untilHome("the hold", func() bool { return len(home.Holds) == 1 && len(home.NeedsYou) == 3 })
 	if home.Holds[0] != (Hold{Count: 2, Site: "example.test"}) || len(home.NeedsYou) != 3 || home.Waiting[0].Job.Held == "" {
 		t.Errorf("home: %+v", home)
 	}

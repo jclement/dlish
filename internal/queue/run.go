@@ -311,7 +311,7 @@ func (q *Queue) record(ctx context.Context, r *run, err error) {
 
 func (q *Queue) succeeded(ctx context.Context, r *run) {
 	slog.Info("filed", "title", r.item.Media.Title, "site", r.job.Site)
-	delete(q.refusals, r.job.Site)
+	delete(q.refusals, refuser{r.item.ShowID, r.job.Site})
 	if r.version == "" {
 		return // filing only
 	}
@@ -363,11 +363,23 @@ func (q *Queue) fail(ctx context.Context, r *run, failure failed) {
 
 // ---- Sites that want a signed-in account ----
 
+// refuser is a site as one show meets it. Each show counts for itself: age-restricted videos in one
+// channel say nothing about another.
+type refuser struct {
+	showID int64
+	site   string
+}
+
 // countRefusal holds a show's other downloads once its site has refused several in a row. Asking on
-// would fail thousands of times, and may get this address blocked. The caller holds control.
+// would fail thousands of times, and may get this address blocked. A pasted link was asked for by
+// itself, so it does not count. The caller holds control.
 func (q *Queue) countRefusal(ctx context.Context, r *run) {
-	q.refusals[r.job.Site]++
-	if q.refusals[r.job.Site] < refusalsToHold || r.item.ShowID == 0 {
+	if r.item.ShowID == 0 || r.job.Priority == store.PriorityPasted {
+		return
+	}
+	by := refuser{r.item.ShowID, r.job.Site}
+	q.refusals[by]++
+	if q.refusals[by] < refusalsToHold {
 		return
 	}
 	if err := q.Store.HoldShow(ctx, r.item.ShowID, r.job.Site); err != nil {
@@ -388,7 +400,7 @@ func (q *Queue) release(ctx context.Context, jobID int64) error {
 	if err != nil {
 		return err
 	}
-	delete(q.refusals, job.Site)
+	delete(q.refusals, refuser{item.ShowID, job.Site})
 	if item.ShowID == 0 {
 		return nil
 	}
