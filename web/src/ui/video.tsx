@@ -90,9 +90,14 @@ export function VideoRow({
 
 // ---- Progress ----
 
+/** True for a video that is on disk already and whose job only looks for subtitles. */
+export const isGettingSubtitles = ({ job }: Item) => job?.kind === "subtitles";
+
 /** How far a download is, in whole percent, or undefined for a live recording and a job not begun. */
-export function percentOf({ job, media }: Item): number | undefined {
-  if (!job?.progress || (media.kind === "live" && !job.progress.total_bytes)) return undefined;
+export function percentOf(item: Item): number | undefined {
+  const { job, media } = item;
+  if (!job?.progress || isGettingSubtitles(item) || (media.kind === "live" && !job.progress.total_bytes))
+    return undefined;
   return Math.floor(job.progress.percent);
 }
 
@@ -110,6 +115,8 @@ export function ProgressLine({ item, isPaused }: { item: Item; isPaused: boolean
         <span className="text-mute">Nothing is lost</span>
       </>
     );
+  } else if (isGettingSubtitles(item)) {
+    parts = <b>Getting subtitles</b>;
   } else if (percent === undefined && item.media.kind === "live") {
     parts = (
       <>

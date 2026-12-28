@@ -15,6 +15,7 @@ import { VideoRow } from "../ui/video";
 import { QualityOptions } from "./addParts";
 import { Keeping } from "./Keeping";
 import { KeepQuestion, unclearText } from "./KeepQuestion";
+import { GetSubtitles } from "./Subtitles";
 
 export function Subscriptions({ show }: { show: number | undefined }) {
   const list = useSubscriptions();
@@ -347,6 +348,7 @@ function Actions({ subscription }: { subscription: Subscription }) {
       <button type="button" className="btn btn-text" disabled={end.isPending} onClick={() => end.mutate()}>
         Unsubscribe (keeps the files)
       </button>
+      <GetSubtitles of={{ subscription: id, library: subscription.library_id }} />
     </div>
   );
 }

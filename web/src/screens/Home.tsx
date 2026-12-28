@@ -12,7 +12,15 @@ import { explainItem, JobActions, useRetryAll, useSiteRetry, useUpdateAndRetry }
 import { toastError } from "../ui/messages";
 import { PasteBox, usePasteAnywhere } from "../ui/PasteBox";
 import { LoadError, Loading, Notice, Tape, Thumb, useTitle } from "../ui/parts";
-import { ProgressLine, percentOf, VideoCard, VideoLink, VideoRow, Whereabouts } from "../ui/video";
+import {
+  isGettingSubtitles,
+  ProgressLine,
+  percentOf,
+  VideoCard,
+  VideoLink,
+  VideoRow,
+  Whereabouts,
+} from "../ui/video";
 
 export function Home() {
   const home = useHome();
@@ -368,12 +376,16 @@ function Queue({
   const [lead, ...others] = begun;
   const waiting = Math.max(queuedCount, queued.length) + downloading.length - begun.length;
   if (!lead && !waiting && !isPaused) return null;
+  // That page lists what is not on disk yet, so it has nothing to show for subtitles.
+  const isListed = !queued.length || queued.some((item) => !isGettingSubtitles(item));
   const queueLink = waiting > 0 && (
     <p>
       <b>{lead ? `${count(waiting, "more", "more")} waiting.` : `${count(waiting, "video")} waiting.`}</b>{" "}
-      <Link to="/videos" search={{ state: "wanted" }}>
-        Show the queue
-      </Link>
+      {isListed && (
+        <Link to="/videos" search={{ state: "wanted" }}>
+          Show the queue
+        </Link>
+      )}
     </p>
   );
   return (

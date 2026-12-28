@@ -7,6 +7,7 @@ import type { DeletedItem, Item, Status } from "../api/gen/api";
 import { keys } from "../api/queries";
 import { ACTION_TEXT, type Action, explain } from "../lib/failures";
 import { toast, toastError } from "./messages";
+import { isGettingSubtitles } from "./video";
 
 /** Explains an item's failed or waiting job. */
 export const explainItem = ({ job, media }: Item) =>
@@ -28,8 +29,12 @@ export function useJobChange(item: Item) {
   const client = useQueryClient();
   return useMutation({
     mutationFn: (change: "retry" | "cancel") => changeJob(client, item, change),
-    onSuccess: (_, change) =>
-      toast(change === "retry" ? "It will try again now." : "Skipped. Nothing was filed."),
+    onSuccess: (_, change) => {
+      if (change === "retry") return toast("It will try again now.");
+      if (!isGettingSubtitles(item)) return toast("Skipped. Nothing was filed.");
+      client.invalidateQueries({ queryKey: keys.home });
+      toast("Stopped. The video stays as it is.");
+    },
     onError: toastError,
   });
 }

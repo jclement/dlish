@@ -8,7 +8,8 @@ import { bytes, count, dayName, published, timeOfDay } from "../lib/format";
 import { siteName } from "../lib/link";
 import { explainItem, JobActions, useDelete, useJobChange, useTakeOff } from "../ui/jobs";
 import { Detail, Icon, LoadError, Loading, Tape, Thumb } from "../ui/parts";
-import { ProgressLine, percentOf } from "../ui/video";
+import { isGettingSubtitles, ProgressLine, percentOf } from "../ui/video";
+import { GetSubtitles } from "./Subtitles";
 
 export function ItemSheet({ id }: { id: number }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -52,6 +53,7 @@ export function ItemSheet({ id }: { id: number }) {
 function Facts({ item }: { item: Item }) {
   const { media, job, files } = item;
   const { data: status } = useStatus();
+  const isFiled = item.state === "have" && (!job || isGettingSubtitles(item));
   const isGone = item.state === "missing" || item.state === "deleted" || item.state === "ignored";
   return (
     <>
@@ -68,7 +70,7 @@ function Facts({ item }: { item: Item }) {
           {media.published_at && <span>{published(media.published_at)}</span>}
         </p>
       </div>
-      {item.state === "have" && !job && (
+      {isFiled && (
         <div>
           <Link to="/watch/$id" params={{ id: String(item.id) }} className="btn btn-go">
             Watch
@@ -77,7 +79,12 @@ function Facts({ item }: { item: Item }) {
       )}
       {job && <JobState item={item} isPaused={status?.paused ?? false} />}
       {isGone && <Gone item={item} />}
-      {item.state === "have" && !job && <Delete item={item} />}
+      {isFiled && !job && (
+        <div>
+          <GetSubtitles of={{ item }} />
+        </div>
+      )}
+      {isFiled && <Delete item={item} />}
       <dl className="grid gap-x-5 gap-y-4 border-t border-line pt-4.5 md:grid-cols-[110px_1fr]">
         <Fact name="Library">
           <Tape id={item.library_id} />
@@ -141,7 +148,11 @@ function JobState({ item, isPaused }: { item: Item; isPaused: boolean }) {
   }
   return (
     <div className="grid gap-3">
-      {job?.progress ? <ProgressLine item={item} isPaused={isPaused} /> : <b>In the queue</b>}
+      {job?.progress ? (
+        <ProgressLine item={item} isPaused={isPaused} />
+      ) : (
+        <b>{isGettingSubtitles(item) ? "In the queue for subtitles" : "In the queue"}</b>
+      )}
       {job?.held && <p>{job.held} It goes on by itself once that is settled.</p>}
       <div>
         <button
@@ -150,7 +161,11 @@ function JobState({ item, isPaused }: { item: Item; isPaused: boolean }) {
           disabled={cancel.isPending}
           onClick={() => cancel.mutate("cancel")}
         >
-          {job?.state === "running" ? "Stop the download" : "Take it out of the queue"}
+          {job?.state === "running"
+            ? isGettingSubtitles(item)
+              ? "Stop"
+              : "Stop the download"
+            : "Take it out of the queue"}
         </button>
       </div>
     </div>

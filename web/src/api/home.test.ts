@@ -37,6 +37,16 @@ describe("placeItem", () => {
     });
   });
 
+  it("leaves a video where it is in Arrived while its subtitles are fetched", () => {
+    const shown = home({ arrived: [item(9, "have"), item(1, "have")] });
+    const during = placeItem(shown, item(1, "have", "running"));
+    expect(ids(during)).toMatchObject({ downloading: [1], arrived: [9, 1] });
+    expect(ids(placeItem(during, item(1, "have")))).toMatchObject({ downloading: [], arrived: [9, 1] });
+    // One that arrived too long ago to be listed does not come back.
+    const old = home({ downloading: [item(5, "have", "running")], arrived: [item(9, "have")] });
+    expect(ids(placeItem(old, item(5, "have")))).toMatchObject({ downloading: [], arrived: [9] });
+  });
+
   it("drops a members-only video that its subscription mentions", () => {
     const stuck = item(1, "wanted", "needs_user");
     const noted = { ...stuck, job: { ...stuck.job, noted: true } } as Item;

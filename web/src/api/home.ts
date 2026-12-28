@@ -22,20 +22,26 @@ export function placeOf(item: Item): List | undefined {
 /** Returns Home with the item's new state in the right list. It keeps its place unless it moved. */
 export function placeItem(home: Home, item: Item): Home {
   const target = placeOf(item);
+  // A video whose subtitles were fetched arrived long ago.
+  const isOld = [home.needs_you, home.downloading, home.waiting].flat().some(isFiledAlready(item));
   const next = { ...home, queued_count: countQueued(home, item) };
   for (const list of ["needs_you", "downloading", "waiting", "arrived"] as const) {
     const at = home[list].findIndex((known) => known.id === item.id);
-    if (list !== target) {
+    if (list === "arrived" && at >= 0 && item.state === "have") {
+      next[list] = home[list].with(at, item); // it stays there while its subtitles are fetched
+    } else if (list !== target) {
       if (at >= 0) next[list] = home[list].filter((known) => known.id !== item.id);
     } else if (at >= 0) {
       next[list] = home[list].with(at, item);
-    } else {
+    } else if (list !== "arrived" || !isOld) {
       // Arrived is newest first; the others are in the order they will run.
       next[list] = list === "arrived" ? [item, ...home[list]] : [...home[list], item];
     }
   }
   return next;
 }
+
+const isFiledAlready = (item: Item) => (known: Item) => known.id === item.id && known.state === "have";
 
 const isQueued = (item: Item) => item.job?.state === "queued";
 

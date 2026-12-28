@@ -155,6 +155,25 @@ test("a limit says what it deletes, and a video goes only after a yes, by keyboa
   await expect(page.getByRole("link", { name: title })).toHaveCount(0);
 });
 
+test("asks which subtitles to get, by keyboard", async ({ page }) => {
+  await page.goto("/?mock=normal&item=102");
+  const sheet = page.getByRole("dialog");
+  await sheet.getByRole("button", { name: "Get subtitles" }).press("Enter");
+  await expect(sheet.getByLabel("Languages")).toBeFocused();
+  expect(await problems(page)).toEqual([]);
+  await sheet.getByLabel("Languages").press("Enter");
+  // The mock answers within seconds.
+  await expect(sheet.getByText(/\.en\.srt$/)).toBeVisible({ timeout: 15_000 });
+  await expect(sheet.getByRole("link", { name: "Watch", exact: true })).toBeVisible();
+
+  await page.goto("/subscriptions?mock=normal&show=117");
+  await page.getByRole("button", { name: "Get missing subtitles" }).press("Enter");
+  await expect(page.getByLabel("Languages")).toBeFocused();
+  expect(await problems(page)).toEqual([]);
+  await page.getByRole("button", { name: "Cancel" }).press("Enter");
+  await expect(page.getByRole("button", { name: "Get missing subtitles" })).toBeFocused();
+});
+
 const SCREENS: Record<string, string> = {
   home: "/?mock=normal",
   failures: "/?mock=failures",

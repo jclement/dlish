@@ -8,6 +8,7 @@ import { keys, refreshDecisions, useLibraries, useProfiles, useStatus } from "..
 import { bytes, count } from "../../lib/format";
 import { toast } from "../../ui/messages";
 import { Field, FormError, Icon, LoadError, Loading, Tape } from "../../ui/parts";
+import { GetSubtitles } from "../Subtitles";
 
 const LAYOUTS: Record<Layout, [choice: string, summary: string]> = {
   show: ["A show: channel, then year", "By channel and year"],
@@ -81,6 +82,9 @@ export function LibraryList() {
           {libraries.data.map((library) => (
             <Fold key={library.id} summary={<Summary library={library} />}>
               <LibraryForm key={JSON.stringify(library)} library={library} />
+              <div className="mt-3">
+                <GetSubtitles of={{ library: library.id }} />
+              </div>
             </Fold>
           ))}
         </div>
