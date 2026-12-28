@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -26,8 +27,11 @@ var (
 	ErrFiling = errors.New("this download is being filed and can no longer be cancelled")
 )
 
-// JobDownload is the only kind of job so far.
-const JobDownload = "download"
+// Kinds of job.
+const (
+	JobDownload  = "download"
+	JobSubtitles = "subtitles" // for a video that is filed already: see AskSubtitles
+)
 
 // Priorities. Whatever a person pasted goes first, and nothing waits for an old channel to be fetched.
 const (
@@ -36,7 +40,11 @@ const (
 	PriorityBackfill = -2 // chosen together, when a show was added
 )
 
-// Job is one download, waiting, running or finished. Finished jobs are the history.
+// inTurn is SQL for the order in which jobs run. Subtitles go before downloads of the same priority: they take
+// moments, and an old channel can take weeks.
+const inTurn = "priority DESC, kind DESC, id"
+
+// Job is one download, or one search for subtitles, waiting, running or finished. Finished jobs are the history.
 type Job struct {
 	ID       int64
 	ItemID   int64
@@ -48,6 +56,7 @@ type Job struct {
 	RunAfter time.Time
 	// ProfileID is the quality chosen for this download. Zero means the library's.
 	ProfileID int64
+	Subtitles Subtitles // what to fetch, for JobSubtitles
 
 	LeaseUntil time.Time // zero unless running
 	leaseToken string
@@ -64,17 +73,22 @@ type Job struct {
 }
 
 const jobColumns = `id, item_id, kind, state, priority, site, attempt, run_after, lease_token, lease_until, error_class, error_text,
-	error_detail, profile_id, ytdlp_version, created_at, updated_at, ` + isNoted
+	error_detail, profile_id, ytdlp_version, created_at, updated_at, sub_langs, auto_subs, ` + isNoted
 
 func scanJob(row scanner) (Job, error) {
 	var job Job
 	var runAfter, leaseUntil, profile, created, updated sql.NullInt64
 	var token sql.NullString
+	var langs string
 	err := row.Scan(&job.ID, &job.ItemID, &job.Kind, &job.State, &job.Priority, &job.Site, &job.Attempt, &runAfter, &token, &leaseUntil,
-		&job.ErrorClass, &job.ErrorText, &job.ErrorDetail, &profile, &job.YtdlpVersion, &created, &updated, &job.IsNoted)
+		&job.ErrorClass, &job.ErrorText, &job.ErrorDetail, &profile, &job.YtdlpVersion, &created, &updated,
+		&langs, &job.Subtitles.Auto, &job.IsNoted)
 	job.RunAfter, job.LeaseUntil, job.leaseToken = fromMillis(runAfter), fromMillis(leaseUntil), token.String
 	job.CreatedAt, job.UpdatedAt, job.ProfileID = fromMillis(created), fromMillis(updated), profile.Int64
-	return job, translate(err)
+	if err != nil {
+		return job, translate(err)
+	}
+	return job, json.Unmarshal([]byte(langs), &job.Subtitles.Langs)
 }
 
 // ---- Adding and looking ----
@@ -178,7 +192,7 @@ func (s *Store) ListJobs(ctx context.Context, limit int, states ...model.JobStat
 }
 
 // isNoted is SQL for Job.IsNoted.
-const isNoted = `(job.state = 'needs_user' AND job.error_class = 'members_only' AND job.priority < 0
+const isNoted = `(job.kind = 'download' AND job.state = 'needs_user' AND job.error_class = 'members_only' AND job.priority < 0
 	AND EXISTS (SELECT 1 FROM item JOIN show ON show.id = item.show_id WHERE item.id = job.item_id AND show.subscribed = 1))`
 
 // NextJobs returns jobs in any of the given states, in the order they will run, without those that are
@@ -189,7 +203,7 @@ func (s *Store) NextJobs(ctx context.Context, limit int, states ...model.JobStat
 		args = append(args, state)
 	}
 	rows, err := s.db.QueryContext(ctx, "SELECT "+jobColumns+" FROM job WHERE state IN ("+placeholders(len(states))+
-		") AND NOT "+isNoted+" ORDER BY priority DESC, id LIMIT ?", append(args, limit)...)
+		") AND NOT "+isNoted+" ORDER BY "+inTurn+" LIMIT ?", append(args, limit)...)
 	jobs, err := collect(rows, err, scanJob)
 	if err != nil {
 		return nil, fmt.Errorf("listing the next jobs: %w", err)
@@ -242,7 +256,7 @@ type Skip struct {
 const isHeld = `(job.priority < 0 AND EXISTS (SELECT 1 FROM item JOIN show ON show.id = item.show_id
 	WHERE item.id = job.item_id AND show.login_site = job.site))`
 
-// ClaimJob takes the next job that may run: highest priority, then oldest, whose time has come, whose
+// ClaimJob takes the next job that may run: the first inTurn, whose time has come, whose
 // site has nothing running and is not paused, and that is neither held nor in skip. It first returns
 // expired leases to the queue. It returns ErrNoJob when there is nothing to do.
 func (s *Store) ClaimJob(ctx context.Context, lease time.Duration, ytdlpVersion string, skip Skip) (Job, error) {
@@ -268,7 +282,7 @@ func (s *Store) ClaimJob(ctx context.Context, lease time.Duration, ytdlpVersion 
 				AND site NOT IN (`+placeholders(len(skip.Sites))+`)
 				AND NOT EXISTS (SELECT 1 FROM item WHERE item.id = job.item_id AND library_id IN (`+placeholders(len(skip.Libraries))+`))
 				AND NOT `+isHeld+`
-			ORDER BY priority DESC, id LIMIT 1`, args...).Scan(&id)
+			ORDER BY `+inTurn+` LIMIT 1`, args...).Scan(&id)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil // commit, to keep any recovery
 		}
@@ -457,7 +471,7 @@ func (s *Store) MoveUp(ctx context.Context, itemID int64) error {
 		if err != nil {
 			return err
 		}
-		if job.Priority >= PriorityPasted {
+		if job.Priority >= PriorityPasted || job.Kind != JobDownload {
 			return ErrNotFound
 		}
 		now := s.now().UnixMilli()

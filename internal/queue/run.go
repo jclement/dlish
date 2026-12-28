@@ -93,6 +93,9 @@ func (q *Queue) process(r *run) (err error) {
 	if err != nil {
 		return err
 	}
+	if r.job.Kind == store.JobSubtitles {
+		return q.subtitles(r, library, begun != nil)
+	}
 	if begun == nil {
 		if err := q.download(r, library); err != nil {
 			return err
@@ -312,12 +315,22 @@ func (q *Queue) record(ctx context.Context, r *run, err error) {
 		}
 		return
 	}
+	if errors.Is(err, errNotFiled) {
+		if err := q.Store.DropJob(ctx, r.job); err != nil {
+			slog.Error("dropping a search for subtitles", "error", err)
+		}
+		q.discard(ctx, r.job)
+		return
+	}
 	q.fail(ctx, r, explain(err))
 }
 
 func (q *Queue) succeeded(ctx context.Context, r *run) {
-	slog.Info("filed", "title", r.item.Media.Title, "site", r.job.Site)
 	delete(q.refusals, refuser{r.item.ShowID, r.job.Site})
+	if r.job.Kind == store.JobSubtitles {
+		return // it says nothing about whether this yt-dlp can download
+	}
+	slog.Info("filed", "title", r.item.Media.Title, "site", r.job.Site)
 	if r.item.ShowID != 0 {
 		q.Tidy() // it may have taken the place of an older one
 	}
@@ -330,6 +343,13 @@ func (q *Queue) succeeded(ctx context.Context, r *run) {
 }
 
 func (q *Queue) fail(ctx context.Context, r *run, failure failed) {
+	if isHopeless(r.job, failure.class) {
+		slog.Info("there are no subtitles to be had", "title", r.item.Media.Title, "site", r.job.Site, "reason", failure.text)
+		if err := q.Store.CompleteSubtitles(ctx, r.job, nil); err != nil {
+			slog.Error("recording a search for subtitles", "error", err)
+		}
+		return
+	}
 	verdict := q.schedule.decide(failure, r.job, r.item, time.Now())
 	if failure.class == model.ErrExtractor {
 		_, release, hasPrevious := q.Versions.UsePrevious()

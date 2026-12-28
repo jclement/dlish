@@ -67,6 +67,9 @@ func (v *view) item(ctx context.Context, item store.Item) (Item, error) {
 		shown.Files = append(shown.Files, File{
 			Path: filepath.Join(v.libraries[file.LibraryID].Path, filepath.FromSlash(file.Path)), Kind: file.Kind, SizeBytes: file.Size})
 	}
+	if shown.NoSubtitles, err = v.server.Store.HasNoSubtitles(ctx, item.ID); err != nil {
+		return shown, err
+	}
 	job, err := v.server.Store.OpenJob(ctx, item.ID)
 	if errors.Is(err, store.ErrNotFound) {
 		return shown, nil
@@ -76,7 +79,7 @@ func (v *view) item(ctx context.Context, item store.Item) (Item, error) {
 }
 
 func (v *view) job(job store.Job, item store.Item) *Job {
-	shown := &Job{ID: job.ID, ItemID: job.ItemID, State: job.State, Attempt: job.Attempt,
+	shown := &Job{ID: job.ID, ItemID: job.ItemID, Kind: job.Kind, State: job.State, Attempt: job.Attempt,
 		Class: job.ErrorClass, Error: job.ErrorText, Detail: job.ErrorDetail,
 		Site: job.Site, Behind: job.Priority < store.PriorityPasted, Noted: job.IsNoted}
 	if job.State == model.JobQueued || job.State == model.JobWaiting {

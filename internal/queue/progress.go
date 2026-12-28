@@ -12,6 +12,8 @@ const (
 	StageDownload = "download"
 	StageMerge    = "merge"
 	StageFile     = "file"
+	// StageSubtitles is a job that fetches only subtitles, which takes moments. It has no percentage.
+	StageSubtitles = "subtitles"
 )
 
 // Progress is where one download is now.

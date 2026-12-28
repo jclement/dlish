@@ -49,6 +49,9 @@ func (q *Queue) Delete(ctx context.Context, itemID int64) (Deleted, error) {
 	if len(files) > 0 && !slices.Contains(fates, filing.FateGoes) {
 		return Deleted{}, &Refusal{Known: true, Text: whyNone(fates)}
 	}
+	if err := q.dropSubtitles(ctx, itemID); err != nil {
+		return Deleted{}, err
+	}
 	if err := q.Store.DeleteItem(ctx, itemID); errors.Is(err, store.ErrJobOpen) {
 		return Deleted{}, &Refusal{Known: true, Text: "This is being downloaded again. Take it out of the queue first."}
 	} else if err != nil {

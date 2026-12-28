@@ -84,6 +84,27 @@ out, which is what makes taking over at once safe.
   votes from one site, with no success of the current version there in between, roll it back. Update
   checks run first, so a newer version always gets its chance.
 
+## How subtitles come later
+
+A job of the kind `subtitles` (`queue/subtitles.go`, `store/subtitles.go`) fetches them for a video that is filed
+already. Profiles leave machine-made subtitles out, and most videos have no others.
+
+- **It is a job like a download**, so the same claims, leases, pauses, holds and refusals apply, and a site has
+  one at a time, one request to look at a video. For one video it runs just after pasted links; for many,
+  after new videos and before the back catalogue, since each takes moments and an old channel can take weeks.
+- **The video stays `have`**, whatever becomes of the job, and does not count as newly arrived. It can be
+  watched, and deleted: that ends the job, and so does anything else that takes the video off the disk. Limits
+  spare it only while the job runs or files.
+- **Filing only adds** (`filing.AddSubtitles`). It uses the journal, names the files after the video and moves
+  nothing but subtitles. One that is there stays, and is recorded as found and not as dlish's own. Each run
+  starts from an empty staging folder, because yt-dlp takes half a file for a whole one.
+- **None is an answer, not a failure.** `no_subtitles` notes for which languages, and whether machine-made
+  ones would have done. Asking for many passes over a video only if that covers the new wishes. When many were asked
+  for, a video that is private, gone or for members counts as having none, so that nobody has to dismiss
+  hundreds. A refusal, or a site that says it holds some back, is a failure and is never noted.
+- **It says nothing about yt-dlp's health.** Success does not count for the version in use, because finding
+  subtitles does not prove that it can download.
+
 ## How a whole show works
 
 A *show* is a channel or playlist someone added, once or as a subscription (`store/shows.go`,

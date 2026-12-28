@@ -76,6 +76,8 @@ func explain(err error) failed {
 		return failed{class: engine.Class, text: engine.Message, detail: engine.Raw}
 	case errors.Is(err, errGaveUp):
 		return failed{class: model.ErrUnknown, text: Sentence(err), final: true}
+	case errors.Is(err, filing.ErrVideoGone):
+		return failed{class: model.ErrUnknown, text: Sentence(err) + " So dlish did not add any subtitles.", final: true}
 	case errors.Is(err, filing.ErrNotMounted):
 		return failed{class: model.ErrUnknown, waitOnly: true,
 			text: "The library's disk does not seem to be mounted: its " + filing.MarkerName + " file is missing. dlish waits until it is back."}
@@ -135,7 +137,7 @@ func (s schedule) decide(failure failed, job store.Job, item store.Item, now tim
 		}
 	case model.ErrUnavailable:
 		// Nobody is waiting for one video of a whole channel, and some are only private for a while.
-		if item.ShowID != 0 && job.Attempt < rechecks {
+		if item.ShowID != 0 && job.Kind != store.JobSubtitles && job.Attempt < rechecks {
 			wait(s.recheck)
 		}
 	case model.ErrUnknown:
