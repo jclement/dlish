@@ -163,6 +163,9 @@ nobody wanted, because that is how a check knows what is new.
   watched at 90 % and may still be playing. Files recorded before dlish noted who wrote them (`found = 2`) or when they were changed are left to
   a person. A video whose own file someone changed, replaced or moved is passed over whole, with its
   sidecars, its record and its place on the Watch page.
+- **It leaves the search.** Triggers take its title, and the chapters and subtitles read from it, out of the
+  index with the change to `deleted`, not when its files are gone. The indexer saves nothing for it either.
+  Its title comes back when someone asks for it again, and its files are read again once they are filed.
 - **Nothing is left to watch.** Everything on the Watch page is an item in state `have`, so a deleted video
   is gone from it at once. Its `watch` row goes with it, and it starts afresh if it is fetched again.
 - **No download for the bin.** A video that a limit would delete at once is dropped before it downloads, by

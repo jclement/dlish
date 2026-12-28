@@ -48,6 +48,9 @@ it("forgets a video that is deleted", async () => {
   const { user, router } = openApp("/watch");
   const title = "Soup from the back of the fridge";
   expect((await screen.findAllByRole("link", { name: new RegExp(title) })).length).toBeGreaterThan(0);
+  const find = () => act(() => router.navigate({ to: "/watch", search: { q: "soup from" } }));
+  await find();
+  expect(await screen.findByText("1 video.")).toBeDefined();
   await act(() => router.navigate({ to: "/" }));
   await user.click((await screen.findAllByRole("link", { name: title }))[0] as HTMLElement);
   const sheet = await screen.findByRole("dialog");
@@ -57,6 +60,8 @@ it("forgets a video that is deleted", async () => {
   await act(() => router.navigate({ to: "/watch" }));
   await screen.findByRole("region", { name: "New" });
   await waitFor(() => expect(screen.queryAllByRole("link", { name: new RegExp(title) })).toEqual([]));
+  await find();
+  expect(await screen.findByText("Nothing on disk has “soup from”.")).toBeDefined();
 });
 
 it("finds what is said, and opens the video there", async () => {

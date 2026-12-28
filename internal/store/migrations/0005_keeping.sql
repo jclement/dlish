@@ -43,3 +43,20 @@ UPDATE file SET found = 2;
 -- When it was last changed, as read from the disk after filing. NULL if nobody noted it, and then no limit
 -- deletes it.
 ALTER TABLE file ADD COLUMN modified_at INTEGER;
+
+-- A deleted video leaves the search. Its title comes back when someone asks for it again, and what is said
+-- in it once it is on disk and was read again.
+DELETE FROM video_search WHERE rowid IN (SELECT id FROM item WHERE state = 'deleted');
+DELETE FROM word_search WHERE rowid IN (SELECT -id FROM item WHERE state = 'deleted');
+CREATE TRIGGER video_search_bury AFTER UPDATE OF state ON item WHEN NEW.state = 'deleted' AND OLD.state <> 'deleted' BEGIN
+  DELETE FROM video_search WHERE rowid = NEW.id;
+  DELETE FROM word_search WHERE rowid = -NEW.id;
+  DELETE FROM passage WHERE item_id = NEW.id;
+  DELETE FROM passages_read WHERE item_id = NEW.id;
+END;
+CREATE TRIGGER video_search_restore AFTER UPDATE OF state ON item WHEN NEW.state <> 'deleted' AND OLD.state = 'deleted' BEGIN
+  INSERT INTO video_search (rowid, title, channel, description)
+    VALUES (NEW.id, NEW.title, NEW.channel, replace(replace(COALESCE(json_extract(NEW.media_json, '$.Description'), ''), char(2), ' '), char(3), ' '));
+  INSERT INTO word_search (rowid, text)
+    SELECT -rowid, title || ' ' || channel || ' ' || description FROM video_search WHERE rowid = NEW.id;
+END;

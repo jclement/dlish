@@ -77,6 +77,13 @@ func TestDelete(t *testing.T) {
 	if _, err := w.queue.Delete(t.Context(), item.ID); !isKnown(err) {
 		t.Errorf("again: %v", err)
 	}
+	finds := func(want int) {
+		t.Helper()
+		if found, err := w.store.Search(t.Context(), item.Media.Title); err != nil || len(found.Videos) != want {
+			t.Errorf("the search finds %+v, %v; want %d", found.Videos, err, want)
+		}
+	}
+	finds(0)
 	w.must(os.Remove(mine))
 
 	probe, err := w.queue.Probe(t.Context(), link)
@@ -86,6 +93,7 @@ func TestDelete(t *testing.T) {
 	}
 	w.untilJob(w.again(link), model.JobDone)
 	w.wantFiled(item)
+	finds(1)
 }
 
 func TestDeleteLeavesAChangedFile(t *testing.T) {

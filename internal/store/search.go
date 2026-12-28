@@ -80,12 +80,17 @@ const (
 )
 
 // SavePassages replaces what is known to be said in a video. files are those that were read: if the video
-// has others by now, nothing is saved, and it stays unread. isWhole is false if a file could not be read
+// has others by now, nothing is saved, and it stays unread. Nor is anything saved for a video that was deleted
+// meanwhile: its files stay on record until they are gone. isWhole is false if a file could not be read
 // this time. Then the video will be due again later, and keeps what was read before if that was more.
 func (s *Store) SavePassages(ctx context.Context, itemID int64, files []File, passages []Passage, isWhole bool) error {
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		now, err := listFiles(ctx, tx, itemID)
 		if err != nil || !slices.Equal(now, files) {
+			return err
+		}
+		var isDeleted bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM item WHERE id = ? AND state = 'deleted')", itemID).Scan(&isDeleted); err != nil || isDeleted {
 			return err
 		}
 		if !isWhole {

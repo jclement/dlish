@@ -110,27 +110,56 @@ const step3 = `
 	INSERT INTO watch (item_id, position_ms, updated_at) VALUES (4, 60000, 8);
 	PRAGMA user_version = 3;`
 
-func TestMigrationKeepsStep3(t *testing.T) {
-	ctx, path := t.Context(), filepath.Join(t.TempDir(), "dlish.db")
+// step4 is what the search had read by then.
+const step4 = `
+	INSERT INTO passage (item_id, kind, starts, text) VALUES (4, 'subtitle', '[10000]', 'look at that dirigible');
+	INSERT INTO passages_read VALUES (4, 0, NULL);
+	PRAGMA user_version = 4;`
+
+// openOld opens a database that a server made with older versions of dlish, each of which left something in it.
+func openOld(t *testing.T, versions ...[2]string) *Store {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "dlish.db")
 	db, err := sql.Open("sqlite", path)
 	must(t, err)
-	for _, name := range []string{"0001_init.sql", "0002_shows.sql", "0003_watching.sql"} {
-		schema, err := migrationFiles.ReadFile("migrations/" + name)
+	for _, version := range versions {
+		schema, err := migrationFiles.ReadFile("migrations/" + version[0])
 		must(t, err)
-		script := string(schema)
-		if name == "0001_init.sql" {
-			script += step1
-		}
-		_, err = db.Exec(script)
+		_, err = db.Exec(string(schema) + version[1])
 		must(t, err)
 	}
-	_, err = db.Exec(step3)
-	must(t, err)
 	must(t, db.Close())
-
-	s, err := Open(ctx, path, "/media")
+	s, err := Open(t.Context(), path, "/media")
 	must(t, err)
-	defer func() { must(t, s.Close()) }()
+	t.Cleanup(func() { must(t, s.Close()) })
+	return s
+}
+
+func TestMigrationKeepsStep4(t *testing.T) {
+	s := openOld(t, [2]string{"0001_init.sql", step1}, [2]string{"0002_shows.sql"}, [2]string{"0003_watching.sql", step3}, [2]string{"0004_search.sql", step4})
+	for words, want := range map[string][]int64{"four": {4}, "dirigible": {4}, "one": {1}, "two": nil} {
+		if _, got := search(t, s, words); !slices.Equal(got, want) {
+			t.Errorf("%q finds %v, want %v", words, got, want)
+		}
+	}
+	if rows := indexed(t, s, 2); rows != 0 {
+		t.Errorf("%d rows about a video that was deleted before", rows)
+	}
+	if found, _ := search(t, s, "four"); found.Unread != 1 { // only the first, which nobody had read yet
+		t.Errorf("%d unread", found.Unread)
+	}
+	if started, err := s.ListStarted(t.Context(), 9); err != nil || !slices.Equal(ids(started), []int64{4}) {
+		t.Errorf("began to watch %+v, %v", started, err)
+	}
+	must(t, s.DeleteItem(t.Context(), 4))
+	if rows := indexed(t, s, 4); rows != 0 {
+		t.Errorf("%d rows about a deleted video", rows)
+	}
+}
+
+func TestMigrationKeepsStep3(t *testing.T) {
+	ctx := t.Context()
+	s := openOld(t, [2]string{"0001_init.sql", step1}, [2]string{"0002_shows.sql"}, [2]string{"0003_watching.sql", step3})
 	for id, want := range map[int64]bool{1: true, 2: true, 3: true, 4: false} {
 		if item, err := s.GetItem(ctx, id); err != nil || item.Asked != want {
 			t.Errorf("item %d: asked %t, %v", id, item.Asked, err)
