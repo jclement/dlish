@@ -55,7 +55,7 @@ function Going({ deleting: { total, waiting, problem } }: { deleting: Progress }
 const titles = new Intl.ListFormat("en-GB");
 
 /** One sentence for each reason why something is left. */
-function reasons({ kept, unseen, stopped, stuck, unsubscribed }: Progress): string[] {
+function reasons({ kept, unseen, listed, stopped, stuck, unsubscribed }: Progress): string[] {
   const said: string[] = [];
   if (stopped) said.push(`${count(stopped, "video")} stayed, because the deleting was stopped.`);
   if (stopped && unsubscribed.length)
@@ -68,6 +68,10 @@ function reasons({ kept, unseen, stopped, stuck, unsubscribed }: Progress): stri
     said.push(
       `${count(unseen, "video")} stayed, because dlish cannot look at ${unseen === 1 ? "its" : "their"} files. Its log says why.`,
     );
+  if (listed)
+    said.push(
+      `${count(listed, "video")} stayed, because another subscription has come to want ${listed === 1 ? "it" : "them"} meanwhile.`,
+    );
   if (stuck)
     said.push(
       `The files of ${count(stuck, "video")} could not all be deleted yet. dlish tries again by itself, and its log says what is in the way.`,
@@ -77,11 +81,11 @@ function reasons({ kept, unseen, stopped, stuck, unsubscribed }: Progress): stri
 
 function Report({ deleting }: { deleting: Progress }) {
   const dismiss = useDeletion("DELETE", "/deletions");
-  const { total, kept, unseen, stopped, stuck } = deleting;
+  const { total, kept, unseen, listed, stopped, stuck } = deleting;
   return (
     <div className="wrap flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-line py-2.5">
       <div className="flex-1 basis-60">
-        <b>Deleted {count(total - kept - unseen - stopped - stuck, "video")}.</b>{" "}
+        <b>Deleted {count(total - kept - unseen - listed - stopped - stuck, "video")}.</b>{" "}
         {reasons(deleting).join(" ")}
       </div>
       <button type="button" className="btn" disabled={dismiss.isPending} onClick={() => dismiss.mutate()}>

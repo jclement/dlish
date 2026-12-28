@@ -345,3 +345,45 @@ func TestDeletingDuringTheRegularCheckOfTheDisk(t *testing.T) {
 		t.Errorf("%s, %s; on disk %q", w.state(ids[0]), w.state(ids[1]), w.tree())
 	}
 }
+
+// A lost video waits to be fetched again when its old files turn up. Someone deletes it, and stops that.
+func TestStopFindsOldFiles(t *testing.T) {
+	t.Parallel()
+	for name, test := range map[string]struct {
+		change func(w *world, video string)
+		want   model.ItemState
+	}{
+		"they are there":        {func(*world, string) {}, model.ItemHave},
+		"the video is not":      {func(w *world, video string) { w.must(os.Remove(video)) }, model.ItemMissing},
+		"the video was changed": {func(w *world, video string) { w.must(os.WriteFile(video, []byte("other"), 0o644)) }, model.ItemMissing},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w, _, ids := apart(t, "a")
+			folder, elsewhere := filepath.Join(w.library.Path, "a"), filepath.Join(w.dir, "elsewhere")
+			w.must(os.Rename(folder, elsewhere))
+			if item := w.again(w.filmsVideo("a", time.Now())); item.State != model.ItemWanted {
+				t.Fatalf("it is %s", item.State)
+			}
+			w.must(os.Rename(elsewhere, folder))
+			w.delete(store.Scope{Items: ids})
+			w.must(w.queue.StopDeletion(t.Context()))
+			test.change(w, w.media(ids[0]))
+
+			// The disk is away at first.
+			marker := filepath.Join(w.library.Path, filing.MarkerName)
+			w.must(os.Rename(marker, marker+".away"))
+			if isWaiting, err := w.queue.deleteAgreed(t.Context()); err != nil || !isWaiting || w.state(ids[0]) != model.ItemMissing {
+				t.Errorf("without the disk: waits %v, %v; it is %s", isWaiting, err, w.state(ids[0]))
+			}
+			w.must(os.Rename(marker+".away", marker))
+			w.restart()
+			if isWaiting, err := w.queue.deleteAgreed(t.Context()); err != nil || isWaiting {
+				t.Errorf("waits %v, %v", isWaiting, err)
+			}
+			if got := w.state(ids[0]); got != test.want {
+				t.Errorf("it is %s, want %s", got, test.want)
+			}
+		})
+	}
+}

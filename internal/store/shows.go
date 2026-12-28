@@ -253,8 +253,13 @@ func (s *Store) addEntries(ctx context.Context, tx *sql.Tx, show Show, entries [
 			}
 			tally.Added = append(tally.Added, found.ItemID)
 		case found.State == model.ItemHave:
-			tally.Have++ // which stays true, also if it was about to be deleted
-			if _, err := takeOff(ctx, tx, found.ItemID); err != nil {
+			tally.Have++                 // which stays true, also if it was about to be deleted
+			if priority == PriorityNew { // a check found it, and nobody asked
+				err = noteListed(ctx, tx, found.ItemID)
+			} else {
+				_, err = takeOff(ctx, tx, found.ItemID)
+			}
+			if err != nil {
 				return tally, err
 			}
 		case found.Open:
@@ -519,7 +524,12 @@ func (s *Store) MergeItem(ctx context.Context, job Job, known int64) error {
 		if other, err := getItem(ctx, tx, known); err != nil {
 			return err
 		} else if other.State == model.ItemHave { // whoever wanted this one wants that one
-			if _, err := takeOff(ctx, tx, known); err != nil {
+			if item.Asked {
+				_, err = takeOff(ctx, tx, known)
+			} else {
+				err = noteListed(ctx, tx, known)
+			}
+			if err != nil {
 				return err
 			}
 		}
