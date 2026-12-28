@@ -12,6 +12,8 @@ import { useYtdlpUpdate } from "../ui/jobs";
 import { toast, toastError } from "../ui/messages";
 import { Field, FormError, LoadError, Loading, Tick, useTitle } from "../ui/parts";
 
+import { Notifications } from "./Notifications";
+
 /** Saves part of the settings, starting from what is in the cache so that quick changes add up. */
 function useSaveSettings() {
   const client = useQueryClient();
@@ -45,6 +47,12 @@ export function Settings() {
           <Ytdlp settings={settings.data} />
           <Downloads settings={settings.data} />
           <Networks key={settings.data.allowed_lan.join()} settings={settings.data} />
+          <Section
+            title="Notifications"
+            about="Send a webhook when a download, subscription, yt-dlp update, move or disk needs attention."
+          >
+            <Notifications />
+          </Section>
           <CookieList />
           <SendToDlish />
           <Account />

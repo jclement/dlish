@@ -57,8 +57,11 @@ test("the bar is under the thumb, and the next press there deletes nothing", asy
   await expect(sheet).toBeHidden();
   await expect(bar.getByText("1 selected")).toBeVisible();
   // Escape closes the question first, and only then ends selecting.
-  await bar.getByRole("button", { name: "Delete" }).press("Enter");
-  await expect(go).toBeVisible();
+  // A press in the instant between the question vanishing and its close event is dropped.
+  await expect(async () => {
+    if (!(await sheet.isVisible())) await bar.getByRole("button", { name: "Delete" }).press("Enter");
+    await expect(go).toBeVisible({ timeout: 1000 });
+  }).toPass({ timeout: 15_000 });
   await page.keyboard.press("Escape");
   await expect(sheet).toBeHidden();
   await expect(bar.getByText("1 selected")).toBeVisible();

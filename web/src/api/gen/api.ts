@@ -825,6 +825,23 @@ export interface ImportStatus {
   problem: string;
   entries: ImportEntry[];
 }
+/**
+ * Notifications never returns the webhook address, even in part.
+ */
+export interface Notifications {
+  saved: boolean;
+  format: string;
+  problems: boolean;
+  videos: boolean;
+  failure?: string;
+}
+export interface NotificationChange {
+  address: string; // empty keeps the saved address
+  origin: string; // optional dlish address for links
+  format: string;
+  problems: boolean;
+  videos: boolean;
+}
 
 //////////
 // source: types_watch.go

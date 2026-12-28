@@ -73,7 +73,10 @@ func New(cfg Config) (*Server, error) {
 // Run feeds the event streams until ctx ends, then closes them, so that the HTTP server can stop.
 func (s *Server) Run(ctx context.Context) {
 	s.writeExport(ctx)
+	stopped := make(chan struct{})
+	go func() { s.sendNotifications(ctx); close(stopped) }()
 	s.feedEvents(ctx)
+	<-stopped
 	s.player.converter.Close()
 	s.imports.stop()
 	s.lookups.stop()
@@ -181,6 +184,10 @@ func (s *Server) routes() []route {
 		{method: "PUT", path: "/profiles/{id}", answer: s.putProfile},
 		{method: "DELETE", path: "/profiles/{id}", answer: s.deleteProfile},
 
+		{method: "GET", path: "/notifications", answer: s.notifications},
+		{method: "PUT", path: "/notifications", answer: s.notifications},
+		{method: "DELETE", path: "/notifications", answer: s.notifications},
+		{method: "POST", path: "/notifications/test", answer: s.testNotification},
 		{method: "GET", path: "/settings", answer: s.getSettings},
 		{method: "PUT", path: "/settings", answer: s.putSettings},
 		{method: "GET", path: "/cookies", answer: s.getCookies},
