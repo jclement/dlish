@@ -141,6 +141,19 @@ func placesOf(ctx context.Context, q querier, shows []int64, named []ShowPlace) 
 // openJobs are the states of an unfinished job.
 const openJobs = "('queued', 'running', 'waiting', 'needs_user')"
 
+// A cancelled download can leave files on record whether the video was deleted or only missing.
+// The mark from noteDeletedCopy concerns replacement, not what a person can ask to delete.
+const hasCopy = `(i.state IN ('have', 'missing') OR (i.state = 'wanted' AND EXISTS
+	(SELECT 1 FROM file WHERE item_id = i.id AND kind <> 'old')))`
+
+// CanDeleteItem reports whether a single video can be considered for deletion outside the queue.
+func (s *Store) CanDeleteItem(ctx context.Context, id int64) (ok bool, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT `+hasCopy+` AND (i.state <> 'wanted' OR NOT EXISTS
+		(SELECT 1 FROM job WHERE item_id = i.id AND kind = 'download' AND state IN `+openJobs+`))
+		FROM item i WHERE i.id = ?`, id).Scan(&ok)
+	return ok, translate(err)
+}
+
 // candidates reads the videos picked by hand and those of whole shows: what is filed with the show, what the
 // show filed, and what it wants.
 func candidates(ctx context.Context, q querier, items, shows []int64, places []ShowPlace) ([]Candidate, error) {
@@ -177,7 +190,7 @@ func candidates(ctx context.Context, q querier, items, shows []int64, places []S
 				AND (i.show_id IS NULL OR EXISTS (SELECT 1 FROM show s WHERE s.id = i.show_id AND s.subscribed = 1))
 		FROM covered JOIN item i ON i.id = covered.id
 		LEFT JOIN job ON job.item_id = i.id AND job.kind = '`+JobDownload+`' AND job.state IN `+openJobs+`
-		WHERE i.state IN ('have', 'missing') OR job.id IS NOT NULL
+		WHERE `+hasCopy+` OR job.id IS NOT NULL
 		ORDER BY i.channel COLLATE NOCASE, i.series_key, i.season, i.episode, i.published_at, i.id`, encoded...)
 	return collect(rows, err, scanCandidate)
 }
@@ -261,13 +274,15 @@ func (s *Store) doom(ctx context.Context, tx *sql.Tx, video Candidate, withFiles
 			}
 			return &job, s.buryEntry(ctx, tx, video.ItemID)
 		}
-		// It is again what it was before someone asked for it once more.
-		if _, err := tx.ExecContext(ctx, "UPDATE item SET state = 'missing', updated_at = ? WHERE id = ?", s.now().UnixMilli(), video.ItemID); err != nil {
-			return nil, err
-		}
 		ended = &job
 	} else if ended, err = s.endSearch(ctx, tx, video.ItemID); err != nil {
 		return nil, err
+	}
+	if video.IsQueued || video.State == model.ItemWanted {
+		// Whether the download ended here or earlier, only the previous copy remains.
+		if _, err := tx.ExecContext(ctx, "UPDATE item SET state = 'missing', updated_at = ? WHERE id = ?", s.now().UnixMilli(), video.ItemID); err != nil {
+			return nil, err
+		}
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO deletion_item (item_id, with_files, arrived_at) SELECT id, ?, arrived_at FROM item WHERE id = ?
 		ON CONFLICT (item_id) DO UPDATE SET outcome = '', with_files = excluded.with_files, arrived_at = excluded.arrived_at`, withFiles, video.ItemID)

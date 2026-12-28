@@ -409,6 +409,10 @@ func TestLibrariesThatOverlap(t *testing.T) {
 						t.Errorf("on record in library %d: %v", file.LibraryID, err)
 					}
 				}
+				deleted, err := w.queue.Delete(t.Context(), ids[0])
+				if err != nil || len(deleted.Left) != 0 || videosIn(t, first.Path) != 0 {
+					t.Errorf("deleting the new copy: %+v, %v", deleted, err)
+				}
 			})
 		}
 	}
@@ -541,5 +545,155 @@ func TestSubtitlesWhenAVideoIsFetchedAgain(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDeleteAfterGivingUpTheNewCopy(t *testing.T) {
+	t.Parallel()
+	for _, before := range []string{"deleted", "sidecars", "all back"} {
+		for _, many := range []bool{false, true} {
+			t.Run(before+map[bool]string{false: "/one", true: "/among many"}[many], func(t *testing.T) {
+				t.Parallel()
+				checkCancelledCopy(t, before, many)
+			})
+		}
+	}
+}
+
+func checkCancelledCopy(t *testing.T, before string, many bool) {
+	t.Helper()
+	ctx := t.Context()
+	w, _, ids := apart(t, "a")
+	id := ids[0]
+	files, err := w.store.ListFiles(ctx, id)
+	w.must(err)
+	var size int64
+	for _, file := range files {
+		size += file.Size
+	}
+	video, moved := w.media(id), filepath.Join(w.dir, "moved.mkv")
+	if before == "deleted" {
+		w.must(w.store.DeleteItem(ctx, id))
+	} else {
+		w.must(os.Rename(video, moved))
+		w.must(w.store.MarkMissing(ctx, id))
+	}
+	w.again(w.filmsVideo("a", time.Now()))
+	job, err := w.store.OpenJob(ctx, id)
+	w.must(err)
+	w.must(w.queue.Cancel(ctx, job.ID))
+	if w.state(id) != model.ItemWanted || len(files) < 2 {
+		t.Fatalf("state %s, files %+v", w.state(id), files)
+	}
+	if before == "all back" {
+		w.must(os.Rename(moved, video))
+	}
+	if many {
+		scope := store.Scope{Items: ids}
+		plan := w.plan(scope)
+		if before == "sidecars" {
+			// As for a missing video, the group leaves its sidecars for a person to decide.
+			if len(plan.Goes) != 0 || len(plan.Stays) != 1 || plan.Stays[0].Why != WhyMissing {
+				t.Fatalf("plan %+v", plan)
+			}
+			return
+		}
+		if len(plan.Goes) != 1 || !plan.Goes[0].HasFiles || plan.Goes[0].Bytes != size {
+			t.Fatalf("plan %+v, want %d bytes", plan, size)
+		}
+		w.must(w.queue.StartDeletion(ctx, scope, yesTo(plan)))
+		_, err = w.queue.deleteAgreed(ctx)
+		w.must(err)
+	} else {
+		shown, err := w.queue.PreviewDelete(ctx, id)
+		w.must(err)
+		if len(shown) != len(files) {
+			t.Fatalf("shown %+v, want %+v", shown, files)
+		}
+		for i, file := range files {
+			want := filing.FateGoes
+			if before == "sidecars" && file.Kind == string(filing.FileMedia) {
+				want = filing.FateGone
+			}
+			if shown[i].File != file || shown[i].Fate != want {
+				t.Fatalf("shown %+v, want %+v", shown[i], file)
+			}
+		}
+		_, err = w.queue.Delete(ctx, id)
+		w.must(err)
+	}
+	if w.state(id) != model.ItemDeleted || len(w.tree()) != 0 {
+		t.Errorf("state %s, left %q", w.state(id), w.tree())
+	}
+	w.wantOld(id, 0)
+}
+
+func TestDeleteAfterGivingUpWithAllFilesGone(t *testing.T) {
+	t.Parallel()
+	w, _, ids := apart(t, "a")
+	ctx := t.Context()
+	w.must(os.Rename(filepath.Join(w.library.Path, oldFolder), filepath.Join(w.dir, "elsewhere")))
+	w.again(w.filmsVideo("a", time.Now()))
+	job, err := w.store.OpenJob(ctx, ids[0])
+	w.must(err)
+	w.must(w.queue.Cancel(ctx, job.ID))
+	plan := w.plan(store.Scope{Items: ids})
+	if len(plan.Goes) != 1 || plan.Goes[0].HasFiles || plan.Goes[0].Bytes != 0 {
+		t.Fatalf("only the entry should go: %+v", plan)
+	}
+}
+
+func TestDeleteReportsAChangedFileDuringCleanup(t *testing.T) {
+	t.Parallel()
+	w, _, ids := apart(t, "a")
+	video := w.media(ids[0])
+	w.must(os.WriteFile(video, []byte("another cut"), 0o644))
+	w.at("buried", func() {
+		// Let the regular round go first if it can.
+		if w.queue.shelves.TryLock() {
+			w.queue.shelves.Unlock()
+			w.must(w.queue.finishDeleting(t.Context()))
+		}
+	})
+	deleted, err := w.queue.Delete(t.Context(), ids[0])
+	w.must(err)
+	if !slices.Equal(deleted.Left, []string{video}) {
+		t.Errorf("left %q, want %q", deleted.Left, video)
+	}
+}
+
+func TestOwnershipNeedsTheSameFileSizeAndTime(t *testing.T) {
+	t.Parallel()
+	w, _, ids := apart(t, "a")
+	ctx := t.Context()
+	id := ids[0]
+	video := w.media(id)
+	info, err := os.Stat(video)
+	w.must(err)
+	w.must(w.store.DeleteItem(ctx, id))
+	w.again(w.filmsVideo("a", time.Now()))
+	w.another(filepath.Dir(video), "{title} [{id}]")
+	file := store.File{LibraryID: w.library.ID, Path: filepath.Base(video), Size: info.Size(), ModifiedAt: info.ModTime(), Found: true}
+	if !w.queue.knownByAnotherName(ctx, id, file) {
+		t.Fatal("the other library leads to the same file")
+	}
+	changed := file
+	changed.Size++
+	if w.queue.knownByAnotherName(ctx, id, changed) {
+		t.Error("accepted a different size")
+	}
+	changed = file
+	changed.ModifiedAt = info.ModTime().Add(-time.Hour)
+	if w.queue.knownByAnotherName(ctx, id, changed) {
+		t.Error("accepted a different time")
+	}
+	other := filepath.Join(filepath.Dir(video), "another.mkv")
+	data, err := os.ReadFile(video)
+	w.must(err)
+	w.must(os.WriteFile(other, data, 0o644))
+	w.must(os.Chtimes(other, info.ModTime(), info.ModTime()))
+	file.Path = filepath.Base(other)
+	if w.queue.knownByAnotherName(ctx, id, file) {
+		t.Error("accepted a different file of the same size and time")
 	}
 }

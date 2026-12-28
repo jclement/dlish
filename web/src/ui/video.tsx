@@ -88,6 +88,26 @@ export function VideoRow({
   );
 }
 
+/** A cancelled replacement can leave files on record without a playable video. */
+export const hasEarlierCopy = ({ state, job, files }: Item) => state === "wanted" && !job && files.length > 0;
+
+export function DownloadAgain({ item, className }: { item: Item; className?: string }) {
+  return (
+    <Link to="/add" search={{ url: item.media.url }} className={className}>
+      Download again
+    </Link>
+  );
+}
+
+export function EarlierCopy({ item, inSheet = false }: { item: Item; inSheet?: boolean }) {
+  return (
+    <div>
+      <p className="problem">The download was cancelled. An earlier copy may still be on disk.</p>
+      <DownloadAgain item={item} className={inSheet ? "btn mt-3" : undefined} />
+    </div>
+  );
+}
+
 // ---- Progress ----
 
 /** True for a video that is on disk already and whose job only looks for subtitles. */

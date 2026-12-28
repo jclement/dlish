@@ -69,7 +69,8 @@ out, which is what makes taking over at once safe.
   up attempts. A full disk pauses everything until 1 GB more is free or someone asks for a retry.
 - **One refused video does not hold the rest.** A rate limit pauses the site for an hour. The job that met it
   waits longer, 2 hours and then twice as long each time up to 16, so others go first. Refusals are counted apart
-  from failures. One is held against the job only if the site has served another since it last refused this one
+  from failures. A pause or shutdown after a refusal keeps both waits. A refusal counts against the job
+  only if the site has served another since it last refused this one
   (`store.AnsweredOthers`), and the fourth such ends it. So a site that refuses everything is waited for, however
   long that takes. Until it serves something again, whoever was refused least goes first, so that a few videos
   that are always refused cannot take every turn (`inTurn`).
@@ -185,9 +186,14 @@ nobody wanted, because that is how a check knows what is new.
   shows them or counts them as the video's. A video that was only missing, or is fetched again, is another matter:
   nobody agreed to delete anything, so its earlier files stay on disk without a record. Subtitles that lie beside the
   new video under its name stay on record in every case (`subtitlesBeside`).
+- **A cancelled download can leave files on record.** Whether the video was deleted or only missing,
+  Delete checks what is still there. If only sidecars remain, a person can delete them from the video's
+  sheet. A group deletion leaves them alone and says the video is missing.
 - **An old file may be one in use**, under another name: a disk can take two names for equal, and the folder of one
   library can lie in that of another or be a link to it. So each is compared on disk with the files that stay, in all
-  libraries (`withoutUsed`). If one of those libraries is away, nothing is deleted until it is back.
+  libraries (`withoutUsed`). A file found through another library counts as dlish's own only if it is
+  the same file on disk as one dlish wrote for this video and its size and time still agree. If one of those
+  libraries is away, nothing is deleted until it is back.
 - **The question comes from the same code.** `filing.Examine` says for each file what `filing.Remove` would
   do. If no file would go, nothing is deleted and the record stays: another disk may be mounted there, or a
   share or a restored backup may show other times than before. A video whose files are all gone can be taken

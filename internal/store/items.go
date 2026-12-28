@@ -522,9 +522,9 @@ func listFiles(ctx context.Context, q querier, itemID int64) ([]File, error) {
 // isBuried is SQL that holds for the files of a deleted video.
 const isBuried = "EXISTS (SELECT 1 FROM item WHERE id = item_id AND state = 'deleted')"
 
-func filesWhere(ctx context.Context, q querier, itemID int64, condition string) ([]File, error) {
+func filesWhere(ctx context.Context, q querier, itemID int64, condition string, args ...any) ([]File, error) {
 	rows, err := q.QueryContext(ctx, `SELECT library_id, rel_path, kind, size, profile_id, found = 1, found = 2, modified_at FROM file
-		WHERE item_id = ? AND `+condition+" ORDER BY rel_path", itemID)
+		WHERE item_id = ? AND `+condition+" ORDER BY rel_path", append([]any{itemID}, args...)...)
 	return collect(rows, err, func(row scanner) (file File, err error) {
 		var profile, modified sql.NullInt64
 		err = row.Scan(&file.LibraryID, &file.Path, &file.Kind, &file.Size, &profile, &file.Found, &file.IsUnsure, &modified)
@@ -571,11 +571,20 @@ func replaceFiles(ctx context.Context, tx *sql.Tx, itemID int64, files []File) e
 	return nil
 }
 
+// Only a file that dlish wrote for this video and that still has its size and time can be its own.
+const matchesOwn = "size = ? AND found IN (0, 3) AND ABS(modified_at - ?) <= ?"
+
+// OtherNames returns possible other names of a file. Only a comparison on disk can settle it.
+func (s *Store) OtherNames(ctx context.Context, itemID int64, file File) ([]File, error) {
+	return filesWhere(ctx, s.db, itemID, "NOT (library_id = ? AND rel_path = ?) AND "+matchesOwn,
+		file.LibraryID, file.Path, file.Size, millis(file.ModifiedAt), sameTime.Milliseconds())
+}
+
 // isFound reports whether a file that was there when dlish came to file it is somebody else's, and not from this item's
 // own earlier download.
 func isFound(ctx context.Context, tx *sql.Tx, itemID int64, file File) (isFound bool, err error) {
 	err = tx.QueryRowContext(ctx, `SELECT ? AND NOT EXISTS (SELECT 1 FROM file
-		WHERE item_id = ? AND library_id = ? AND rel_path = ? AND size = ? AND found IN (0, 3) AND ABS(modified_at - ?) <= ?)`,
+		WHERE item_id = ? AND library_id = ? AND rel_path = ? AND `+matchesOwn+`)`,
 		file.Found, itemID, file.LibraryID, file.Path, file.Size, millis(file.ModifiedAt), sameTime.Milliseconds()).Scan(&isFound)
 	return isFound, err
 }

@@ -13,7 +13,7 @@ import { useSiteRetry } from "../ui/jobs";
 import { toast, toastError } from "../ui/messages";
 import { LoadError, Loading, Tape, Thumb, useTitle } from "../ui/parts";
 import { Selectable, SelectButton, useSelection } from "../ui/selecting";
-import { VideoRow } from "../ui/video";
+import { EarlierCopy, hasEarlierCopy, VideoRow } from "../ui/video";
 import { QualityOptions } from "./addParts";
 import { DeleteSelected } from "./DeleteQuestion";
 import { EndShow } from "./EndShow";
@@ -175,7 +175,9 @@ function Details({ id }: { id: number }) {
         <ul className="grid gap-4">
           {latest.map((item) => (
             <li key={item.id}>
-              <VideoRow item={item} isGrey={item.state !== "have"} />
+              <VideoRow item={item} isGrey={item.state !== "have"}>
+                {hasEarlierCopy(item) && <EarlierCopy item={item} />}
+              </VideoRow>
             </li>
           ))}
         </ul>

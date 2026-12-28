@@ -231,3 +231,13 @@ it("says so when a video is not on disk", async () => {
   openApp("/watch/99999");
   expect(await screen.findByText(/not on disk/)).toBeDefined();
 });
+
+it("keeps an earlier copy out of Watch and the show's episodes", async () => {
+  const { user } = openApp("/watch", "earlier-copy");
+  const everything = within(await screen.findByRole("region", { name: "Everything" }));
+  const show = await everything.findByRole("link", { name: /Otter & Bean.*2 episodes/ });
+  expect(screen.queryByText(/The boat that would not float/)).toBeNull();
+  await user.click(show);
+  await screen.findByRole("heading", { name: "Otter & Bean", level: 1 });
+  expect(screen.queryByText(/The boat that would not float/)).toBeNull();
+});

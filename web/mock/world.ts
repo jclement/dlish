@@ -64,6 +64,7 @@ export const SCENARIOS = {
   "first-run": "No account yet",
   "signed-out": "An account, but no session. The password is “password”",
   empty: "Signed in to a new install",
+  "earlier-copy": "A replacement download was cancelled while the earlier copy was still on disk",
   failures: "One video for every failure class",
   full: "The disk is full",
   stale: "yt-dlp is old and six downloads failed",
@@ -184,6 +185,12 @@ export class World {
     VIDEOS.slice(0, minutes.length).forEach((video, index) => {
       this.put(video, "have", minutes[index] ?? 0);
     });
+    if (this.scenario === "earlier-copy") {
+      const earlier = this.put(this.videoNamed("float"), "have", 5);
+      earlier.state = "wanted";
+      this.follow("Otter & Bean", 1, {});
+      return;
+    }
     if (this.scenario === "failures") {
       for (const failure of FAILURES)
         this.fail(failure.video, failure.class, failure.state, failure.error, failure.detail);
@@ -796,7 +803,13 @@ export class World {
     return {
       ending,
       picked: ids,
-      items: [...items].filter((item) => item.job || item.state === "have" || item.state === "missing"),
+      items: [...items].filter(
+        (item) =>
+          item.job ||
+          item.state === "have" ||
+          item.state === "missing" ||
+          (item.state === "wanted" && item.files.length > 0),
+      ),
     };
   }
 

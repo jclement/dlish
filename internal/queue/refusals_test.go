@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"github.com/jclement/dlish/internal/model"
 	"github.com/jclement/dlish/internal/store"
 	"github.com/jclement/dlish/internal/updater"
+	"github.com/jclement/dlish/internal/ytdlp"
 )
 
 const refuse = `fail "HTTP Error 429: Too Many Requests"`
@@ -301,5 +303,33 @@ func TestSubtitlesWaitForTheLibrary(t *testing.T) {
 	}
 	if left, err := filepath.Glob(filepath.Join(w.library.Path, "*")); err != nil || len(left) != 0 {
 		t.Errorf("wrote %q where the disk belongs, %v", left, err)
+	}
+}
+
+func TestStoppedAfterARefusal(t *testing.T) {
+	t.Parallel()
+	for _, cause := range []error{errPaused, errStopping} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			t.Parallel()
+			w := newWorld(t)
+			ctx := t.Context()
+			item := w.backlog("a")[0]
+			job, err := w.store.ClaimJob(ctx, lease, "test", store.Skip{})
+			w.must(err)
+			runCtx, cancel := context.WithCancelCause(ctx)
+			r := &run{ctx: runCtx, job: job, item: item}
+			refusal := &ytdlp.Error{Class: model.ErrRateLimited, Message: "Too many requests."}
+			cancel(cause)
+			before := time.Now().Truncate(time.Millisecond)
+			w.queue.record(ctx, r, refusal)
+			pauses, err := w.store.SitePauses(ctx)
+			w.must(err)
+			got, err := w.store.GetJob(ctx, job.ID)
+			w.must(err)
+			if pauses[job.Site].Before(before.Add(w.queue.schedule.sitePause)) || got.Refusals != 1 ||
+				got.RunAfter.Before(before.Add(w.queue.schedule.refused[0])) {
+				t.Errorf("site waits until %v, job %s, %d refusals, due %v", pauses[job.Site], got.State, got.Refusals, got.RunAfter)
+			}
+		})
 	}
 }
