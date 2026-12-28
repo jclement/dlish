@@ -10,6 +10,7 @@ import type {
   Cookies,
   Credentials,
   Event,
+  Hold,
   Item,
   Job,
   Library,
@@ -55,6 +56,7 @@ export const SCENARIOS = {
   stale: "yt-dlp is old and six downloads failed",
   paused: "Downloads are paused",
   unmounted: "The disk of one library is missing, and the last yt-dlp update was rolled back",
+  "sign-in": "One site refuses the videos of a subscription until someone signs in",
   broken: "Every request after sign-in fails",
 } as const;
 
@@ -86,6 +88,9 @@ const LOOKUP_WORDS: Record<string, [string, string]> = {
 };
 
 const MINUTE = 60_000;
+const HELD_UNTIL_SIGN_IN = 57;
+
+const jobPlace = (site: string) => ({ site, behind: false, noted: false });
 const ENTRIES_SHOWN = 20;
 
 /** A subscription without what is counted when it is asked for. */
@@ -169,18 +174,27 @@ export class World {
         );
       return;
     }
+    if (this.scenario === "sign-in") {
+      const [refusal] = FAILURES;
+      for (const key of ["tram", "sneeze", "shoe"])
+        this.fail(key, "needs_login", "needs_user", refusal?.error ?? "", refusal?.detail ?? "");
+      this.follow("Otter & Bean", 1, { login_site: "youtube.com", members_count: 3 });
+      return;
+    }
     const active = this.scenario === "paused" ? "queued" : "running";
     this.start("dovetail", active, 62);
     this.start("float", active, 18);
     if (this.scenario !== "paused") this.start("harbour", "running", 0);
     for (const key of ["steam", "sneeze", "shoe", "box"]) this.start(key, "queued");
-    if (this.scenario === "unmounted")
+    const isAway = this.scenario === "unmounted";
+    if (isAway) this.start("tram", "queued"); // for the library that is away
+    if (isAway)
       this.status.ytdlp.problem =
         "The newest version could not download a test video, so dlish went back to the one before it.";
     this.follow("Otter & Bean", 1, {});
     this.follow("Kettle Physics", 1, { problem: "The site had a problem or could not be reached." });
     this.follow("Gravel Almanac", 5, { paused: true });
-    for (const failure of FAILURES.slice(0, 2))
+    for (const failure of FAILURES.slice(isAway ? 1 : 0, 2))
       this.fail(failure.video, failure.class, failure.state, failure.error, failure.detail);
   }
 
@@ -214,7 +228,11 @@ export class World {
       added_at: new Date(this.now() - minutesAgo * MINUTE).toISOString(),
       files:
         state === "have" ? filesOf(media, [place.root, ...place.folders].join("/"), place.file_name) : [],
-      ...(job ? { job: { id: id + 1000, item_id: id, state: "queued", attempt: 1, ...job } } : {}),
+      ...(job
+        ? {
+            job: { id: id + 1000, item_id: id, state: "queued", attempt: 1, ...jobPlace(media.site), ...job },
+          }
+        : {}),
     };
     this.items.set(id, item);
     return item;
@@ -251,6 +269,21 @@ export class World {
     return [...this.items.values()].filter((item) => item.job && states.includes(item.job.state));
   }
 
+  private problemOf(item: Item): string | undefined {
+    return this.status.libraries.find(({ library_id: id }) => id === item.library_id)?.problem;
+  }
+
+  private holds(): Hold[] {
+    const holds: Hold[] = this.shows.flatMap(({ login_site: site }) =>
+      site ? [{ count: HELD_UNTIL_SIGN_IN, site }] : [],
+    );
+    for (const { library_id: id, problem } of this.status.libraries) {
+      const count = this.unfinished("queued").filter((item) => item.library_id === id).length;
+      if (problem && count) holds.push({ count, library_id: id, problem });
+    }
+    return holds;
+  }
+
   private home() {
     const arrived = [...this.items.values()].filter((item) => item.state === "have");
     arrived.sort((a, b) => b.added_at.localeCompare(a.added_at));
@@ -259,6 +292,7 @@ export class World {
       downloading: this.unfinished("running"),
       waiting: this.unfinished("queued", "waiting"),
       queued_count: this.unfinished("queued").length,
+      holds: this.holds(),
       arrived,
     };
   }
@@ -274,7 +308,7 @@ export class World {
       else item.job.progress = progressAt(item.media.size_bytes, Math.min(100, progress.percent + 1.5));
       this.send({ type: "item", item });
     }
-    const [next] = this.unfinished("queued");
+    const next = this.unfinished("queued").find((item) => !this.problemOf(item));
     if (next?.job && this.unfinished("running").length < this.settings.max_downloads) {
       next.job.state = "running";
       next.job.progress = progressAt(next.media.size_bytes, 0);
@@ -392,6 +426,11 @@ export class World {
     const { media } = found.subject;
     if (!media || !found.video) throw invalid("Downloading lists is coming next.");
     const { existing, decision } = this.answer("", found, request.library_id);
+    if (existing?.job?.behind) {
+      existing.job.behind = false;
+      this.send({ type: "item", item: existing });
+      return existing;
+    }
     if (existing && (existing.state === "have" || existing.job || !request.again))
       throw new Failure(409, "CONFLICT", "You already have this video.");
     const item = this.put(found.video, "wanted", 0, {
@@ -421,6 +460,7 @@ export class World {
       checking: false,
       checked_at: new Date(this.now() - 20 * MINUTE).toISOString(),
       every_hours: 1,
+      members_count: 0,
       ...rest,
     };
     this.shows.push(show);
@@ -495,9 +535,7 @@ export class World {
         { ...this.videoNamed(key.replace(/-\d+$/, "")), key, title: entry.title },
         "wanted",
         0,
-        {
-          state: "queued",
-        },
+        { state: "queued", behind: true },
       );
       item.library_id = decision.library_id;
     }
@@ -650,6 +688,10 @@ export class World {
     }
     if (path.startsWith("/cookies/"))
       return this.changeCookies(method, decodeURIComponent(segment), await request.text());
+    if (method === "POST" && path.startsWith("/sites/")) {
+      this.retrySite(decodeURIComponent(segment));
+      return { data: null };
+    }
     return this.crud(method, path.split("/")[1] ?? "", id, request);
   }
 
@@ -697,7 +739,7 @@ export class World {
     const item =
       [...this.items.values()].find((candidate) => candidate.job?.id === jobID) ?? fail(notFound("download"));
     if (isRetry) {
-      item.job = { id: jobID, item_id: item.id, state: "queued", attempt: 1 };
+      item.job = { id: jobID, item_id: item.id, state: "queued", attempt: 1, ...jobPlace(item.media.site) };
     } else {
       delete item.job;
       item.state = "ignored";
@@ -745,11 +787,17 @@ export class World {
       throw invalid("That is not a cookies.txt file. Export it in the Netscape format.");
     const saved: Cookies = { site, last_ok_at: undefined };
     this.cookies.push(saved);
-    for (const { job, media } of this.items.values()) {
-      const wantsSignIn = job?.error_class === "needs_login" || job?.error_class === "members_only";
-      if (job && wantsSignIn && media.site === site) this.changeJob(job.id, true);
-    }
+    this.retrySite(site, "members_only");
     return { data: saved };
+  }
+
+  /** Tries what wants a sign-in at a site again, and lets the shows go on that wait for one. */
+  private retrySite(site: string, ...alsoClasses: string[]) {
+    const classes = ["needs_login", ...alsoClasses];
+    for (const { job } of this.items.values())
+      if (job?.site === site && classes.includes(job.error_class ?? "")) this.changeJob(job.id, true);
+    for (const show of this.shows) if (show.login_site === site) delete show.login_site;
+    this.send({ type: "subscriptions" });
   }
 
   private async crud(method: string, kind: string, id: number, request: Request) {
@@ -817,10 +865,11 @@ function progressAt(total: number, percent: number) {
   };
 }
 
+/** A list, or an empty one if the link has "list=EMPTY". */
 function listingAt(url: string, site: string): Listing {
   const isPlaylist = url.includes("list=");
   const episodes = VIDEOS.filter((video) => video.channel === "Otter & Bean");
-  const entries = Array.from({ length: 26 }, (_, index) => {
+  const entries = Array.from({ length: url.includes("EMPTY") ? 0 : 26 }, (_, index) => {
     const video = episodes[index % episodes.length] as Video;
     const again = Math.floor(index / episodes.length);
     return {
@@ -834,7 +883,7 @@ function listingAt(url: string, site: string): Listing {
     url,
     site,
     entries,
-    count: 26,
+    count: entries.length,
     title: isPlaylist ? "River stories" : "Otter & Bean",
     channel: "Otter & Bean",
     source: isPlaylist ? "playlist" : "channel",

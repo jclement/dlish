@@ -6,6 +6,7 @@ type List = "needs_you" | "downloading" | "waiting" | "arrived";
 
 /** The list on Home an item belongs to, or undefined when Home does not show it. */
 export function placeOf(item: Item): List | undefined {
+  if (item.job?.noted) return undefined; // its subscription mentions it
   switch (item.job?.state) {
     case "needs_user":
       return "needs_you";

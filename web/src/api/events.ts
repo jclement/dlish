@@ -4,7 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useSyncExternalStore } from "react";
 import { announce } from "../ui/messages";
 import type { Page } from "./client";
-import type { Event, Home, Item } from "./gen/api";
+import type { Event, Home, Item, Status } from "./gen/api";
 import { isRunningLow, noteItem, placeItem, placeOf } from "./home";
 import { keys } from "./queries";
 
@@ -22,10 +22,21 @@ export function applyEvent(client: QueryClient, event: Event) {
       predicate: ({ queryKey }) => queryKey[0] !== "lookup" && queryKey[0] !== "session",
     });
   }
-  if (event.type === "status" && event.status) client.setQueryData(keys.status, event.status);
-  if (event.type === "subscriptions") client.invalidateQueries({ queryKey: keys.subscriptions });
+  if (event.type === "status" && event.status) {
+    // A library that went away or came back changes what waits for it.
+    const before = problemsOf(client.getQueryData<Status>(keys.status));
+    if (before !== problemsOf(event.status)) client.invalidateQueries({ queryKey: keys.home });
+    client.setQueryData(keys.status, event.status);
+  }
+  if (event.type === "subscriptions") {
+    client.invalidateQueries({ queryKey: keys.subscriptions });
+    client.invalidateQueries({ queryKey: keys.home }); // one may wait for someone to sign in
+  }
   if (event.type === "item" && event.item) applyItem(client, event.item);
 }
+
+const problemsOf = (status: Status | undefined) =>
+  JSON.stringify(status?.libraries.map(({ library_id, problem }) => [library_id, problem]));
 
 function applyItem(client: QueryClient, item: Item) {
   noteItem(item);
@@ -40,7 +51,7 @@ function applyItem(client: QueryClient, item: Item) {
       client.invalidateQueries({ queryKey: keys.libraries });
     const placed = placeItem(home, item);
     client.setQueryData(keys.home, placed);
-    if (isRunningLow(placed)) client.invalidateQueries({ queryKey: keys.home });
+    if (isRunningLow(placed) || item.job?.held) client.invalidateQueries({ queryKey: keys.home });
   }
   // Their counts change when a video starts, arrives or fails, not with each percentage.
   if (item.job?.state !== "running") client.invalidateQueries({ queryKey: keys.subscriptions });

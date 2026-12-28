@@ -123,6 +123,44 @@ describe("adding", () => {
     expect(await screen.findByRole("button", { name: "Download 3" })).toBeDefined();
   });
 
+  it("does not offer an old count while the new one is on its way", async () => {
+    const { user, world } = openApp(add("https://www.youtube.com/@kettle"), "empty");
+    await user.click(await screen.findByRole("radio", { name: /^Download once/ }));
+    const button = await screen.findByRole("button", { name: "Download 10" });
+    const answer = world.handle.bind(world);
+    let release = () => {};
+    const slow = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.spyOn(world, "handle").mockImplementation(async (sent) => {
+      if (sent.url.endsWith("/preview")) await slow;
+      return answer(sent);
+    });
+    await user.click(screen.getByRole("radio", { name: /^Everything there is/ }));
+    expect((button as HTMLButtonElement).disabled).toBe(true);
+    release();
+    const fresh = await screen.findByRole("button", { name: "Download 26" });
+    await waitFor(() => expect((fresh as HTMLButtonElement).disabled).toBe(false));
+  });
+
+  it("says what an empty playlist means before subscribing to it", async () => {
+    const { user } = openApp(add("https://www.youtube.com/playlist?list=EMPTY"), "empty");
+    expect(await screen.findByText("The site listed no videos yet.")).toBeDefined();
+    await user.click(screen.getByRole("radio", { name: "New videos only" }));
+    expect(await screen.findByText(/first check that finds any counts as already seen/)).toBeDefined();
+    await user.click(screen.getByRole("button", { name: "Subscribe" }));
+    expect(await screen.findByText(/^Subscribed to .* The site listed no videos yet\.$/)).toBeDefined();
+  });
+
+  it("moves a pasted video to the front when it waits with a whole playlist", async () => {
+    const { user, router } = openApp(add("https://www.youtube.com/playlist?list=PLMOCK"), "empty");
+    await user.click(await screen.findByRole("button", { name: "Subscribe and download 26" }));
+    await screen.findByRole("heading", { name: "River stories" });
+    await router.navigate({ to: "/add", search: { url: "https://www.youtube.com/watch?v=MOCK-wave" } });
+    await user.click(await screen.findByRole("button", { name: "Download it next" }));
+    expect(await screen.findByText("Moved to the front of the queue.")).toBeDefined();
+  });
+
   it("explains a refused link, with yt-dlp's words folded away", async () => {
     openApp(add("https://intranet.example/q3?fail=unsupported"));
     expect(await screen.findByRole("heading", { name: "No video found at that link" })).toBeDefined();
@@ -183,6 +221,26 @@ describe("trouble", () => {
     await user.click(await screen.findByRole("button", { name: "Update and retry 6" }));
     await waitFor(() => expect(screen.queryByText(/yt-dlp needs an update/)).toBeNull(), { timeout: 4000 });
     expect(requests.filter((request) => request.endsWith("/retry"))).toHaveLength(6);
+  });
+
+  it("makes one notice of a site that wants a sign-in, and tries all of it again", async () => {
+    const { user, requests } = openApp("/", "sign-in");
+    const notice = (await screen.findByRole("heading", { name: "YouTube wants you signed in" })).closest(
+      '[role="alert"]',
+    ) as HTMLElement;
+    expect(notice.textContent).toContain("It refused 3 videos. 57 more of the same channel or playlist wait");
+    expect(screen.queryByRole("heading", { name: "Needs you" })).toBeNull();
+    await user.click(within(notice).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(screen.queryByText("YouTube wants you signed in")).toBeNull());
+    expect(requests.filter((request) => request.endsWith("/retry"))).toEqual([
+      "POST /api/v1/sites/youtube.com/retry",
+    ]);
+  });
+
+  it("says why downloads for a library that is away are waiting", async () => {
+    openApp("/", "unmounted");
+    const title = await screen.findByRole("heading", { name: /for Concerts (is|are) waiting$/ });
+    expect(title.closest('[role="alert"]')?.textContent).toContain("disk may not be mounted");
   });
 
   it("says so when the server fails", async () => {
@@ -313,6 +371,14 @@ describe("subscriptions", () => {
     await user.click(screen.getByRole("button", { name: "Unsubscribe (keeps the files)" }));
     await waitFor(() => expect(screen.queryByRole("link", { name: /Kettle Physics/ })).toBeNull());
     expect(screen.getByRole("link", { name: /Otter & Bean/ })).toBeDefined();
+  });
+
+  it("says that one waits for a sign-in, and what it leaves out", async () => {
+    const { user } = openApp("/subscriptions", "sign-in");
+    expect(await screen.findByText("YouTube wants you signed in.")).toBeDefined();
+    expect(screen.getByText(/3 videos left out, for paying members only/)).toBeDefined();
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(screen.queryByText("YouTube wants you signed in.")).toBeNull());
   });
 
   it("says how to get the first one", async () => {

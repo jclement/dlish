@@ -6,6 +6,8 @@ import { request } from "../api/client";
 import type { Subscription, SubscriptionChange } from "../api/gen/api";
 import { keys, useLibraries, useSubscription, useSubscriptions } from "../api/queries";
 import { ago, bytes, count } from "../lib/format";
+import { siteName } from "../lib/link";
+import { useSiteRetry } from "../ui/jobs";
 import { toast, toastError } from "../ui/messages";
 import { LoadError, Loading, Tape, Thumb, useTitle } from "../ui/parts";
 import { VideoRow } from "../ui/video";
@@ -71,7 +73,7 @@ function Empty() {
 function State({ subscription }: { subscription: Subscription }) {
   const { problem, paused, checking, new_count: fresh, waiting_count: waiting } = subscription;
   if (paused) return <b>Paused</b>;
-  if (problem) return <b className="problem problem-mark">Needs a look</b>;
+  if (problem || subscription.login_site) return <b className="problem problem-mark">Needs a look</b>;
   if (checking) return <span>Checking now</span>;
   if (fresh) return <b>{fresh.toLocaleString("en")} new today</b>;
   if (waiting) return <span className="text-mute">{waiting.toLocaleString("en")} waiting</span>;
@@ -133,6 +135,16 @@ function Details({ id }: { id: number }) {
           tries again by itself. Your videos are safe.
         </p>
       )}
+      {subscription.login_site && <SignIn site={subscription.login_site} />}
+      {subscription.members_count > 0 && (
+        <p className="mt-2">
+          {count(subscription.members_count, "video")} left out, for paying members only. If you are a member,{" "}
+          <Link to="/cookies" search={{ site: subscription.site }}>
+            add cookies
+          </Link>{" "}
+          and dlish tries again.
+        </p>
+      )}
       <Actions subscription={subscription} />
       <h3 className="mt-7 mb-3">Latest videos</h3>
       {latest.length ? (
@@ -147,6 +159,31 @@ function Details({ id }: { id: number }) {
         <p className="text-mute">Nothing yet. New videos appear here once they are published.</p>
       )}
     </article>
+  );
+}
+
+function SignIn({ site }: { site: string }) {
+  const retry = useSiteRetry(site);
+  return (
+    <div className="mt-2">
+      <p>
+        <span className="problem problem-mark">{siteName(site)} wants you signed in.</span> The rest waits
+        until you add cookies or try again.
+      </p>
+      <p className="mt-2 flex flex-wrap gap-2">
+        <Link to="/cookies" search={{ site }} className="btn">
+          Add cookies
+        </Link>
+        <button
+          type="button"
+          className="btn btn-text"
+          disabled={retry.isPending}
+          onClick={() => retry.mutate()}
+        >
+          Try again
+        </button>
+      </p>
+    </div>
   );
 }
 

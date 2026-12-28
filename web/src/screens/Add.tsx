@@ -95,7 +95,7 @@ function MediaPreview({ lookup, media, url }: { lookup: Lookup; media: Media; ur
       </div>
       <div>
         {isHere ? (
-          <AlreadyHere item={existing} />
+          <AlreadyHere item={existing} lookup={lookup} />
         ) : (
           <>
             <GoesTo lookup={lookup} media={media} choice={choice} change={change} />
@@ -257,7 +257,42 @@ function DownloadBar(props: ChoiceProps & { url: string }) {
   );
 }
 
-function AlreadyHere({ item }: { item: Item }) {
+/** Puts a video that came with a whole channel or playlist in front of the rest. */
+function MoveUp({ lookup }: { lookup: Lookup }) {
+  const client = useQueryClient();
+  const navigate = useNavigate();
+  const move = useMutation({
+    mutationFn: () => request<Item>("POST", "/items", { lookup_id: lookup.id } satisfies AddRequest),
+    onSuccess: () => {
+      toast("Moved to the front of the queue.");
+      navigate({ to: "/" });
+    },
+    onError: toastError,
+    onSettled: () => {
+      client.invalidateQueries({ queryKey: keys.home });
+      client.removeQueries({ queryKey: keys.lookup, type: "inactive" });
+    },
+  });
+  return (
+    <>
+      <p className="mb-4">It came with a whole channel or playlist, and waits behind newer links.</p>
+      <ActionBar label="Download it next" isDisabled={move.isPending} onPress={() => move.mutate()} />
+    </>
+  );
+}
+
+function AlreadyHere({ item, lookup }: { item: Item; lookup: Lookup }) {
+  if (item.job?.behind && item.job.state !== "running") {
+    return (
+      <div>
+        <h2>This is in the queue, but not next</h2>
+        <p className="mt-2 mb-4 flex flex-wrap items-center gap-2">
+          It will go to <Tape id={item.library_id} />
+        </p>
+        <MoveUp lookup={lookup} />
+      </div>
+    );
+  }
   return (
     <div>
       <h2>{item.state === "have" ? "You already have this" : "This is already in the queue"}</h2>

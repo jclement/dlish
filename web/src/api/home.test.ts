@@ -17,9 +17,10 @@ const home = (part: Partial<Home> = {}): Home => ({
   waiting: [],
   arrived: [],
   queued_count: 0,
+  holds: [],
   ...part,
 });
-const ids = ({ queued_count: _, ...lists }: Home) =>
+const ids = ({ queued_count: _, holds: __, ...lists }: Home) =>
   Object.fromEntries(Object.entries(lists).map(([list, items]) => [list, items.map((i: Item) => i.id)]));
 
 describe("placeItem", () => {
@@ -34,6 +35,12 @@ describe("placeItem", () => {
       waiting: [],
       arrived: [1, 9],
     });
+  });
+
+  it("drops a members-only video that its subscription mentions", () => {
+    const stuck = item(1, "wanted", "needs_user");
+    const noted = { ...stuck, job: { ...stuck.job, noted: true } } as Item;
+    expect(ids(placeItem(home({ needs_you: [stuck] }), noted)).needs_you).toEqual([]);
   });
 
   it("keeps an item's place while it only makes progress", () => {

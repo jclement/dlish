@@ -80,6 +80,8 @@ export function AddShow({ lookup, listing, url }: { lookup: Lookup; listing: Lis
   const { data: status } = useStatus();
   const health = status?.libraries.find((library) => library.library_id === choice.libraryID);
   const picked = preview.data?.picked;
+  // While a new count is on its way, the button still shows the old one.
+  const isCounted = picked && !preview.isPlaceholderData;
   return (
     <>
       <TwoColumns>
@@ -104,11 +106,16 @@ export function AddShow({ lookup, listing, url }: { lookup: Lookup; listing: Lis
           {health?.problem && <p className="problem problem-mark pt-4.5">{health.problem}</p>}
           <FormError error={preview.error} />
           <div aria-live="polite" className="pt-4.5">
-            {picked && <Outcome picked={picked} subscribe={choice.subscribe} />}
+            {picked &&
+              (listing.count ? (
+                <Outcome picked={picked} subscribe={choice.subscribe} />
+              ) : (
+                <NothingListed choice={choice} />
+              ))}
           </div>
           <ActionBar
             label={add.isPending ? "Adding" : buttonLabel(choice.subscribe, picked)}
-            isDisabled={add.isPending || !picked || (!choice.subscribe && picked.new === 0)}
+            isDisabled={add.isPending || !isCounted || (!choice.subscribe && picked?.new === 0)}
             onPress={() => add.mutate()}
           />
         </div>
@@ -170,7 +177,9 @@ function useAdd(lookup: Lookup, listing: Listing, choice: Choice, url: string) {
     onSuccess: ({ subscription_id: id, counts }) => {
       const queued = counts.new
         ? `${count(counts.new, "video")} added to the queue.`
-        : "Nothing to download now.";
+        : listing.count
+          ? "Nothing to download now."
+          : "The site listed no videos yet.";
       toast(choice.subscribe ? `Subscribed to ${listing.title}. ${queued}` : queued);
       if (choice.subscribe) navigate({ to: "/subscriptions", search: { show: id } });
       else navigate({ to: "/" });
@@ -339,6 +348,19 @@ function WhichVideos({ listing, choice, change }: ChoiceProps & { listing: Listi
         {!choice.subscribe && option("chosen", "The ones I tick below")}
       </div>
     </fieldset>
+  );
+}
+
+/** An empty answer can be a passing fault of the site, so it is never taken for an empty list. */
+function NothingListed({ choice: { subscribe, what } }: { choice: Choice }) {
+  const later =
+    what === "none" || what === "newest"
+      ? "What is there at the first check that finds any counts as already seen, and only later ones are downloaded."
+      : "They are downloaded once a check finds them.";
+  return (
+    <p>
+      <b>The site listed no videos yet.</b> {subscribe ? later : "Look it up again later, or subscribe."}
+    </p>
   );
 }
 

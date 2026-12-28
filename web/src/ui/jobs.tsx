@@ -44,6 +44,19 @@ export function useRetryAll(items: Item[]) {
   });
 }
 
+/** Tries everything again that waits for someone to sign in at a site. */
+export function useSiteRetry(site: string) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: () => request("POST", `/sites/${encodeURIComponent(site)}/retry`),
+    onSuccess: () => toast("Trying again now."),
+    onError: toastError,
+    onSettled: () => {
+      for (const queryKey of [keys.home, keys.subscriptions]) client.invalidateQueries({ queryKey });
+    },
+  });
+}
+
 // ---- Updating yt-dlp ----
 
 const UPDATE_CHECK_MS = 1000;
