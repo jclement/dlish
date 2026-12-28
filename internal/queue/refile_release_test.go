@@ -458,6 +458,9 @@ func TestRefileReleaseGiveUp(t *testing.T) {
 				if strings.Contains(msg, "Move paused") || !strings.Contains(msg, "Video on record\n"+record) || !strings.Contains(msg, "will not clean up") {
 					t.Fatal(msg)
 				}
+				if !strings.Contains(msg, "Check that the video on record plays before deleting any of these.") {
+					t.Fatal(msg)
+				}
 				if !n.Recorded && (!strings.Contains(msg, copyName) || !strings.Contains(msg, "partial")) {
 					t.Fatal(msg)
 				}
@@ -492,6 +495,43 @@ func TestRefileReleaseGiveUp(t *testing.T) {
 	}
 }
 
+func TestRefileReleaseBrokenSource(t *testing.T) {
+	w, n, v := copySetup(t)
+	ctx := t.Context()
+	if !w.crash("move filed 1") {
+		t.Fatal("missed publication")
+	}
+	marker := filepath.Join(w.library.Path, filing.MarkerName)
+	w.must(os.Rename(marker, marker+".away"))
+	w.must(os.Mkdir(marker, 0755))
+	work, err := w.store.MoveBySeq(ctx, n.Seq)
+	w.must(err)
+	work.GiveUp = true
+	w.must(w.queue.moveOne(ctx, work))
+	released(t, w, n.ID)
+	_, err = os.Stat(v.To)
+	w.must(err)
+}
+
+func TestRefileReleaseEarlierNames(t *testing.T) {
+	art := store.File{Path: "show/poster.jpg"}
+	p := moveSpec{
+		From:   model.Library{ID: 1, Path: "old"},
+		To:     model.Library{ID: 2, Path: "new", Layout: model.LayoutPlain},
+		Shared: []store.File{art},
+		Transfers: []filing.Transfer{
+			{Source: filing.File{Path: "show/one.nfo"}, Backup: ".dlish/one.nfo"},
+			{To: "one.mp4"},
+		},
+	}
+	msg := p.paths([]byte(`{"Moves":[{"Index":0}]}`), true)
+	for _, name := range []string{"show/one.nfo", ".dlish/one.nfo", art.Path, filing.SavedPath(asFiled(art))} {
+		if !strings.Contains(msg, filepath.Join(p.From.Path, name)) {
+			t.Errorf("missing %s in %s", name, msg)
+		}
+	}
+}
+
 func TestRefileReleaseLocalUndo(t *testing.T) {
 	w, id, _, _ := filmMoves(t)
 	ctx := t.Context()
@@ -515,7 +555,8 @@ func TestRefileReleaseLocalUndo(t *testing.T) {
 		if work.GiveUp {
 			r, e := w.store.MoveReport(ctx)
 			w.must(e)
-			if r.Deferred != 1 || strings.Contains(fmt.Sprint(r.Problems), "Move paused") {
+			msg := fmt.Sprint(r.Problems)
+			if r.Deferred != 1 || strings.Contains(msg, "Move paused") || !strings.Contains(msg, filing.ErrNotMounted.Error()) {
 				t.Fatal(r)
 			}
 		} else {
