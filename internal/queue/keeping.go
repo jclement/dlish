@@ -32,11 +32,11 @@ type Deleted struct {
 // Delete deletes a video's files and keeps its entry, so that it is not fetched again unless someone
 // asks. A *Refusal explains why not.
 func (q *Queue) Delete(ctx context.Context, itemID int64) (Deleted, error) {
-	item, err := q.Store.GetItem(ctx, itemID)
+	ok, err := q.Store.CanDeleteItem(ctx, itemID)
 	if err != nil {
 		return Deleted{}, err
 	}
-	if item.State != model.ItemHave && item.State != model.ItemMissing {
+	if !ok {
 		return Deleted{}, errNothingToDelete
 	}
 	files, err := q.Store.ListFiles(ctx, itemID)
@@ -55,19 +55,35 @@ func (q *Queue) Delete(ctx context.Context, itemID int64) (Deleted, error) {
 	} else if err != nil {
 		return Deleted{}, err
 	}
+	away, err := q.awayForOld(ctx, itemID)
+	if err != nil {
+		return Deleted{}, err
+	}
+	deleted, err := q.deleteNow(ctx, itemID, away)
+	if err != nil {
+		return Deleted{}, err
+	}
+	q.Changes.Item(itemID)
+	q.Changes.Shows()
+	q.Changes.Setup()
+	return deleted, nil
+}
+
+func (q *Queue) deleteNow(ctx context.Context, itemID int64, away []int64) (Deleted, error) {
+	// A regular round must not get here first and forget which files it left.
+	q.shelves.Lock()
+	defer q.shelves.Unlock()
 	if err := q.Store.DeleteItem(ctx, itemID); errors.Is(err, store.ErrJobOpen) {
 		return Deleted{}, &Refusal{Known: true, Text: "This is being downloaded again. Take it out of the queue first."}
 	} else if err != nil {
 		return Deleted{}, err
 	}
-	deleted, err := q.removeFiles(context.WithoutCancel(ctx), itemID)
+	q.crashAt("buried")
+	deleted, err := q.removeLocked(context.WithoutCancel(ctx), itemID, away)
 	if err != nil {
 		slog.Error("deleting the files of a video", "item", itemID, "error", err)
 		deleted.Problem = Sentence(err) + " dlish tries again by itself."
 	}
-	q.Changes.Item(itemID)
-	q.Changes.Shows()
-	q.Changes.Setup()
 	return deleted, nil
 }
 
@@ -127,11 +143,11 @@ type Doomed struct {
 // PreviewDelete says what Delete would do now, file by file, and changes nothing. A *Refusal explains why
 // it would do nothing.
 func (q *Queue) PreviewDelete(ctx context.Context, itemID int64) ([]Doomed, error) {
-	item, err := q.Store.GetItem(ctx, itemID)
+	ok, err := q.Store.CanDeleteItem(ctx, itemID)
 	if err != nil {
 		return nil, err
 	}
-	if item.State != model.ItemHave && item.State != model.ItemMissing {
+	if !ok {
 		return nil, errNothingToDelete
 	}
 	files, err := q.Store.ListFiles(ctx, itemID)
@@ -227,14 +243,18 @@ func librariesOf(files []store.File) []int64 {
 // meanwhile, its files stay until a new copy is filed, which may turn out to be the same ones. Of a video that has a
 // new copy it deletes what is left of the one that was deleted.
 func (q *Queue) removeFiles(ctx context.Context, itemID int64) (Deleted, error) {
-	var deleted Deleted
 	away, err := q.awayForOld(ctx, itemID) // before the lock, as a dead disk takes a while
 	if err != nil {
-		return deleted, err
+		return Deleted{}, err
 	}
 	// Nothing may be filed meanwhile: it could be this video, or go to the folder that is now empty.
 	q.shelves.Lock()
 	defer q.shelves.Unlock()
+	return q.removeLocked(ctx, itemID, away)
+}
+
+func (q *Queue) removeLocked(ctx context.Context, itemID int64, away []int64) (Deleted, error) {
+	var deleted Deleted
 	recorded, err := q.Store.FilesToRemove(ctx, itemID)
 	if err != nil {
 		return deleted, err

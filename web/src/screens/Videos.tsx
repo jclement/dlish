@@ -7,7 +7,7 @@ import { bytes, count } from "../lib/format";
 import { explainItem } from "../ui/jobs";
 import { Field, LoadError, Loading, useTitle } from "../ui/parts";
 import { Selectable, SelectButton, useSelection } from "../ui/selecting";
-import { percentOf, VideoRow } from "../ui/video";
+import { EarlierCopy, hasEarlierCopy, percentOf, VideoRow } from "../ui/video";
 import { DeleteSelected } from "./DeleteQuestion";
 
 const STATES: [string, string][] = [
@@ -118,7 +118,7 @@ export function Videos({ search }: { search: ItemSearch }) {
                 >
                   <VideoRow
                     item={item}
-                    isGrey={isProblem(item)}
+                    isGrey={isProblem(item) || hasEarlierCopy(item)}
                     percent={item.job ? percentOf(item) : undefined}
                   >
                     <StateLine item={item} />
@@ -162,7 +162,8 @@ export function Videos({ search }: { search: ItemSearch }) {
 }
 
 /** Whether there is anything to delete: files, a note of files that are gone, or a place in the queue. */
-const canGo = ({ state, job }: Item) => state === "have" || state === "missing" || Boolean(job);
+const canGo = (item: Item) =>
+  item.state === "have" || item.state === "missing" || Boolean(item.job) || hasEarlierCopy(item);
 
 const isProblem = ({ state, job }: Item) =>
   job?.state === "needs_user" || state === "missing" || state === "deleted" || state === "ignored";
@@ -176,6 +177,7 @@ export function StateLine({ item }: { item: Item }) {
   if (job?.state === "running")
     return <p>{percent === undefined ? "Downloading" : `Downloading, ${percent}%`}</p>;
   if (job) return <p className="text-mute">{percent ? `In the queue, ${percent}% done` : "In the queue"}</p>;
+  if (hasEarlierCopy(item)) return <EarlierCopy item={item} />;
   if (state === "missing") return <p className="problem">Gone from disk</p>;
   if (state === "deleted") return <p className="text-mute">Deleted</p>;
   if (state === "ignored") return <p className="text-mute">Skipped</p>;

@@ -8,7 +8,14 @@ import { bytes, count, dayName, published, timeOfDay } from "../lib/format";
 import { siteName } from "../lib/link";
 import { explainItem, JobActions, useDelete, useJobChange, useTakeOff } from "../ui/jobs";
 import { Detail, Icon, LoadError, Loading, Tape, Thumb } from "../ui/parts";
-import { isGettingSubtitles, ProgressLine, percentOf } from "../ui/video";
+import {
+  DownloadAgain,
+  EarlierCopy,
+  hasEarlierCopy,
+  isGettingSubtitles,
+  ProgressLine,
+  percentOf,
+} from "../ui/video";
 import { GetSubtitles } from "./Subtitles";
 
 export function ItemSheet({ id }: { id: number }) {
@@ -53,6 +60,7 @@ export function ItemSheet({ id }: { id: number }) {
 function Facts({ item }: { item: Item }) {
   const { media, job, files } = item;
   const { data: status } = useStatus();
+  const earlier = hasEarlierCopy(item);
   const isFiled = item.state === "have" && (!job || isGettingSubtitles(item));
   const isGone = item.state === "missing" || item.state === "deleted" || item.state === "ignored";
   return (
@@ -61,7 +69,7 @@ function Facts({ item }: { item: Item }) {
         src={media.thumbnail}
         seconds={media.duration_seconds}
         percent={job ? percentOf(item) : undefined}
-        isGrey={isGone || job?.state === "needs_user"}
+        isGrey={earlier || isGone || job?.state === "needs_user"}
       />
       <div>
         <h2 className="text-[26px] leading-[1.1]">{media.title}</h2>
@@ -79,12 +87,13 @@ function Facts({ item }: { item: Item }) {
       )}
       {job && <JobState item={item} isPaused={status?.paused ?? false} />}
       {isGone && <Gone item={item} />}
+      {earlier && <EarlierCopy item={item} inSheet />}
       {isFiled && !job && (
         <div>
           <GetSubtitles of={{ item }} />
         </div>
       )}
-      {isFiled && <Delete item={item} />}
+      {(isFiled || earlier) && <Delete item={item} />}
       <dl className="grid gap-x-5 gap-y-4 border-t border-line pt-4.5 md:grid-cols-[110px_1fr]">
         <Fact name="Library">
           <Tape id={item.library_id} />
@@ -205,6 +214,7 @@ function Question({ item, close }: { item: Item; close: () => void }) {
   const shown = preview.data ?? NOTHING;
   const { goes, stays, missing } = shown;
   const isPossible = preview.isSuccess && (goes.length > 0 || stays.length + missing.length === 0);
+  const canTakeOff = item.state === "have";
   const isGone = !isPossible && missing.length > 0 && stays.length === 0;
   return (
     <div role="alert" className="grid gap-3 bg-panel p-4.5">
@@ -213,9 +223,9 @@ function Question({ item, close }: { item: Item; close: () => void }) {
       ) : isPossible ? (
         <Fates preview={shown} />
       ) : isGone ? (
-        <FilesGone />
+        <FilesGone canTakeOff={canTakeOff} />
       ) : (
-        <NothingGoes preview={shown} />
+        <NothingGoes preview={shown} canTakeOff={canTakeOff} />
       )}
       <p className="flex flex-wrap gap-2">
         {isPossible && (
@@ -223,7 +233,7 @@ function Question({ item, close }: { item: Item; close: () => void }) {
             {remove.isPending ? "Deleting" : "Delete"}
           </button>
         )}
-        {isGone && (
+        {isGone && canTakeOff && (
           <button type="button" className="btn" disabled={takeOff.isPending} onClick={() => takeOff.mutate()}>
             Take it off the list
           </button>
@@ -260,22 +270,30 @@ function Fates({ preview: { goes, stays, missing, is_unsure: isUnsure } }: { pre
   );
 }
 
-function FilesGone() {
+function FilesGone({ canTakeOff }: { canTakeOff: boolean }) {
   return (
     <>
       <p>
         <b>None of this video’s files are where dlish put them.</b> Someone may have moved or deleted them, or
         another disk is in place of the right one.
       </p>
-      <p>
-        If they are only elsewhere, put them back and the video plays again. If they are gone for good, take
-        the video off the list. It leaves Watch, no file is touched, and you can download it again.
-      </p>
+      {canTakeOff && (
+        <p>
+          If they are only elsewhere, put them back and the video plays again. If they are gone for good, take
+          the video off the list. It leaves Watch, no file is touched, and you can download it again.
+        </p>
+      )}
     </>
   );
 }
 
-function NothingGoes({ preview: { stays, missing } }: { preview: DeletePreview }) {
+function NothingGoes({
+  preview: { stays, missing },
+  canTakeOff,
+}: {
+  preview: DeletePreview;
+  canTakeOff: boolean;
+}) {
   return (
     <>
       <p>
@@ -283,7 +301,9 @@ function NothingGoes({ preview: { stays, missing } }: { preview: DeletePreview }
         since, and none of these are. That can also happen when a disk or a backup shows other times than
         before.
       </p>
-      <p>To be rid of it, delete the files yourself, then come back here to take the video off the list.</p>
+      {canTakeOff && (
+        <p>To be rid of it, delete the files yourself, then come back here to take the video off the list.</p>
+      )}
       <FileList title={STAYS} files={stays} />
       <FileList title={MISSING} files={missing} />
     </>
@@ -331,9 +351,7 @@ function Gone({ item }: { item: Item }) {
       )}
       <p>{GONE_TEXT[item.state]} dlish does not fetch it again unless you ask.</p>
       <div>
-        <Link to="/add" search={{ url: item.media.url }} className="btn">
-          Download again
-        </Link>
+        <DownloadAgain item={item} className="btn" />
       </div>
     </div>
   );

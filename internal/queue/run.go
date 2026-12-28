@@ -239,6 +239,9 @@ func (q *Queue) complete(ctx context.Context, r *run, library model.Library, fil
 		record := store.File{LibraryID: library.ID, Path: file.Path, Kind: string(file.Kind),
 			Size: file.Size, ProfileID: cmp.Or(r.job.ProfileID, library.ProfileID), Found: file.Found, ModifiedAt: file.ModifiedAt}
 		if !file.Shared {
+			if record.Found && q.knownByAnotherName(ctx, r.job.ItemID, record) {
+				record.Found = false
+			}
 			files = append(files, record)
 		} else if !file.Found { // one that was there may be a person's own, and is on record if it is not
 			ofShow = append(ofShow, record)
@@ -249,6 +252,21 @@ func (q *Queue) complete(ctx context.Context, r *run, library model.Library, fil
 		return err
 	}
 	return q.Store.CompleteJob(ctx, r.job, library.ID, append(files, beside...), ofShow...)
+}
+
+// A second library can lead to the very same file. If either disk cannot tell us, leave it alone.
+func (q *Queue) knownByAnotherName(ctx context.Context, itemID int64, file store.File) bool {
+	others, err := q.Store.OtherNames(ctx, itemID, file)
+	if err != nil || len(others) == 0 {
+		return false
+	}
+	places, err := q.placesOf(ctx, append(others, file), q.troubledLibraries())
+	if err != nil {
+		return false
+	}
+	last := len(places) - 1
+	same, err := filing.IsAny(places[last], places[:last])
+	return err == nil && same
 }
 
 // subtitlesBeside returns the subtitles on record that lie beside a new copy under its name and did not come with it,
@@ -348,6 +366,11 @@ func (q *Queue) record(ctx context.Context, r *run, err error) {
 		slog.Warn("a download was taken over by another worker", "job", r.job.ID)
 		return
 	case errors.Is(cause, errPaused), errors.Is(cause, errStopping):
+		// A refusal that came before the stop still sets the next turn, even after a restart.
+		if failure := explain(err); failure.class == model.ErrRateLimited {
+			q.fail(ctx, r, failure)
+			return
+		}
 		if err := q.Store.ReturnJob(ctx, r.job); err != nil {
 			slog.Error("returning a download to the queue", "error", err)
 		}
