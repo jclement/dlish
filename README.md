@@ -47,6 +47,16 @@ devices there usually have public addresses, which dlish cannot tell from the in
 
 Locked out? `docker compose exec dlish dlish reset-password`
 
+### Going back after an update
+
+Before updating the schema of an existing database, dlish logs the path of a checked backup in the config folder
+and keeps the latest three. In `dlish.db.v7-2026-12-28T120000.000000000Z-….bak`, `v7` is the
+schema used by the release you were running before that update. The date and time are in UTC.
+
+Stop dlish first. Move `dlish.db`, `dlish.db-wal` and `dlish.db-shm` (if present) aside together.
+Copy the backup from just before the update to `dlish.db`, keeping its owner and permissions, then
+start the previous release. Later database changes will be lost. Media files stay as they are.
+
 ### Jellyfin
 
 Give Jellyfin the same `media` folder, read-only is fine, and add each dlish library with these types:

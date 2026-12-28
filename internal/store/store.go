@@ -49,7 +49,7 @@ func Open(ctx context.Context, path, mediaDir string) (*Store, error) {
 		return nil, fmt.Errorf("opening database: %w", err)
 	}
 	s := &Store{db: db, now: time.Now}
-	if err := s.migrate(ctx, mediaDir); err != nil {
+	if err := s.migrate(ctx, path, mediaDir); err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
 	return s, nil
@@ -81,7 +81,7 @@ func dataSource(path string) string {
 var migrationFiles embed.FS
 
 // migrate runs each numbered file once, in order. SQLite's user_version records the last one.
-func (s *Store) migrate(ctx context.Context, mediaDir string) error {
+func (s *Store) migrate(ctx context.Context, path, mediaDir string) error {
 	names, err := fs.Glob(migrationFiles, "migrations/*.sql") // sorted
 	if err != nil {
 		return fmt.Errorf("listing migrations: %w", err)
@@ -92,7 +92,12 @@ func (s *Store) migrate(ctx context.Context, mediaDir string) error {
 			return fmt.Errorf("reading schema version: %w", err)
 		}
 		if version > len(names) {
-			return fmt.Errorf("the database is from a newer dlish (schema %d, this one knows %d). Run that version, or restore a backup", version, len(names))
+			return fmt.Errorf("the database is from a newer dlish (schema %d, this one knows %d). Run that version, or restore %s", version, len(names), restoreCopy(ctx, path, len(names)))
+		}
+		if version > 0 && version < len(names) {
+			if err := s.backup(ctx, path, version); err != nil {
+				return fmt.Errorf("could not back up %s before updating it. Check free space and folder permissions, then restart dlish: %w", path, err)
+			}
 		}
 		for number, name := range names[version:] {
 			script, err := migrationFiles.ReadFile(name)
