@@ -598,7 +598,7 @@ func (q *Queue) moveOne(ctx context.Context, w store.MoveWork) (err error) {
 			}
 			reason := Sentence(err)
 			if w.GiveUp {
-				reason = "Waiting to restore the original names when the library is available."
+				reason = "Waiting to restore the original names. " + reason
 			}
 			reason += "\n" + p.paths(latest.Journal, latest.Recorded)
 			err = errors.Join(err, q.Store.DeferMove(ctx, w.Seq, reason))
@@ -663,8 +663,11 @@ func (q *Queue) moveOne(ctx context.Context, w store.MoveWork) (err error) {
 					// Until the switch, a cross-library copy has never moved
 					// the original. A local rename may have only a private name.
 					away := errors.Is(e, filing.ErrNotMounted)
-					if w.GiveUp && (away && cross || !away && p.originalPresent()) {
+					if w.GiveUp && (cross || !away && p.originalPresent()) {
 						return q.Store.FinishMove(ctx, w.Seq, "Stopped trying. dlish will not clean up remaining whole or partial copies.\n"+p.paths(latest.Journal, false))
+					}
+					if w.GiveUp {
+						return e
 					}
 					return errors.Join(why, e)
 				}
@@ -780,6 +783,9 @@ func (p moveSpec) paths(saved []byte, recorded bool) string {
 			case m.Retire != "":
 				add(p.From, t.Source.Path)
 			case t.Backup != "":
+				if p.From.ID != p.To.ID {
+					add(p.From, t.Source.Path)
+				}
 				add(p.From, t.Backup)
 			}
 			continue
@@ -794,12 +800,13 @@ func (p moveSpec) paths(saved []byte, recorded bool) string {
 	}
 	if recorded && p.To.Layout != model.LayoutShow {
 		for _, f := range p.Shared {
+			add(p.From, f.Path)
 			add(p.From, filing.SavedPath(asFiled(f)))
 		}
 	}
 	msg := "Video on record\n" + record
 	if len(names) > 0 {
-		msg += "\nOther files may remain here\n" + strings.Join(names, "\n")
+		msg += "\nOther files may remain here. Check that the video on record plays before deleting any of these.\n" + strings.Join(names, "\n")
 	}
 	return msg
 }
