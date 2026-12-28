@@ -135,3 +135,36 @@ func subtitlesWithCrash(t *testing.T, req Request, journal Journal, disk testDis
 	defer func() { _ = filer.root.Close() }()
 	return filer.addSubtitles(context.Background(), stagingDir(jobID, req.Media), req.Library, filedBase+".mkv")
 }
+
+func TestClaimLeavesEmptySubtitle(t *testing.T) {
+	req, _ := withSubtitles(t, map[string]string{"media.en.srt": "replacement"})
+	name := filepath.Join(req.Library.Path, filedBase+".en.srt")
+	must(t, os.Truncate(name, 0))
+	files, err := addSubtitles(t, req, &memoryJournal{})
+	must(t, err)
+	if data, err := os.ReadFile(name); err != nil || len(data) != 0 || len(files) != 1 || !files[0].Found || files[0].Size != 0 {
+		t.Fatalf("existing subtitle %q, %v, %+v", data, err, files)
+	}
+}
+
+func TestClaimReplacedBeforeRename(t *testing.T) {
+	req, _ := withSubtitles(t, map[string]string{"media.fr.srt": "replacement"})
+	name := filepath.Join(req.Library.Path, filedBase+".fr.srt")
+	journal := &memoryJournal{}
+	f := noLinks.filer(t, req, journal, -1)
+	defer func() { _ = f.root.Close() }()
+	f.checkpoint = func(step string) error {
+		if step == "claimed" {
+			must(t, os.Remove(name))
+			must(t, os.WriteFile(name, nil, 0600))
+		}
+		return nil
+	}
+	_, err := f.addSubtitles(t.Context(), stagingDir(jobID, req.Media), req.Library, filedBase+".mkv")
+	if err != nil && !errors.Is(err, ErrCollision) {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(name); err != nil || len(data) != 0 {
+		t.Fatal("replaced a stranger's file", string(data), err)
+	}
+}

@@ -570,7 +570,7 @@ func TestCheckMounted(t *testing.T) {
 }
 
 // losePower imitates a disk that forgot every folder change of a filing while the journal, on another
-// disk, kept its notes: whatever moved into the library is back in staging. claims leaves the empty
+// disk, kept its notes: whatever moved into the library is back in staging. claims leaves the marked
 // file with which a move without hard links begins.
 func losePower(t *testing.T, library model.Library, journal *memoryJournal, claims bool) {
 	t.Helper()
@@ -584,7 +584,7 @@ func losePower(t *testing.T, library model.Library, journal *memoryJournal, clai
 		}
 		must(t, os.Rename(placed, staged))
 		if claims {
-			must(t, os.WriteFile(placed, nil, 0o644))
+			must(t, os.WriteFile(placed, []byte(move.Claim), 0o644))
 		}
 	}
 }

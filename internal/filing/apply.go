@@ -10,6 +10,7 @@ package filing
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -118,6 +119,17 @@ func (f *filer) apply(ctx context.Context, job int64, req Request) (Result, erro
 
 // carryOut does the moves of an entry that are not done yet, then deletes staging.
 func (f *filer) carryOut(ctx context.Context, entry journalEntry, resumed bool) (Result, error) {
+	// Journal a different marker for every destination before trying it.
+	// Give it a different length from the download so it cannot pass a size check.
+	for i := range entry.Moves {
+		m := &entry.Moves[i]
+		if m.Claim == "" {
+			m.Claim = "dlish-" + rand.Text()
+			if int64(len(m.Claim)) == m.Size {
+				m.Claim += "."
+			}
+		}
+	}
 	first := entry.Step
 	for ; entry.Step < len(entry.Moves); entry.Step++ {
 		if err := f.save(ctx, entry); err != nil {
@@ -160,11 +172,14 @@ func (f *filer) confirmAll(ctx context.Context, entry *journalEntry, first int) 
 		}
 		isGone := f.isGone(path.Join(entry.Staging, move.From))
 		inPlace := err == nil && info.Mode().IsRegular() && info.Size() == move.Size
-		if err == nil && move.KeepExisting {
-			// Someone else's file may stay as it is, but an empty one can be our own claim on the name.
-			inPlace = isGone || info.Size() > 0 || move.Size == 0
+		claim := err == nil && f.isClaim(move, info)
+		if err == nil && move.KeepExisting && !claim {
+			inPlace = true
+			if move.Found {
+				move.Size = info.Size()
+			}
 		}
-		isRewritten := err == nil && info.Mode().IsRegular() && info.Size() > 0
+		isRewritten := err == nil && info.Mode().IsRegular() && !claim
 		if !inPlace && move.Kind != FileMedia && (isGone || isRewritten) {
 			allThere = false
 			if err == nil {
@@ -515,9 +530,7 @@ func (f *filer) confirmPlaced(move *Move, mayHaveBegun bool) error {
 // settle decides what a file already at the destination means.
 func (f *filer) settle(from string, move *Move, staged, existing fs.FileInfo, mayHaveBegun bool) error {
 	if existing.Mode().IsRegular() {
-		// moveInto claims a name with an empty file. After a crash an empty file here is that
-		// claim, and even if it were not, replacing it loses no data.
-		if mayHaveBegun && existing.Size() == 0 && move.Size > 0 {
+		if mayHaveBegun && f.isClaim(*move, existing) {
 			return f.rename(from, move.To)
 		}
 		if mayHaveBegun && f.sameFile(staged, existing) {
@@ -557,9 +570,9 @@ func (f *filer) moveInto(from string, move *Move) error {
 		return f.lostRace(move)
 	}
 
-	// Many SMB shares and FAT disks have no hard links. Claim the name with an empty file, which
+	// Many SMB shares and FAT disks have no hard links. Claim the name with a marker, which
 	// also fails if it is taken, then rename over our own claim.
-	err = writeNew(f.root, move.To, nil)
+	err = writeNew(f.root, move.To, []byte(move.Claim))
 	if errors.Is(err, fs.ErrExist) {
 		return f.lostRace(move)
 	}
@@ -569,7 +582,26 @@ func (f *filer) moveInto(from string, move *Move) error {
 	if err := f.checkpoint("claimed"); err != nil {
 		return err
 	}
+	info, err := f.root.Lstat(move.To)
+	if err != nil || !f.isClaim(*move, info) {
+		return ErrCollision
+	}
 	return f.rename(from, move.To)
+}
+
+// An empty file, even after an interrupted step, proves nothing. Only
+// the marker saved for this job and this name allows replacement.
+func (f *filer) isClaim(move Move, info fs.FileInfo) bool {
+	if move.Claim == "" || !info.Mode().IsRegular() || info.Size() != int64(len(move.Claim)) {
+		return false
+	}
+	file, err := f.root.Open(move.To)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = file.Close() }()
+	data, err := io.ReadAll(io.LimitReader(file, info.Size()+1))
+	return err == nil && string(data) == move.Claim
 }
 
 // lostRace handles a file that appeared between looking and moving, such as another episode of the
@@ -582,7 +614,7 @@ func (f *filer) lostRace(move *Move) error {
 	return ErrCollision
 }
 
-// rename moves a staged file over our own empty claim. Never call it for anything else.
+// rename moves a staged file over our own verified claim. Never call it for anything else.
 func (f *filer) rename(from, to string) error {
 	if err := f.root.Rename(from, to); err != nil {
 		return fmt.Errorf("moving into the library: %w", err)
@@ -727,12 +759,15 @@ func (f *filer) isGone(name string) bool {
 
 // placedHere reports whether the file at a move's destination is certainly this job's own work.
 func (f *filer) placedHere(staging string, move Move, finished bool) bool {
-	// Added subtitles always keep what exists. Found then says which are not ours.
-	if move.Shared || move.Found || move.KeepExisting && move.Kind != FileSubtitle {
-		return false
-	}
 	placed, err := f.root.Lstat(move.To)
 	if err != nil || !placed.Mode().IsRegular() {
+		return false
+	}
+	if f.isClaim(move, placed) {
+		return true
+	}
+	// Added subtitles always keep what exists. Found then says which are not ours.
+	if move.Shared || move.Found || move.KeepExisting && move.Kind != FileSubtitle {
 		return false
 	}
 	staged, err := f.root.Lstat(path.Join(staging, move.From))
