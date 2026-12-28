@@ -238,3 +238,33 @@ func TestExamineGoesOnAfterAFileItCannotSee(t *testing.T) {
 		t.Errorf("without the disk: %v", err)
 	}
 }
+
+func TestIsAny(t *testing.T) {
+	library, result := filed(t, episode(), nil)
+	name := result.Files[0].Path
+	if err := os.Link(filepath.Join(library.Path, name), filepath.Join(library.Path, "SAME.mkv")); err != nil {
+		t.Fatal(err)
+	}
+	inner := model.Library{Name: "Inner", Path: filepath.Join(library.Path, filepath.Dir(name))}
+	if err := InitLibrary(inner.Path); err != nil {
+		t.Fatal(err)
+	}
+	away := model.Library{Name: "Away", Path: filepath.Join(t.TempDir(), "away")}
+	for title, test := range map[string]struct {
+		file         string
+		others       []Place
+		want, isAway bool
+	}{
+		"another name":        {"SAME.mkv", []Place{{library, "gone.mkv"}, {library, name}}, true, false},
+		"another file":        {"SAME.mkv", []Place{{library, "gone.mkv"}, {library, result.Files[1].Path}}, false, false},
+		"no others":           {"SAME.mkv", nil, false, false},
+		"gone":                {"gone.mkv", []Place{{library, name}}, false, false},
+		"in a library in it":  {name, []Place{{inner, filepath.Base(name)}}, true, false},
+		"in one that is away": {name, []Place{{away, name}}, false, true},
+	} {
+		got, err := IsAny(Place{library, test.file}, test.others)
+		if got != test.want || errors.Is(err, ErrNotMounted) != test.isAway || err != nil && !test.isAway {
+			t.Errorf("%s: %v, %v", title, got, err)
+		}
+	}
+}

@@ -178,10 +178,11 @@ type LibraryTotals struct {
 	Bytes int64
 }
 
-// TotalsByLibrary counts the videos and bytes in each library that has any.
+// TotalsByLibrary counts the videos and bytes in each library that has any. What is left of earlier copies takes
+// space, but is no video.
 func (s *Store) TotalsByLibrary(ctx context.Context) (map[int64]LibraryTotals, error) {
 	totals := map[int64]LibraryTotals{}
-	rows, err := s.db.QueryContext(ctx, "SELECT library_id, COUNT(DISTINCT item_id), SUM(size) FROM file GROUP BY library_id")
+	rows, err := s.db.QueryContext(ctx, "SELECT library_id, COUNT(DISTINCT CASE WHEN kind <> 'old' THEN item_id END), SUM(size) FROM file GROUP BY library_id")
 	_, err = collect(rows, err, func(row scanner) (id int64, err error) {
 		var total LibraryTotals
 		err = row.Scan(&id, &total.Items, &total.Bytes)

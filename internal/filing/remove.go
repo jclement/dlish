@@ -98,6 +98,57 @@ func Remove(library model.Library, files []File) (left []File, err error) {
 	return left, nil
 }
 
+// Place is where a file is: its library, and its path in it.
+type Place struct {
+	Library model.Library
+	Path    string
+}
+
+// IsAny reports whether a file is the same one on disk as any of others, which may be in other libraries. If one of those
+// cannot be looked at, that is an error, because it could be the same.
+func IsAny(file Place, others []Place) (bool, error) {
+	info, err := lstat(file)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for _, other := range others {
+		its, err := lstat(other)
+		if err == nil && os.SameFile(info, its) {
+			return true, nil
+		}
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return false, err
+		}
+	}
+	return false, nil
+}
+
+// lstat returns fs.ErrNotExist only if the library is there and the file is not.
+func lstat(file Place) (fs.FileInfo, error) {
+	root, err := openLibrary(file.Library)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	info, err := root.Lstat(file.Path)
+	if err != nil {
+		return nil, fmt.Errorf("looking at %s in library %q: %w", file.Path, file.Library.Name, err)
+	}
+	return info, nil
+}
+
+// IsThere reports whether something is at a place.
+func IsThere(file Place) (bool, error) {
+	_, err := lstat(file)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // removeEmpty deletes a folder if nothing is in it. The disk itself refuses to delete one that holds
 // anything, so there is no gap between looking and deleting.
 func removeEmpty(root *os.Root, folder string) {

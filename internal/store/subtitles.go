@@ -182,16 +182,20 @@ func (s *Store) CompleteSubtitles(ctx context.Context, job Job, files []File, mi
 }
 
 // addFile records one more file of an item. A new file at a path on record means the old one was gone. The old
-// record is deleted and not changed, because the triggers of the search go by that.
+// record is deleted and not changed, because the triggers of the search go by that. One that is there and was left from
+// an earlier copy of the video belongs to this copy from now on.
 func addFile(ctx context.Context, tx *sql.Tx, itemID int64, file File) error {
-	if !file.Found {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM file WHERE library_id = ? AND rel_path = ?", file.LibraryID, file.Path); err != nil {
-			return err
-		}
+	isFound, err := isFound(ctx, tx, itemID, file)
+	if err != nil {
+		return err
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO file (item_id, library_id, rel_path, kind, size, profile_id, found, modified_at)
+	if _, err := tx.ExecContext(ctx, "DELETE FROM file WHERE library_id = ? AND rel_path = ? AND (NOT ? OR kind = 'old')",
+		file.LibraryID, file.Path, file.Found); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO file (item_id, library_id, rel_path, kind, size, profile_id, found, modified_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (library_id, rel_path) DO NOTHING`,
-		itemID, file.LibraryID, file.Path, file.Kind, file.Size, nullID(file.ProfileID), file.Found, millis(file.ModifiedAt))
+		itemID, file.LibraryID, file.Path, file.Kind, file.Size, nullID(file.ProfileID), isFound, millis(file.ModifiedAt))
 	return err
 }
 

@@ -191,12 +191,16 @@ func (w *world) untilJob(item store.Item, state model.JobState) store.Job {
 }
 
 // tree lists the files in the library, without its marker.
+// It passes over those with which dlish checks now and then whether the disk can be written.
 func (w *world) tree() []string {
 	w.t.Helper()
 	files := []string{}
 	w.must(filepath.WalkDir(w.library.Path, func(path string, entry os.DirEntry, err error) error {
 		name, _ := filepath.Rel(w.library.Path, path)
-		if err == nil && !entry.IsDir() && name != filing.MarkerName {
+		if errors.Is(err, os.ErrNotExist) && path != w.library.Path {
+			return nil // dlish deleted that folder just now
+		}
+		if err == nil && !entry.IsDir() && name != filing.MarkerName && !strings.HasPrefix(filepath.Base(name), ".dlish-check-") {
 			files = append(files, name)
 		}
 		return err

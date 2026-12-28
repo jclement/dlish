@@ -225,6 +225,9 @@ func (s *Store) WantItem(ctx context.Context, id int64, route Route) error {
 		if _, err := takeOff(ctx, tx, id); err != nil {
 			return err
 		}
+		if err := noteDeletedCopy(ctx, tx, id); err != nil {
+			return err
+		}
 		return execOne(ctx, tx, `UPDATE item SET state = 'wanted', library_id = ?, rule_id = ?, route_reason = ?, not_before = NULL, asked = 1, updated_at = ? WHERE id = ?`,
 			nullID(route.LibraryID), nullID(route.RuleID), route.Reason, s.now().UnixMilli(), id)
 	})
@@ -237,7 +240,7 @@ func (s *Store) WantItem(ctx context.Context, id int64, route Route) error {
 // IgnoreItem marks a video as never wanted, and forgets its files. Nothing on disk changes.
 func (s *Store) IgnoreItem(ctx context.Context, id int64) error {
 	err := s.changeItem(ctx, id, func(tx *sql.Tx, _ Item) error {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM file WHERE item_id = ?", id); err != nil {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM file WHERE item_id = ? AND kind <> 'old'", id); err != nil {
 			return err
 		}
 		return execOne(ctx, tx, "UPDATE item SET state = 'ignored', updated_at = ? WHERE id = ?", s.now().UnixMilli(), id)
@@ -483,7 +486,7 @@ func (s *Store) PreviewShowFolder(ctx context.Context, libraryID int64, seriesKe
 type File struct {
 	LibraryID int64
 	Path      string // relative to the library, with "/"
-	Kind      string // filing.FileKind
+	Kind      string // filing.FileKind, or FileOld
 	Size      int64
 	ProfileID int64 // the quality it was downloaded with; zero if unknown
 	// Found is set if it was there before dlish came to file it, so that dlish never deletes it.
@@ -495,11 +498,15 @@ type File struct {
 	ModifiedAt time.Time
 }
 
+// FileOld is the kind of a file from a copy that was deleted, once dlish has filed a new one. It is on record only
+// until it is deleted. Nothing shows it or counts it as the video's, except that a deleted video lists all that is left.
+const FileOld = "old"
+
 // sameTime is how far apart two times of one unchanged file can be. FAT and some network shares keep
 // only every second one.
 const sameTime = 2 * time.Second
 
-// ListFiles returns an item's files by path.
+// ListFiles returns an item's files by path. Those of an earlier copy are left out: see FileOld.
 func (s *Store) ListFiles(ctx context.Context, itemID int64) ([]File, error) {
 	files, err := listFiles(ctx, s.db, itemID)
 	if err != nil {
@@ -509,7 +516,15 @@ func (s *Store) ListFiles(ctx context.Context, itemID int64) ([]File, error) {
 }
 
 func listFiles(ctx context.Context, q querier, itemID int64) ([]File, error) {
-	rows, err := q.QueryContext(ctx, "SELECT library_id, rel_path, kind, size, profile_id, found = 1, found = 2, modified_at FROM file WHERE item_id = ? ORDER BY rel_path", itemID)
+	return filesWhere(ctx, q, itemID, "(kind <> 'old' OR "+isBuried+")")
+}
+
+// isBuried is SQL that holds for the files of a deleted video.
+const isBuried = "EXISTS (SELECT 1 FROM item WHERE id = item_id AND state = 'deleted')"
+
+func filesWhere(ctx context.Context, q querier, itemID int64, condition string) ([]File, error) {
+	rows, err := q.QueryContext(ctx, `SELECT library_id, rel_path, kind, size, profile_id, found = 1, found = 2, modified_at FROM file
+		WHERE item_id = ? AND `+condition+" ORDER BY rel_path", itemID)
 	return collect(rows, err, func(row scanner) (file File, err error) {
 		var profile, modified sql.NullInt64
 		err = row.Scan(&file.LibraryID, &file.Path, &file.Kind, &file.Size, &profile, &file.Found, &file.IsUnsure, &modified)
@@ -518,19 +533,30 @@ func listFiles(ctx context.Context, q querier, itemID int64) ([]File, error) {
 	})
 }
 
-// replaceFiles records an item's files in place of any earlier ones. A path that belongs to
-// another item is an error: two items must never own one file.
+// noteDeletedCopy marks the files of a deleted video that someone asks for again, with found = 3, so that replaceFiles
+// can tell them from those of a video that was only missing. Files that dlish did not write are never deleted, so they
+// need no mark. Call it while the video still counts as deleted.
+func noteDeletedCopy(ctx context.Context, tx *sql.Tx, itemID int64) error {
+	_, err := tx.ExecContext(ctx, "UPDATE file SET found = 3 WHERE item_id = ? AND found <> 1 AND "+isBuried, itemID)
+	return err
+}
+
+// replaceFiles records an item's files in place of any earlier ones. Those of a copy that was deleted stay on record as
+// FileOld, so that they go. Nobody agreed to delete those of a copy that was missing or is fetched again: they stay on
+// disk, and only their record goes. A path that belongs to another item is an error: two items must never own one file.
 //
 // A file found in place that this item's own earlier download put there still counts as dlish's.
 func replaceFiles(ctx context.Context, tx *sql.Tx, itemID int64, files []File) error {
 	for i, file := range files {
-		if err := tx.QueryRowContext(ctx, `SELECT ? AND NOT EXISTS (SELECT 1 FROM file
-			WHERE item_id = ? AND library_id = ? AND rel_path = ? AND size = ? AND found = 0 AND ABS(modified_at - ?) <= ?)`,
-			file.Found, itemID, file.LibraryID, file.Path, file.Size, millis(file.ModifiedAt), sameTime.Milliseconds()).Scan(&files[i].Found); err != nil {
+		var err error
+		if files[i].Found, err = isFound(ctx, tx, itemID, file); err != nil {
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, "DELETE FROM file WHERE item_id = ?", itemID); err != nil {
+	if _, err := tx.ExecContext(ctx, "UPDATE file SET kind = 'old' WHERE item_id = ? AND found = 3", itemID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM file WHERE item_id = ? AND kind <> 'old'", itemID); err != nil {
 		return err
 	}
 	for _, file := range files {
@@ -545,13 +571,23 @@ func replaceFiles(ctx context.Context, tx *sql.Tx, itemID int64, files []File) e
 	return nil
 }
 
-// takePath removes another item's record of a path. Filing never overwrites, so the other item's file
-// was gone before this one took its place.
+// isFound reports whether a file that was there when dlish came to file it is somebody else's, and not from this item's
+// own earlier download.
+func isFound(ctx context.Context, tx *sql.Tx, itemID int64, file File) (isFound bool, err error) {
+	err = tx.QueryRowContext(ctx, `SELECT ? AND NOT EXISTS (SELECT 1 FROM file
+		WHERE item_id = ? AND library_id = ? AND rel_path = ? AND size = ? AND found IN (0, 3) AND ABS(modified_at - ?) <= ?)`,
+		file.Found, itemID, file.LibraryID, file.Path, file.Size, millis(file.ModifiedAt), sameTime.Milliseconds()).Scan(&isFound)
+	return isFound, err
+}
+
+// takePath removes the records of a path before an item gets it. Filing never overwrites, so another item's file
+// was gone before this one took its place. That item is then missing, unless the file was from an earlier copy of it.
+// A path that this very copy has already stays, so that naming it twice is an error.
 func takePath(ctx context.Context, tx *sql.Tx, itemID int64, file File) error {
 	if _, err := tx.ExecContext(ctx, `UPDATE item SET state = 'missing' WHERE state = 'have' AND id =
-		(SELECT item_id FROM file WHERE library_id = ? AND rel_path = ? AND item_id <> ?)`, file.LibraryID, file.Path, itemID); err != nil {
+		(SELECT item_id FROM file WHERE library_id = ? AND rel_path = ? AND item_id <> ? AND kind <> 'old')`, file.LibraryID, file.Path, itemID); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, "DELETE FROM file WHERE library_id = ? AND rel_path = ? AND item_id <> ?", file.LibraryID, file.Path, itemID)
+	_, err := tx.ExecContext(ctx, "DELETE FROM file WHERE library_id = ? AND rel_path = ? AND (item_id <> ? OR kind = 'old')", file.LibraryID, file.Path, itemID)
 	return err
 }

@@ -265,7 +265,7 @@ func TestAddShowAgain(t *testing.T) {
 	must(t, err)
 	for _, id := range tally.Added {
 		must(t, s.DeleteItem(ctx, id))
-		must(t, s.ForgetFiles(ctx, id))
+		forget(t, s, id)
 		must(t, s.NoteDeletion(ctx, id, OutcomeGone))
 	}
 	show, second := addShow(t, s, films, true, listed("a", "b", "c"))
@@ -519,7 +519,7 @@ func TestSubtitlesDoNotKeepAShow(t *testing.T) {
 		if isDeleted, err := s.DeleteAgreed(ctx, id); err != nil || !isDeleted {
 			t.Errorf("item %d: %v, %v", id, isDeleted, err)
 		}
-		must(t, s.ForgetFiles(ctx, id))
+		forget(t, s, id)
 	}
 	if empty, err := s.EmptyShows(ctx); err != nil || len(empty) != 1 {
 		t.Errorf("empty %+v, %v; want the show", empty, err)
