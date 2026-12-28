@@ -160,7 +160,7 @@ func (s *Server) putCookies(_ http.ResponseWriter, r *http.Request) (any, error)
 	if err := s.Store.SaveCookie(ctx, site, path); err != nil {
 		return nil, err
 	}
-	if err := s.Queue.RetrySignIn(ctx, site); err != nil {
+	if err := s.Queue.RetrySignIn(ctx, site, true); err != nil {
 		return nil, err
 	}
 	return Cookies{Site: site}, nil

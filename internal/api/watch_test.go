@@ -118,6 +118,7 @@ func TestBrowseAndPlay(t *testing.T) {
 		if piece, header := w.get(http.StatusOK, base+"/1.m4s"); !strings.Contains(piece[:12], "moof") || header.Get("Content-Type") != "video/mp4" {
 			t.Errorf("%s: a piece is %q, %v", base, piece[:12], header)
 		}
+		w.get(http.StatusOK, base+"/header.mp4?from=9999999")
 		w.get(http.StatusNotFound, base+"/99.m4s")
 		w.get(http.StatusNotFound, base+"/other")
 	}

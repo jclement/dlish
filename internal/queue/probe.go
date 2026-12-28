@@ -18,6 +18,10 @@ func (q *Queue) Probe(ctx context.Context, link string) (model.Probe, error) {
 	defer release()
 	runner := q.Runner
 	runner.Bin = bin.Path
+	return q.probeWith(ctx, runner, link)
+}
+
+func (q *Queue) probeWith(ctx context.Context, runner ytdlp.Runner, link string) (model.Probe, error) {
 	return withCookies(ctx, q, link, func(cookies string) (model.Probe, error) {
 		return runner.ProbeWithCookies(ctx, link, cookies)
 	})

@@ -20,6 +20,9 @@ import (
 
 const (
 	pieceLength = 4 * time.Second
+	// shortestRest is what a last piece must hold at least; anything less belongs to the one before. Music
+	// can only be cut about once a second, so a shorter piece might never come.
+	shortestRest = 1500 * time.Millisecond
 	// piecesAhead is how far a conversion runs in front of the viewer: two minutes.
 	piecesAhead = 30
 	// worthWaiting is how far ahead of the conversion a viewer may ask without it starting afresh there.
@@ -127,27 +130,30 @@ func (i Info) ConvertType() string {
 	return `video/mp4; codecs="avc1.64002A, mp4a.40.2"`
 }
 
+// convertPieces is how many pieces a conversion has. It is at least one.
+func (i Info) convertPieces() int {
+	return max(1, int((i.Duration+pieceLength-shortestRest)/pieceLength))
+}
+
 // ConvertPlaylist lists the converted pieces for a player, before any of them exists. The player means to
 // start at this time, and its request for the header says so, or a conversion would start at the
 // beginning for nothing.
 func (i Info) ConvertPlaylist(at time.Duration) string {
-	lengths := slices.Repeat([]time.Duration{pieceLength}, int(i.Duration/pieceLength))
-	if rest := i.Duration % pieceLength; rest > timeSlack || len(lengths) == 0 {
-		lengths = append(lengths, rest)
-	}
+	lengths := slices.Repeat([]time.Duration{pieceLength}, i.convertPieces())
+	lengths[len(lengths)-1] = i.Duration - time.Duration(len(lengths)-1)*pieceLength
 	from := min(max(int(at/pieceLength), 0), len(lengths)-1)
-	return playlist(lengths, HeaderName+"?"+FromKey+"="+strconv.Itoa(from))
+	return playlist(lengths, HeaderName+"?"+FromKey+"="+strconv.Itoa(from), min(at, i.Duration))
 }
 
 // Header returns what a player needs before any piece. The caller closes the file. If a conversion must
 // start for it, that starts at piece from, because a player asks for that one next.
 func (c *Converter) Header(ctx context.Context, source Source, viewer Viewer, from int) (*os.File, error) {
-	return c.get(ctx, source, viewer, headerPiece, from)
+	return c.get(ctx, source, viewer, headerPiece, min(from, source.Info.convertPieces()-1))
 }
 
 // Piece returns one converted piece, and waits for it to be made if need be. The caller closes the file.
 func (c *Converter) Piece(ctx context.Context, source Source, viewer Viewer, n int) (*os.File, error) {
-	if time.Duration(n) > source.Info.Duration/pieceLength {
+	if n >= source.Info.convertPieces() {
 		return nil, ErrNoPiece
 	}
 	return c.get(ctx, source, viewer, n, n)
@@ -329,7 +335,7 @@ func (c *Converter) convert(ctx context.Context, run *conversion, source Source,
 	if err := startOnHalf(cmd); err != nil {
 		return fmt.Errorf("starting ffmpeg: %w", err)
 	}
-	err = c.collect(ctx, run, newBoxReader(pipe), from)
+	err = c.collect(ctx, run, newBoxReader(pipe), from, source.Info.convertPieces()-1)
 	if err != nil {
 		cancel()
 	}
@@ -340,8 +346,8 @@ func (c *Converter) convert(ctx context.Context, run *conversion, source Source,
 }
 
 // collect cuts ffmpeg's stream into pieces and stores them. While it waits for the viewer to catch up it
-// reads nothing, and so ffmpeg stops too.
-func (c *Converter) collect(ctx context.Context, run *conversion, boxes *boxReader, n int) error {
+// reads nothing, and so ffmpeg stops too. The piece called last takes everything that is left.
+func (c *Converter) collect(ctx context.Context, run *conversion, boxes *boxReader, n, last int) error {
 	header, err := boxes.header()
 	if err != nil {
 		return err
@@ -361,12 +367,12 @@ func (c *Converter) collect(ctx context.Context, run *conversion, boxes *boxRead
 		if err != nil {
 			return err
 		}
-		if len(content) > 0 && start+timeSlack >= time.Duration(n+1)*pieceLength {
+		if len(content) > 0 && n < last && start+timeSlack >= time.Duration(n+1)*pieceLength {
 			if err := c.store(run, n, content); err != nil {
 				return err
 			}
 			content = nil
-			n = int((start + timeSlack) / pieceLength)
+			n = min(int((start+timeSlack)/pieceLength), last)
 			if err := c.waitForViewer(ctx, run, n); err != nil {
 				return err
 			}
@@ -402,6 +408,10 @@ func convertOutput(info Info, start time.Duration) []string {
 	args := []string{"-map_metadata", "-1", "-map_chapters", "-1", "-map", "0:a:0?", "-c:a", "aac", "-ac", "2", "-b:a", "160k"}
 	flags := "empty_moov+default_base_moof+frag_discont+skip_trailer"
 	if info.Video == nil {
+		// Silence fills whatever the sound lacks of the length the file claims, or its last pieces would never come.
+		if info.Duration > start {
+			args = append(args, "-af", "apad", "-t", inSeconds(info.Duration-start))
+		}
 		args = append(args, "-frag_duration", "1000000")
 	} else {
 		flags += "+frag_keyframe"
@@ -428,9 +438,12 @@ func convertOutput(info Info, start time.Duration) []string {
 
 // ---- The cache ----
 
-func (c *Converter) checkRoom() error {
+func (c *Converter) checkRoom() error { return checkRoom(c.dir) }
+
+// checkRoom is ErrCacheFull if the disk that dir is on has no room to spare.
+func checkRoom(dir string) error {
 	var disk syscall.Statfs_t
-	if err := syscall.Statfs(c.dir, &disk); err != nil {
+	if err := syscall.Statfs(dir, &disk); err != nil {
 		return fmt.Errorf("looking for room for converted video: %w", err)
 	}
 	if disk.Bavail*uint64(disk.Bsize) < minFree {

@@ -49,14 +49,38 @@ test("sound without a picture is a failure, but only once it plays", () => {
     load: () => {},
     removeAttribute: () => {},
   });
-  const onFail = vi.fn();
-  const detach = attach(element as unknown as HTMLVideoElement, way("file", FILE), 30, onFail);
+  const [onConnected, onFail] = [vi.fn(), vi.fn()];
+  const detach = attach(element as unknown as HTMLVideoElement, way("file", FILE), 30, {
+    onConnected,
+    onFail,
+  });
   element.dispatchEvent(new Event("loadedmetadata"));
+  expect(onConnected).toHaveBeenCalledTimes(1);
   expect(element.currentTime).toBe(30);
   expect(onFail).not.toHaveBeenCalled();
   element.dispatchEvent(new Event("playing"));
   element.dispatchEvent(new Event("playing"));
   expect(onFail).toHaveBeenCalledTimes(1);
+  detach();
+});
+
+test("a phone without media sources begins where the video was left", async () => {
+  vi.stubGlobal("ManagedMediaSource", undefined);
+  vi.stubGlobal("MediaSource", undefined);
+  const element = Object.assign(new EventTarget(), {
+    currentTime: 0,
+    src: "",
+    load: () => {},
+    removeAttribute: () => {},
+  });
+  const onConnected = vi.fn();
+  const detach = attach(element as unknown as HTMLVideoElement, way("convert", CONVERT), 60, {
+    onConnected,
+    onFail: vi.fn(),
+  });
+  await vi.waitFor(() => expect(onConnected).toHaveBeenCalled());
+  element.dispatchEvent(new Event("loadedmetadata"));
+  expect(element.currentTime).toBe(60);
   detach();
 });
 

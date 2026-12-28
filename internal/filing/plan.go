@@ -19,7 +19,8 @@ type Request struct {
 	Library model.Library
 	Media   model.Media
 	// Playlist is set when the video belongs to a playlist or channel listing. In a show library a
-	// playlist becomes the series, in place of the video's channel.
+	// playlist becomes the series, in place of the video's channel. A channel listing names the series
+	// too, so that a video made with someone else stays in the show it was listed in.
 	Playlist *model.Listing
 	// Season and Episode are the permanent number the store allocated. Only shows need them.
 	Season, Episode int
@@ -145,7 +146,7 @@ func (req Request) validate() error {
 		return errors.New("cannot name a video that has no ID")
 	case req.Media.PublishedAt.IsZero() && req.AddedAt.IsZero():
 		return errors.New("cannot name a video without a publication date or the date it was added")
-	case req.Library.Layout == model.LayoutShow && (req.Season <= 0 || req.Episode <= 0):
+	case req.Library.Layout == model.LayoutShow && (req.Season < 0 || req.Episode <= 0):
 		return errors.New("a video in a show needs its season and episode number")
 	case req.ShowFolder != "" && (finishSegment(clean(req.ShowFolder)) != req.ShowFolder || len(req.ShowFolder) > 255):
 		return fmt.Errorf("%q is not a safe folder name", req.ShowFolder)
@@ -203,6 +204,12 @@ func startsWithArtist(name, artist string, folders []string) bool {
 	return hasPrefixFold(name, artist) || len(folders) > 0 && hasPrefixFold(name, folders[len(folders)-1])
 }
 
+// Below either of these a number cannot come from a date, which gives S2026E010101 and the like.
+const (
+	firstYear        = 1000
+	firstDateEpisode = 10101
+)
+
 func (req Request) values() values {
 	media, date := req.Media, req.date()
 	channelID, channel := media.ChannelID, media.Channel
@@ -226,8 +233,10 @@ func (req Request) values() values {
 		v["title"] = title
 	}
 	if req.Library.Layout == model.LayoutShow {
-		v["year"] = fmt.Sprintf("%04d", req.Season)
-		v["episode"] = fmt.Sprintf("%06d", req.Episode)
+		v["year"], v["episode"] = fmt.Sprintf("%04d", req.Season), fmt.Sprintf("%06d", req.Episode)
+		if req.Season < firstYear || req.Episode < firstDateEpisode { // the site's own numbers
+			v["year"], v["episode"] = fmt.Sprintf("%02d", req.Season), fmt.Sprintf("%02d", req.Episode)
+		}
 	}
 	if media.TrackNumber > 0 {
 		v["track"] = fmt.Sprintf("%02d", media.TrackNumber)
@@ -292,8 +301,8 @@ func (req Request) series() (id, name string) {
 	if req.isPlaylist() {
 		return req.Playlist.ID, req.Playlist.Title
 	}
-	if req.Media.ChannelID == "" && req.Playlist != nil {
-		return req.Playlist.ChannelID, firstOf(req.Playlist.Channel, req.Media.Channel)
+	if req.Playlist != nil {
+		return firstOf(req.Playlist.ChannelID, req.Playlist.ID), firstOf(req.Playlist.Channel, req.Playlist.Title, req.Media.Channel)
 	}
 	return req.Media.ChannelID, req.Media.Channel
 }
@@ -302,14 +311,16 @@ func (req Request) series() (id, name string) {
 // It uses the channel's name only when the site gives no ID.
 func (req Request) SeriesKey() string {
 	id, name := req.series()
-	kind := "channel"
+	// A channel's videos and its listing often have two extractors, and a single video must join the
+	// channel's show. A playlist may hold videos of several.
+	extractor, kind := req.Media.Extractor, "channel"
 	if req.isPlaylist() {
-		kind = "playlist"
+		extractor, kind = firstOf(req.Playlist.Extractor, extractor), "playlist"
 	}
 	if id == "" {
 		kind, id = kind+"-name", foldKey(strings.TrimSpace(name))
 	}
-	return req.Media.Extractor + ":" + kind + ":" + id
+	return extractor + ":" + kind + ":" + id
 }
 
 // ShowFolders returns names for a new series folder, best first. The second is for when another

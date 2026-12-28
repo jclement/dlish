@@ -29,6 +29,13 @@ var (
 // JobDownload is the only kind of job so far.
 const JobDownload = "download"
 
+// Priorities. Whatever a person pasted goes first, and nothing waits for an old channel to be fetched.
+const (
+	PriorityPasted   = 0
+	PriorityNew      = -1 // found by a check
+	PriorityBackfill = -2 // chosen together, when a show was added
+)
+
 // Job is one download, waiting, running or finished. Finished jobs are the history.
 type Job struct {
 	ID       int64
@@ -51,17 +58,20 @@ type Job struct {
 	YtdlpVersion string
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
+	// IsNoted means it stopped at a members-only video of a subscription. The subscription counts those,
+	// and nobody is asked about each one.
+	IsNoted bool
 }
 
 const jobColumns = `id, item_id, kind, state, priority, site, attempt, run_after, lease_token, lease_until, error_class, error_text,
-	error_detail, profile_id, ytdlp_version, created_at, updated_at`
+	error_detail, profile_id, ytdlp_version, created_at, updated_at, ` + isNoted
 
 func scanJob(row scanner) (Job, error) {
 	var job Job
 	var runAfter, leaseUntil, profile, created, updated sql.NullInt64
 	var token sql.NullString
 	err := row.Scan(&job.ID, &job.ItemID, &job.Kind, &job.State, &job.Priority, &job.Site, &job.Attempt, &runAfter, &token, &leaseUntil,
-		&job.ErrorClass, &job.ErrorText, &job.ErrorDetail, &profile, &job.YtdlpVersion, &created, &updated)
+		&job.ErrorClass, &job.ErrorText, &job.ErrorDetail, &profile, &job.YtdlpVersion, &created, &updated, &job.IsNoted)
 	job.RunAfter, job.LeaseUntil, job.leaseToken = fromMillis(runAfter), fromMillis(leaseUntil), token.String
 	job.CreatedAt, job.UpdatedAt, job.ProfileID = fromMillis(created), fromMillis(updated), profile.Int64
 	return job, translate(err)
@@ -101,10 +111,7 @@ func (s *Store) EnqueueJob(ctx context.Context, request NewJob) (job Job, create
 		if runAfter.IsZero() {
 			runAfter = now
 		}
-		id, err := insert(ctx, tx, `INSERT INTO job
-			(item_id, kind, state, priority, site, attempt, run_after, profile_id, error_class, error_text, error_detail, ytdlp_version, created_at, updated_at)
-			VALUES (?, ?, 'queued', ?, ?, 0, ?, ?, '', '', '', '', ?, ?)`,
-			request.ItemID, JobDownload, request.Priority, request.Site, runAfter.UnixMilli(), nullID(request.ProfileID), now.UnixMilli(), now.UnixMilli())
+		id, err := insertJob(ctx, tx, request, runAfter.UnixMilli(), now.UnixMilli())
 		if err != nil {
 			return err
 		}
@@ -116,6 +123,14 @@ func (s *Store) EnqueueJob(ctx context.Context, request NewJob) (job Job, create
 		return job, false, fmt.Errorf("queueing item %d: %w", request.ItemID, err)
 	}
 	return job, created, nil
+}
+
+// insertJob takes both times in milliseconds.
+func insertJob(ctx context.Context, q querier, request NewJob, runAfter, now int64) (int64, error) {
+	return insert(ctx, q, `INSERT INTO job
+		(item_id, kind, state, priority, site, attempt, run_after, profile_id, error_class, error_text, error_detail, ytdlp_version, created_at, updated_at)
+		VALUES (?, ?, 'queued', ?, ?, 0, ?, ?, '', '', '', '', ?, ?)`,
+		request.ItemID, JobDownload, request.Priority, request.Site, runAfter, nullID(request.ProfileID), now, now)
 }
 
 // GetJob returns one job.
@@ -162,12 +177,75 @@ func (s *Store) ListJobs(ctx context.Context, limit int, states ...model.JobStat
 	return jobs, nil
 }
 
+// isNoted is SQL for Job.IsNoted.
+const isNoted = `(job.state = 'needs_user' AND job.error_class = 'members_only' AND job.priority < 0
+	AND EXISTS (SELECT 1 FROM item JOIN show ON show.id = item.show_id WHERE item.id = job.item_id AND show.subscribed = 1))`
+
+// NextJobs returns jobs in any of the given states, in the order they will run, without those that are
+// only noted.
+func (s *Store) NextJobs(ctx context.Context, limit int, states ...model.JobState) ([]Job, error) {
+	args := []any{}
+	for _, state := range states {
+		args = append(args, state)
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT "+jobColumns+" FROM job WHERE state IN ("+placeholders(len(states))+
+		") AND NOT "+isNoted+" ORDER BY priority DESC, id LIMIT ?", append(args, limit)...)
+	jobs, err := collect(rows, err, scanJob)
+	if err != nil {
+		return nil, fmt.Errorf("listing the next jobs: %w", err)
+	}
+	return jobs, nil
+}
+
+// CountJobs says how many jobs are in a state.
+func (s *Store) CountJobs(ctx context.Context, state model.JobState) (int, error) {
+	var count int
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM job WHERE state = ?", state).Scan(&count); err != nil {
+		return 0, fmt.Errorf("counting jobs: %w", err)
+	}
+	return count, nil
+}
+
+// Queued counts jobs that wait together.
+type Queued struct {
+	LibraryID int64
+	Site      string
+	IsHeld    bool // until someone signs in at Site
+	Count     int
+}
+
+// CountWaiting counts the jobs that have still to run, by library, site and whether they are held.
+func (s *Store) CountWaiting(ctx context.Context) ([]Queued, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT COALESCE(item.library_id, 0), job.site, `+isHeld+` AS held, COUNT(*)
+		FROM job JOIN item ON item.id = job.item_id WHERE job.state IN ('queued', 'waiting')
+		GROUP BY item.library_id, job.site, held ORDER BY job.site, item.library_id`)
+	counts, err := collect(rows, err, func(row scanner) (one Queued, err error) {
+		err = row.Scan(&one.LibraryID, &one.Site, &one.IsHeld, &one.Count)
+		return one, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("counting what waits: %w", err)
+	}
+	return counts, nil
+}
+
 // ---- Running ----
 
-// ClaimJob takes the next job that may run: highest priority, then oldest, whose time has come and
-// whose site has nothing running, is not paused and is not in notSites. It first returns expired
-// leases to the queue. It returns ErrNoJob when there is nothing to do.
-func (s *Store) ClaimJob(ctx context.Context, lease time.Duration, ytdlpVersion string, notSites ...string) (Job, error) {
+// Skip names jobs that must not start now.
+type Skip struct {
+	Sites     []string
+	Libraries []int64 // such as those whose disk is not there
+}
+
+// isHeld is SQL for a job of a show that waits for a person to sign in. One that a person pasted is not
+// held.
+const isHeld = `(job.priority < 0 AND EXISTS (SELECT 1 FROM item JOIN show ON show.id = item.show_id
+	WHERE item.id = job.item_id AND show.login_site = job.site))`
+
+// ClaimJob takes the next job that may run: highest priority, then oldest, whose time has come, whose
+// site has nothing running and is not paused, and that is neither held nor in skip. It first returns
+// expired leases to the queue. It returns ErrNoJob when there is nothing to do.
+func (s *Store) ClaimJob(ctx context.Context, lease time.Duration, ytdlpVersion string, skip Skip) (Job, error) {
 	var job Job
 	found := false
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
@@ -177,14 +255,19 @@ func (s *Store) ClaimJob(ctx context.Context, lease time.Duration, ytdlpVersion 
 		}
 		var id int64
 		args := []any{now.UnixMilli(), now.UnixMilli()}
-		for _, site := range notSites {
+		for _, site := range skip.Sites {
 			args = append(args, site)
+		}
+		for _, library := range skip.Libraries {
+			args = append(args, library)
 		}
 		err := tx.QueryRowContext(ctx, `SELECT id FROM job
 			WHERE state IN ('queued', 'waiting') AND run_after <= ?
 				AND site NOT IN (SELECT site FROM job WHERE state = 'running')
 				AND site NOT IN (SELECT site FROM site_pause WHERE until > ?)
-				AND site NOT IN (`+placeholders(len(notSites))+`)
+				AND site NOT IN (`+placeholders(len(skip.Sites))+`)
+				AND NOT EXISTS (SELECT 1 FROM item WHERE item.id = job.item_id AND library_id IN (`+placeholders(len(skip.Libraries))+`))
+				AND NOT `+isHeld+`
 			ORDER BY priority DESC, id LIMIT 1`, args...).Scan(&id)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil // commit, to keep any recovery
@@ -360,6 +443,36 @@ func (s *Store) CancelJob(ctx context.Context, id int64) error {
 	})
 	if err != nil {
 		return fmt.Errorf("cancelling job %d: %w", id, err)
+	}
+	return nil
+}
+
+// MoveUp puts a show's unfinished download among the pasted ones and lifts its date limit, because a
+// person asked for this very video. One that waits for another try, or had stopped, starts afresh. A
+// pause of its site stays, as many downloads depend on it. It returns ErrNotFound if the item has no
+// job that waits behind.
+func (s *Store) MoveUp(ctx context.Context, itemID int64) error {
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		job, err := openJob(ctx, tx, itemID)
+		if err != nil {
+			return err
+		}
+		if job.Priority >= PriorityPasted {
+			return ErrNotFound
+		}
+		now := s.now().UnixMilli()
+		if err := execOne(ctx, tx, "UPDATE item SET not_before = NULL, updated_at = ? WHERE id = ?", now, itemID); err != nil {
+			return err
+		}
+		if err := execOne(ctx, tx, "UPDATE job SET priority = ?, updated_at = ? WHERE id = ?", PriorityPasted, now, job.ID); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE job SET state = 'queued', attempt = 0, run_after = ?, error_class = '', error_text = '',
+			error_detail = '' WHERE id = ? AND state IN ('waiting', 'needs_user')`, now, job.ID)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("moving up item %d: %w", itemID, err)
 	}
 	return nil
 }

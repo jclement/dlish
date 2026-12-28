@@ -38,6 +38,9 @@ type Runner struct {
 	FFmpeg   string // ffmpeg executable or its folder; empty finds it on PATH
 	ProxyURL string // egress proxy with its credential; required
 	CacheDir string // where yt-dlp remembers player code between runs; empty for no cache
+	// ListOnly makes a probe read only the first entries of each list, such as each tab of a channel.
+	// Zero reads all.
+	ListOnly int
 
 	grace time.Duration // zero means interruptGrace; tests shorten it
 }

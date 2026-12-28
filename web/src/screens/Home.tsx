@@ -3,12 +3,12 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { request } from "../api/client";
-import type { Home as HomeData, Item, Status } from "../api/gen/api";
+import type { Hold, Home as HomeData, Item, Status } from "../api/gen/api";
 import { keys, useHome, useLibraries, useStatus } from "../api/queries";
 import { bytes, count, dayName, versionAge } from "../lib/format";
 import { siteName } from "../lib/link";
 import { LOW_SPACE_BYTES, OLD_YTDLP_DAYS } from "../ui/Frame";
-import { explainItem, JobActions, useRetryAll, useUpdateAndRetry } from "../ui/jobs";
+import { explainItem, JobActions, useRetryAll, useSiteRetry, useUpdateAndRetry } from "../ui/jobs";
 import { toastError } from "../ui/messages";
 import { PasteBox, usePasteAnywhere } from "../ui/PasteBox";
 import { LoadError, Loading, Notice, Tape, Thumb, useTitle } from "../ui/parts";
@@ -61,14 +61,47 @@ function Section({ title, aside, children }: { title: string; aside?: ReactNode;
 
 const hasClass = (errorClass: string) => (item: Item) => item.job?.error_class === errorClass;
 
+interface SiteTrouble {
+  site: string;
+  items: Item[];
+  /** How many more wait without being tried. */
+  held: number;
+}
+
+/** Stopped videos of one class by site. A single one is left out, as it can speak for itself. */
+function bySite(items: Item[], errorClass: string, holds: Hold[] = []): SiteTrouble[] {
+  const stopped = items.filter(hasClass(errorClass));
+  const sites = new Set([
+    ...holds.flatMap(({ site }) => site ?? []),
+    ...stopped.flatMap(({ job }) => job?.site ?? []),
+  ]);
+  return [...sites]
+    .map((site) => ({
+      site,
+      items: stopped.filter(({ job }) => job?.site === site),
+      held: holds.find((hold) => hold.site === site)?.count ?? 0,
+    }))
+    .filter(({ items, held }) => held > 0 || items.length > 1);
+}
+
 function Lists({ home }: { home: HomeData }) {
   const { data: status } = useStatus();
   const stuck = [...home.needs_you, ...home.waiting];
   const outdated = home.needs_you.filter(hasClass("extractor"));
   const noSpace = stuck.filter(hasClass("disk_full"));
+  const signIn = bySite(home.needs_you, "needs_login", home.holds);
+  const members = bySite(home.needs_you, "members_only");
+  const away = home.holds.filter(
+    ({ library_id: library }) => library && !noSpace.some((item) => item.library_id === library),
+  );
   // One cause gives one notice, so those videos are not repeated below it.
-  const needsYou = home.needs_you.filter((item) => !outdated.includes(item) && !noSpace.includes(item));
-  const later = home.waiting.filter((item) => item.job?.error_class && !noSpace.includes(item));
+  const noticed = new Set([
+    ...outdated,
+    ...noSpace,
+    ...[...signIn, ...members].flatMap(({ items }) => items),
+  ]);
+  const needsYou = home.needs_you.filter((item) => !noticed.has(item));
+  const later = home.waiting.filter((item) => item.job?.error_class && !item.job.held && !noticed.has(item));
   const queued = home.waiting.filter((item) => !item.job?.error_class);
   const isEmpty = !stuck.length && !home.downloading.length && !home.arrived.length;
 
@@ -77,8 +110,22 @@ function Lists({ home }: { home: HomeData }) {
     <>
       {noSpace.length > 0 && <DiskFull items={noSpace} status={status} />}
       {outdated.length > 0 && <Outdated items={outdated} status={status} />}
+      {away.map((hold) => (
+        <LibraryAway key={hold.library_id} hold={hold} />
+      ))}
+      {signIn.map((trouble) => (
+        <SignIn key={trouble.site} {...trouble} />
+      ))}
+      {members.map(({ site, items }) => (
+        <MembersOnly key={site} site={site} items={items} />
+      ))}
       {needsYou.length > 0 && <NeedsYou items={needsYou} />}
-      <Queue downloading={home.downloading} queued={queued} isPaused={status?.paused ?? false} />
+      <Queue
+        downloading={home.downloading}
+        queued={queued}
+        queuedCount={home.queued_count}
+        isPaused={status?.paused ?? false}
+      />
       {later.length > 0 && (
         <Section title="Trying again later" aside={<span className="text-mute">Nothing for you to do</span>}>
           <ul>
@@ -144,6 +191,90 @@ function Outdated({ items, status }: { items: Item[]; status: Status | undefined
           {age > OLD_YTDLP_DAYS && ` Your yt-dlp is ${count(age, "day")} old.`} dlish tests a new version
           first and goes back to the old one if that fails.
         </p>
+        <TitleList items={items} />
+      </Notice>
+    </section>
+  );
+}
+
+/** Says why downloads for a library wait. They go on by themselves, so there is no button. */
+function LibraryAway({ hold }: { hold: Hold }) {
+  const { data: libraries = [] } = useLibraries();
+  const name = libraries.find((library) => library.id === hold.library_id)?.name ?? "a library";
+  return (
+    <section className="mt-7.5 md:mt-10">
+      <Notice
+        title={`${count(hold.count, "download")} for ${name} ${hold.count === 1 ? "is" : "are"} waiting`}
+      >
+        <p>
+          {hold.problem} Once that is put right, they go on by themselves. Other libraries are not held up.
+        </p>
+      </Notice>
+    </section>
+  );
+}
+
+function CookiesLink({ site, items }: { site: string; items: Item[] }) {
+  return (
+    <Link to="/cookies" search={{ site, retry: items[0]?.id }} className="btn btn-go">
+      Add cookies
+    </Link>
+  );
+}
+
+function SignIn({ site, items, held }: SiteTrouble) {
+  const retry = useSiteRetry(site);
+  return (
+    <section className="mt-7.5 md:mt-10">
+      <Notice
+        title={`${siteName(site)} wants you signed in`}
+        actions={
+          <>
+            <CookiesLink site={site} items={items} />
+            <button
+              type="button"
+              className="btn btn-text"
+              disabled={retry.isPending}
+              onClick={() => retry.mutate()}
+            >
+              Try again
+            </button>
+          </>
+        }
+      >
+        <p>
+          {items.length > 0 && `It refused ${count(items.length, "video")}. `}
+          {held > 0 &&
+            `${count(held, "more", "more")} of the same channel or playlist ${held === 1 ? "waits" : "wait"} until this is settled. `}
+          Add a cookies file and dlish goes on.
+        </p>
+        {items.length > 0 && <TitleList items={items} />}
+      </Notice>
+    </section>
+  );
+}
+
+function MembersOnly({ site, items }: { site: string; items: Item[] }) {
+  const retry = useRetryAll(items);
+  return (
+    <section className="mt-7.5 md:mt-10">
+      <Notice
+        title={`${count(items.length, "video")} from ${siteName(site)} are for paying members`}
+        actions={
+          <>
+            <CookiesLink site={site} items={items} />
+            <button
+              type="button"
+              className="btn btn-text"
+              disabled={retry.isPending}
+              onClick={() => retry.mutate()}
+            >
+              Try again
+            </button>
+          </>
+        }
+      >
+        <p>If you are a member, add a cookies file and dlish tries them again.</p>
         <TitleList items={items} />
       </Notice>
     </section>
@@ -223,16 +354,19 @@ function PauseButton({ isPaused }: { isPaused: boolean }) {
 function Queue({
   downloading,
   queued,
+  queuedCount,
   isPaused,
 }: {
   downloading: Item[];
   queued: Item[];
+  /** All that wait, of which `queued` is the start. */
+  queuedCount: number;
   isPaused: boolean;
 }) {
   // Pausing puts running downloads back in the queue. Those already begun stay in view.
   const begun = isPaused ? [...downloading, ...queued.filter((item) => item.job?.progress)] : downloading;
   const [lead, ...others] = begun;
-  const waiting = queued.length + downloading.length - begun.length;
+  const waiting = Math.max(queuedCount, queued.length) + downloading.length - begun.length;
   if (!lead && !waiting && !isPaused) return null;
   const queueLink = waiting > 0 && (
     <p>

@@ -10,6 +10,7 @@ someone changing the code. Keep it true: a change that moves a boundary edits th
 | `internal/model` | Shared types, no logic | nothing of ours |
 | `internal/ytdlp` | Build arguments, run yt-dlp, parse progress and info JSON, classify errors | `model` |
 | `internal/egress` | Loopback proxy that refuses private addresses | nothing of ours |
+| `internal/feed` | Read a YouTube channel's public feed, through the egress proxy | `model` |
 | `internal/updater` | Install, verify, test, switch and roll back yt-dlp versions | `ytdlp`, `model` |
 | `internal/routing` | Pure rule evaluation, with a reason for every rule | `model` |
 | `internal/filing` | Templates, safe names, sidecars, and moving files into place | `model` |
@@ -65,8 +66,14 @@ out, which is what makes taking over at once safe.
 - **Waiting is not failing.** A rate limit, a full disk, a disk that is not mounted and a stream that
   has not ended do not use up attempts. A rate limit pauses the site; a full disk pauses everything
   until 1 GB more is free or someone asks for a retry.
+- **A library whose disk is away holds up only itself.** Its jobs are not claimed until a check, once a
+  minute, finds it well again. No job is claimed before the first check after a start.
 - **Pause, stop and cancel** end yt-dlp but let filing finish, which takes moments. Cancelling a job
   whose filing failed takes back only what that job placed.
+- **A site that wants someone signed in** is asked three times, not once for each video. After three such
+  refusals in a row, with no success there in between, the show's other downloads from that site are held
+  (`show.login_site`, so a restart keeps it) until cookies are added or someone says try again. A pasted
+  link is never held.
 - **Cookies** are tried only after a site refused without them, because an account used by a
   downloader can be banned.
 - **Rolling yt-dlp back needs proof, not a count.** A site that changes breaks every version, and a
@@ -75,6 +82,42 @@ out, which is what makes taking over at once safe.
   votes from one site, with no success of the current version there in between, roll it back. Update
   checks run first, so a newer version always gets its chance.
 
+## How a whole show works
+
+A *show* is a channel or playlist someone added, once or as a subscription (`store/shows.go`,
+`queue/shows.go`, `queue/check.go`). `show_entry` holds everything its site ever listed, also what
+nobody wanted, because that is how a check knows what is new.
+
+- **Adding asks the site once.** All entries and jobs are stored in one transaction, from the listing
+  alone, so a restart leaves all of them or none. Each video's own page is read when its turn comes.
+  Only then are its date and true identity certain: one that is older than asked for, or that dlish
+  already has under another ID, is dropped before anything downloads.
+- **A video exists once.** The first show that lists it files it. Others only point to it. If two shows
+  want it from different dates on, the earlier date counts.
+- **A generic list's identity** is hashed with its address like a plain link's, as yt-dlp's ID for it is
+  only the last part of the address.
+- **A check only adds.** An empty listing, another list behind the same link or an error is written
+  down as a problem and changes nothing else. A shorter listing changes nothing. So nothing a site
+  answers can mark a video as removed, and no check touches a file. What a feed found counts even if the
+  listing after it fails.
+- **An empty first answer is not an empty list.** A subscription to new videos only that began with one
+  takes the first listing that has videos as already seen (`show.unlisted`).
+- **Old is not new.** A video that appears in a channel's listing for the first time but was published
+  before the subscription began is noted and left alone. YouTube's lists give only rough dates, such
+  as "2 months ago", so a doubtful one is decided by its own page.
+- **How often.** YouTube channels: their feed every hour, and the newest 50 of each tab every day or
+  when all 15 videos of the feed are new, and everything if the 50th of any tab was not seen before.
+  Everything else: the whole listing every 6 hours. Times vary
+  by a tenth. A check waits while its site has asked for calm or its library is not there. A time further ahead than the longest wait
+  was set by a wrong clock, and counts as now.
+- **Order.** Pasted links, then new videos from checks, then the rest of a show that was added.
+  Pasting the link of a video that waits with a show moves it to the front, however old it is.
+- **Members-only videos** of a subscription are counted there and are not raised one by one.
+- **Numbers** are `S{year}E{MMDD}{NN}`, in the order videos are filed. A playlist whose first filed
+  video has the site's own season and episode uses those. `series` keeps the choice for good, and a
+  taken or missing number gets the next free one of its season. Season 0 is specials, filed in
+  `Season 00`. An episode number without a season means nothing.
+
 ## How a video plays
 
 `GET /items/{id}/playback` lists up to three ways to play a video, cheapest first. The page asks its
@@ -82,7 +125,9 @@ own browser about each, starts with the first it accepts, and steps down by itse
 
 1. **The file itself,** with `Range`.
 2. **The same streams repackaged** as fragmented MP4 in an HLS playlist (`remux.go`). Nothing is
-   stored: the key frame index of the Matroska file gives the pieces, and each request copies one.
+   kept: the key frame index of the Matroska file gives the pieces, and each request copies one. It goes
+   through a nameless file under `/config/cache`, so that a viewer on a slow line does not hold one of the
+   four places for ffmpeg.
 3. **H.264 and AAC, up to 1080p** (`convert.go`), in pieces of 4 seconds under `/config/cache`.
 
 - **The playlist is complete from the start,** so the browser can seek anywhere. A seek to a piece that
@@ -95,6 +140,11 @@ own browser about each, starts with the first it accepts, and steps down by itse
 - **Stored files are hostile.** ffmpeg gets the open file, never a path: `filing.OpenFiled` opens it
   through `os.Root` and refuses anything but a regular file. The only protocol allowed is `fd` and
   the formats are limited, so a file cannot make ffmpeg open another one or an address.
+- **A lost connection is not a video that cannot play.** The page asks until dlish answers, for up to a
+  minute and a half, and then connects the same way at the same place. Only a way that fails while dlish
+  answers is given up. The page keeps the place itself: an element forgets it with every new source, and
+  Firefox takes a lost connection for the end of the video.
+- **Specials (season 0) are played last,** and never start by themselves after a regular episode.
 - **Subtitles are text.** They are parsed and written again with everything escaped; the page shows
   them as text and never as HTML.
 - **Playing never holds up filing.** Reading a video takes no lock. Saving how far one is waits at most

@@ -62,7 +62,7 @@ export function CardPicture({
 
 /** "Season 2026, episode 1201", for those who go by numbers. */
 export const episodeName = ({ season, episode }: WatchCard) =>
-  episode ? `Season ${season}, episode ${episode}` : "";
+  !episode ? "" : season ? `Season ${season}, episode ${episode}` : `Special ${episode}`;
 
 function detail(card: WatchCard): string {
   if (isShow(card)) {

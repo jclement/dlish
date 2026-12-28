@@ -1,6 +1,6 @@
 -- What has been watched, and how far. A row exists once a video was started or marked.
 CREATE TABLE watch (
-  item_id     INTEGER PRIMARY KEY REFERENCES item(id),
+  item_id     INTEGER PRIMARY KEY REFERENCES item(id) ON DELETE CASCADE,
   position_ms INTEGER NOT NULL,          -- where to go on; 0 means from the start
   watched_at  INTEGER,                   -- when it was last finished or marked as watched
   updated_at  INTEGER NOT NULL

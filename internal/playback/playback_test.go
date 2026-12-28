@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -94,7 +95,7 @@ func TestRemux(t *testing.T) {
 			if kind := source.Info.RemuxType(); !strings.HasPrefix(kind, `video/mp4; codecs="avc1.`) {
 				t.Errorf("the type is %s", kind)
 			}
-			remuxer := NewRemuxer(tools)
+			remuxer := NewRemuxer(tools, t.TempDir())
 			var header bytes.Buffer
 			if err := remuxer.Header(t.Context(), source, &header); err != nil {
 				t.Fatal(err)
@@ -126,7 +127,7 @@ func TestHeaderOfLargePieces(t *testing.T) {
 		"-vf", "noise=alls=90:allf=t", "-c:v", "libx264", "-qp", "0", "-c:a", "aac"))
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	remuxer := NewRemuxer(tools)
+	remuxer := NewRemuxer(tools, t.TempDir())
 	var piece bytes.Buffer
 	if err := remuxer.Piece(ctx, source, 0, &piece); err != nil || piece.Len() < 200_000 {
 		t.Fatalf("a piece of %d bytes, %v: too small to prove anything", piece.Len(), err)
@@ -135,6 +136,53 @@ func TestHeaderOfLargePieces(t *testing.T) {
 		if err := remuxer.Header(ctx, source, io.Discard); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// stalled is a viewer who stops reading until the test ends.
+type stalled struct {
+	begun chan<- struct{}
+	until <-chan struct{}
+}
+
+func (s stalled) Write(content []byte) (int, error) {
+	select {
+	case s.begun <- struct{}{}:
+	default:
+	}
+	<-s.until
+	return len(content), nil
+}
+
+func TestSlowViewersHoldNobodyUp(t *testing.T) {
+	t.Parallel()
+	tools := realTools(t)
+	source := openSource(t, tools, makeVideo(t, tools, "noise.mkv", "10",
+		"-vf", "noise=alls=90:allf=t", "-c:v", "libx264", "-qp", "0", "-c:a", "aac"))
+	remuxer := NewRemuxer(tools, t.TempDir())
+	begun, until := make(chan struct{}, remuxAtOnce), make(chan struct{})
+	var slow sync.WaitGroup
+	defer slow.Wait()
+	defer close(until)
+	for range remuxAtOnce {
+		file, err := os.Open(source.File.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		own := source
+		own.File = file
+		slow.Go(func() {
+			defer func() { _ = file.Close() }()
+			if err := remuxer.Piece(context.Background(), own, 0, stalled{begun, until}); err != nil {
+				t.Errorf("the slow viewer's piece: %v", err)
+			}
+		})
+		<-begun
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	if err := remuxer.Header(ctx, source, io.Discard); err != nil {
+		t.Errorf("another viewer, while %d read nothing: %v", remuxAtOnce, err)
 	}
 }
 
@@ -178,6 +226,47 @@ func TestConvert(t *testing.T) {
 	}
 	if _, err := converter.Piece(ctx, source, first, 8); !errors.Is(err, ErrNoPiece) {
 		t.Errorf("a piece past the end: %v", err)
+	}
+}
+
+// Music is cut only about once a second. Every piece that is listed must come, also the last, when one run
+// makes them all.
+func TestConvertMusicToItsEnd(t *testing.T) {
+	t.Parallel()
+	tools := realTools(t)
+	for _, seconds := range []string{"20.3", "24.4", "22.0", "3.0", "0.5"} {
+		t.Run(seconds, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "a.ogg")
+			if said, err := exec.Command(tools.FFmpeg, "-v", "error", "-f", "lavfi", "-i", "sine=duration="+seconds, "-c:a", "flac", path).CombinedOutput(); err != nil {
+				t.Fatalf("making music: %v: %s", err, said)
+			}
+			source := openSource(t, tools, path)
+			converter := newTestConverter(t, tools)
+			file, err := converter.Header(t.Context(), source, first, 0)
+			readAll(t, file, err)
+			converter.mu.Lock()
+			run := converter.running
+			converter.mu.Unlock()
+			if run != nil { // it may be done already
+				<-run.ended
+			}
+			for n := range strings.Count(source.Info.ConvertPlaylist(0), "#EXTINF") {
+				if converter.pieces[pieceID{source.Key, n}] == nil {
+					t.Errorf("piece %d of %v never came", n, source.Info.Duration)
+				}
+			}
+		})
+	}
+}
+
+func TestHeaderPastTheEnd(t *testing.T) {
+	t.Parallel()
+	tools := realTools(t)
+	source := openSource(t, tools, makeVideo(t, tools, "a.mkv", "10", h264...))
+	file, err := newTestConverter(t, tools).Header(t.Context(), source, first, 9_999_999)
+	if header := readAll(t, file, err); len(header) == 0 {
+		t.Error("the header is empty")
 	}
 }
 
@@ -315,6 +404,13 @@ func TestPlaylists(t *testing.T) {
 	got := info.ConvertPlaylist(9 * time.Second)
 	if strings.Count(got, "#EXTINF:4.000,") != 2 || !strings.Contains(got, "#EXTINF:2.000,\n2.m4s\n") || !strings.Contains(got, `URI="header.mp4?from=2"`) {
 		t.Error(got)
+	}
+	if !strings.Contains(got, "\n#EXT-X-START:TIME-OFFSET=9.000,PRECISE=YES\n") || strings.Contains(info.ConvertPlaylist(0), "#EXT-X-START") {
+		t.Errorf("a player without media sources starts elsewhere: %s", got)
+	}
+	info.Duration = 8300 * time.Millisecond
+	if got := info.ConvertPlaylist(0); !strings.Contains(got, "#EXTINF:4.300,\n1.m4s\n#EXT-X-ENDLIST") {
+		t.Errorf("a short rest is a piece of its own: %s", got)
 	}
 	for name, want := range map[string]int{"0.m4s": 0, "12.m4s": 12, "012.m4s": -1, "-1.m4s": -1, "+1.m4s": -1, "x.m4s": -1, "1": -1, "../1.m4s": -1} {
 		if n, ok := PieceNumber(name); ok != (want >= 0) || ok && n != want {

@@ -141,6 +141,7 @@ function JobState({ item, isPaused }: { item: Item; isPaused: boolean }) {
   return (
     <div className="grid gap-3">
       {job?.progress ? <ProgressLine item={item} isPaused={isPaused} /> : <b>In the queue</b>}
+      {job?.held && <p>{job.held} It goes on by itself once that is settled.</p>}
       <div>
         <button
           type="button"

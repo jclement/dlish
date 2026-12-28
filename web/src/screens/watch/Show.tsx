@@ -82,9 +82,12 @@ export function Description({ text }: { text: string }) {
 }
 
 function Episodes({ show }: { show: WatchShow }) {
-  const seasons = [...new Set(show.episodes.map(({ season = 0 }) => season))];
-  const current = show.episodes.find((episode) => episode.item_id === show.next_id)?.season;
-  const [chosen, choose] = useState(current ?? seasons[0]);
+  // Season 0 holds the specials. They come last, as when choosing what to play.
+  const seasons = [...new Set(show.episodes.map(({ season = 0 }) => season))].sort(
+    (a, b) => Number(!a) - Number(!b) || a - b,
+  );
+  const next = show.episodes.find((episode) => episode.item_id === show.next_id);
+  const [chosen, choose] = useState(next ? (next.season ?? 0) : seasons[0]);
   const season = seasons.includes(chosen ?? -1) ? chosen : seasons[0];
   const episodes = show.episodes.filter((episode) => (episode.season ?? 0) === season);
   const mark = useWatchedMark();
@@ -104,7 +107,7 @@ function Episodes({ show }: { show: WatchShow }) {
           >
             {seasons.map((number) => (
               <option key={number} value={number}>
-                Season {number}
+                {number ? `Season ${number}` : "Specials"}
               </option>
             ))}
           </select>

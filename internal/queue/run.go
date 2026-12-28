@@ -106,7 +106,12 @@ func (q *Queue) download(r *run, library model.Library) error {
 	if err := filing.CheckLibrary(library.Path); err != nil {
 		return err
 	}
-	if err := q.checkStreamEnded(r); err != nil {
+	runner, release := q.runnerFor(r)
+	defer release()
+	if err := q.Store.SetJobVersion(r.ctx, r.job, r.version); err != nil {
+		return err
+	}
+	if err := q.readDetails(r, runner); err != nil {
 		return err
 	}
 	profile, err := q.profile(r.ctx, r.job.ProfileID, library)
@@ -115,11 +120,6 @@ func (q *Queue) download(r *run, library model.Library) error {
 	}
 	dir, err := filing.PrepareStaging(library, r.job.ID, r.item.Media)
 	if err != nil {
-		return err
-	}
-	runner, release := q.runnerFor(r)
-	defer release()
-	if err := q.Store.SetJobVersion(r.ctx, r.job, r.version); err != nil {
 		return err
 	}
 	r.meter.begin(profile.AudioOnly)
@@ -165,35 +165,6 @@ func (q *Queue) profile(ctx context.Context, chosen int64, library model.Library
 		chosen = library.ProfileID
 	}
 	return q.Store.GetProfile(ctx, chosen)
-}
-
-// checkStreamEnded asks again about a stream that had not finished, because downloading one that is
-// running would record it from the middle, for ever.
-func (q *Queue) checkStreamEnded(r *run) error {
-	if !unfinished(r.item.Media.LiveStatus) && r.job.ErrorClass != model.ErrNotLiveYet {
-		return nil
-	}
-	probe, err := q.Probe(r.ctx, r.item.Media.URL)
-	if err != nil {
-		return err
-	}
-	if probe.Media == nil || probe.Media.ID != r.item.Media.ID {
-		return &ytdlp.Error{Class: model.ErrUnavailable, Message: "This link no longer leads to the stream."}
-	}
-	probe.Media.Extractor = r.item.Media.Extractor // the item's identity cannot change
-	r.item.Media = *probe.Media
-	if err := q.Store.UpdateItemMedia(r.ctx, r.item.ID, r.item.Media); err != nil {
-		return err
-	}
-	if unfinished(r.item.Media.LiveStatus) {
-		return &ytdlp.Error{Class: model.ErrNotLiveYet,
-			Message: "This stream has not ended yet. dlish downloads the replay when it has."}
-	}
-	return nil
-}
-
-func unfinished(status model.LiveStatus) bool {
-	return status == model.LiveUpcoming || status == model.LiveNow
 }
 
 // removeLeftovers deletes what an interrupted conversion left beside the result. Filing would
@@ -312,6 +283,11 @@ func (q *Queue) record(ctx context.Context, r *run, err error) {
 		q.succeeded(ctx, r)
 		return
 	}
+	if errors.Is(err, errLeftOut) {
+		slog.Info("left out a listed video", "title", r.item.Media.Title, "site", r.job.Site)
+		q.Changes.Reload()
+		return
+	}
 	switch cause := context.Cause(r.ctx); {
 	case errors.Is(cause, errCancelled):
 		q.discard(ctx, r.job)
@@ -335,6 +311,7 @@ func (q *Queue) record(ctx context.Context, r *run, err error) {
 
 func (q *Queue) succeeded(ctx context.Context, r *run) {
 	slog.Info("filed", "title", r.item.Media.Title, "site", r.job.Site)
+	delete(q.refusals, refuser{r.item.ShowID, r.job.Site})
 	if r.version == "" {
 		return // filing only
 	}
@@ -344,7 +321,7 @@ func (q *Queue) succeeded(ctx context.Context, r *run) {
 }
 
 func (q *Queue) fail(ctx context.Context, r *run, failure failed) {
-	verdict := q.schedule.decide(failure, r.job, r.item.Media, time.Now())
+	verdict := q.schedule.decide(failure, r.job, r.item, time.Now())
 	if failure.class == model.ErrExtractor {
 		_, release, hasPrevious := q.Versions.UsePrevious()
 		if hasPrevious {
@@ -373,7 +350,60 @@ func (q *Queue) fail(ctx context.Context, r *run, failure failed) {
 		slog.Error("recording a failed download", "error", err)
 		return
 	}
+	if failure.waitOnly {
+		q.noteTrouble(r.item.Route.LibraryID, failure.text)
+	}
+	if failure.class == model.ErrNeedsLogin {
+		q.countRefusal(ctx, r)
+	}
 	if verdict.freshen {
 		q.startUpdate() // when it ends, the jobs waiting for it are hurried
 	}
+}
+
+// ---- Sites that want a signed-in account ----
+
+// refuser is a site as one show meets it. Each show counts for itself: age-restricted videos in one
+// channel say nothing about another.
+type refuser struct {
+	showID int64
+	site   string
+}
+
+// countRefusal holds a show's other downloads once its site has refused several in a row. Asking on
+// would fail thousands of times, and may get this address blocked. A pasted link was asked for by
+// itself, so it does not count. The caller holds control.
+func (q *Queue) countRefusal(ctx context.Context, r *run) {
+	if r.item.ShowID == 0 || r.job.Priority == store.PriorityPasted {
+		return
+	}
+	by := refuser{r.item.ShowID, r.job.Site}
+	q.refusals[by]++
+	if q.refusals[by] < refusalsToHold {
+		return
+	}
+	if err := q.Store.HoldShow(ctx, r.item.ShowID, r.job.Site); err != nil {
+		slog.Error("holding a show", "error", err)
+		return
+	}
+	slog.Warn("the rest of a show waits until someone signs in", "show", r.item.ShowID, "site", r.job.Site)
+	q.Changes.Shows()
+}
+
+// release ends what countRefusal did for a job's show. The caller holds control.
+func (q *Queue) release(ctx context.Context, jobID int64) error {
+	job, err := q.Store.GetJob(ctx, jobID)
+	if err != nil {
+		return err
+	}
+	item, err := q.Store.GetItem(ctx, job.ItemID)
+	if err != nil {
+		return err
+	}
+	delete(q.refusals, refuser{item.ShowID, job.Site})
+	if item.ShowID == 0 {
+		return nil
+	}
+	q.Changes.Shows()
+	return q.Store.ReleaseShows(ctx, item.ShowID, job.Site)
 }

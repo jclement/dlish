@@ -59,6 +59,37 @@ async function sendClip(req: IncomingMessage, res: ServerResponse) {
   res.end(content.subarray(start, end + 1));
 }
 
+// ---- The clip in pieces ----
+
+/** The clip repackaged as MP4: a header, and a piece for each key frame, every four seconds. */
+const pieces = readFile(new URL("./clip.mp4", import.meta.url)).then((content) => {
+  const starts: number[] = [];
+  for (let at = 0; at < content.length; at += content.readUInt32BE(at))
+    if (content.toString("latin1", at + 4, at + 8) === "moof") starts.push(at);
+  return {
+    header: content.subarray(0, starts[0]),
+    list: starts.map((start, n) => content.subarray(start, starts[n + 1])),
+  };
+});
+const PIECE_SECONDS = 4;
+
+/** Sends what the real server does for a repackaged and for a converted video. Here they are the same. */
+async function sendPiece(name: string, res: ServerResponse) {
+  const { header, list } = await pieces;
+  if (name === "index.m3u8") {
+    const lines = list.map((_, n) => `#EXTINF:${PIECE_SECONDS}.000,\n${n}.m4s\n`);
+    res.writeHead(200, { "Content-Type": "application/vnd.apple.mpegurl" });
+    res.end(
+      `#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-TARGETDURATION:${PIECE_SECONDS}\n` +
+        `#EXT-X-MAP:URI="header.mp4"\n${lines.join("")}#EXT-X-ENDLIST\n`,
+    );
+    return;
+  }
+  const content = name === "header.mp4" ? header : list[Number.parseInt(name, 10)];
+  res.writeHead(content ? 200 : 404, { "Content-Type": "video/mp4" });
+  res.end(content);
+}
+
 const middleware =
   (policy?: string): Connect.NextHandleFunction =>
   async (req, res, next) => {
@@ -68,6 +99,8 @@ const middleware =
       return next();
     }
     if (/^\/api\/v1\/items\/\d+\/file$/.test(req.url)) return sendClip(req, res);
+    const [, piece] = /^\/api\/v1\/items\/\d+\/(?:remux|convert\/\w+)\/([\w.]+)/.exec(req.url) ?? [];
+    if (piece) return sendPiece(piece, res);
     const world = worldFor(req);
     if (req.url === "/api/v1/events") return streamEvents(world, req, res);
     const hasBody = req.method !== "GET" && req.method !== "HEAD";

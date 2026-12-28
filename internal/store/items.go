@@ -39,23 +39,30 @@ type Item struct {
 	// SeriesKey, Season and Episode are zero until AllocateEpisodes, and then never change.
 	SeriesKey       string
 	Season, Episode int
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	ShowID          int64 // the show that files it; zero for a single link
+	// Detailed is false while only a listing described the video. Media then holds little but a title.
+	Detailed bool
+	// NotBefore leaves the video out if it turns out to be older. Usually zero.
+	NotBefore time.Time
+	CreatedAt time.Time
+	UpdatedAt time.Time
 }
 
-const itemColumns = `id, media_json, state, library_id, rule_id, route_reason, series_key, season, episode, created_at, updated_at`
+const itemColumns = `id, media_json, state, library_id, rule_id, route_reason, series_key, season, episode, show_id, detailed,
+	not_before, created_at, updated_at`
 
 func scanItem(row scanner) (Item, error) {
 	var item Item
 	var media string
-	var library, rule, season, episode, created, updated sql.NullInt64
+	var library, rule, season, episode, show, notBefore, created, updated sql.NullInt64
 	var series sql.NullString
 	if err := row.Scan(&item.ID, &media, &item.State, &library, &rule, &item.Route.Reason, &series, &season, &episode,
-		&created, &updated); err != nil {
+		&show, &item.Detailed, &notBefore, &created, &updated); err != nil {
 		return item, translate(err)
 	}
 	item.Route.LibraryID, item.Route.RuleID = library.Int64, rule.Int64
 	item.SeriesKey, item.Season, item.Episode = series.String, int(season.Int64), int(episode.Int64)
+	item.ShowID, item.NotBefore = show.Int64, fromMillis(notBefore)
 	item.CreatedAt, item.UpdatedAt = fromMillis(created), fromMillis(updated)
 	return item, json.Unmarshal([]byte(media), &item.Media)
 }
@@ -125,11 +132,12 @@ type ItemQuery struct {
 	Search    string // part of a title or channel, or a whole video ID
 	States    []model.ItemState
 	LibraryID int64
+	ShowID    int64 // listed by this show, whoever files them
 	BeforeID  int64 // for the next page: the last ID of this one
 	Offset    int   // or how many to pass over
 	Limit     int   // zero means 100
 	// LastChanged orders by when an item last changed, such as when its video arrived, instead of
-	// by when it was added.
+	// by when it was added. Items added together stay in the order they were given.
 	LastChanged bool
 }
 
@@ -149,6 +157,9 @@ func (query ItemQuery) where() (string, []any) {
 	if query.LibraryID != 0 {
 		where, args = append(where, "library_id = ?"), append(args, query.LibraryID)
 	}
+	if query.ShowID != 0 {
+		where, args = append(where, "id IN (SELECT item_id FROM show_entry WHERE show_id = ?)"), append(args, query.ShowID)
+	}
 	if query.BeforeID != 0 {
 		where, args = append(where, "id < ?"), append(args, query.BeforeID)
 	}
@@ -162,7 +173,7 @@ func (s *Store) ListItems(ctx context.Context, query ItemQuery) ([]Item, error) 
 	where, args := query.where()
 	order := "id DESC"
 	if query.LastChanged {
-		order = "updated_at DESC, id DESC"
+		order = "updated_at DESC, id"
 	}
 	rows, err := s.db.QueryContext(ctx, "SELECT "+itemColumns+" FROM item WHERE "+where+
 		" ORDER BY "+order+" LIMIT ? OFFSET ?", append(args, cmp.Or(query.Limit, defaultPageSize), query.Offset)...)
@@ -185,12 +196,15 @@ func (s *Store) CountItems(ctx context.Context, query ItemQuery) (int, error) {
 
 func placeholders(count int) string { return strings.TrimSuffix(strings.Repeat("?,", count), ",") }
 
-// UpdateItemMedia saves what a later probe learned. The video's identity cannot change.
+// UpdateItemMedia saves what the video's own page says. A listing may have known the video by another
+// identity, so the first time this may change it, and returns ErrDuplicate if that is another item's.
+// Afterwards the identity is fixed.
 func (s *Store) UpdateItemMedia(ctx context.Context, id int64, media model.Media) error {
 	encoded, err := toJSON(media)
 	if err == nil {
-		err = execOne(ctx, s.db, `UPDATE item SET title = ?, channel = ?, published_at = ?, live_status = ?, media_json = ?, updated_at = ?
-			WHERE id = ? AND extractor = ? AND video_id = ?`, media.Title, media.Channel, millis(media.PublishedAt), media.LiveStatus,
+		err = execOne(ctx, s.db, `UPDATE item SET extractor = ?, video_id = ?, title = ?, channel = ?, published_at = ?, live_status = ?,
+			media_json = ?, detailed = 1, updated_at = ? WHERE id = ? AND (detailed = 0 OR extractor = ? AND video_id = ?)`,
+			media.Extractor, media.ID, media.Title, media.Channel, millis(media.PublishedAt), media.LiveStatus,
 			encoded, s.now().UnixMilli(), id, media.Extractor, media.ID)
 	}
 	if err != nil {
@@ -203,7 +217,7 @@ func (s *Store) UpdateItemMedia(ctx context.Context, id int64, media model.Media
 // person asked: it is the one way back from deleted, ignored or missing.
 func (s *Store) WantItem(ctx context.Context, id int64, route Route) error {
 	err := s.changeItem(ctx, id, func(tx *sql.Tx, _ Item) error {
-		return execOne(ctx, tx, `UPDATE item SET state = 'wanted', library_id = ?, rule_id = ?, route_reason = ?, updated_at = ? WHERE id = ?`,
+		return execOne(ctx, tx, `UPDATE item SET state = 'wanted', library_id = ?, rule_id = ?, route_reason = ?, not_before = NULL, updated_at = ? WHERE id = ?`,
 			nullID(route.LibraryID), nullID(route.RuleID), route.Reason, s.now().UnixMilli(), id)
 	})
 	if err != nil {
@@ -270,11 +284,20 @@ const (
 	firstOverflow = 124001
 )
 
+// Numberings of a series.
+const (
+	numberedByDate = "date" // S{year}E{MMDD}{NN}
+	numberedBySite = "site"
+)
+
 // AllocateEpisodes gives items their permanent numbers in a series, S{year}E{MMDD}{NN}, and
 // returns them in the order of ids. An item that has a number keeps it, even one from another
 // series. New ones are numbered by publication time, and by their order in ids when that is equal.
 // An item with no publication date uses the date it was added.
-func (s *Store) AllocateEpisodes(ctx context.Context, seriesKey string, ids []int64) ([]Item, error) {
+//
+// With siteNumbers, a series whose first episode has a season and episode number from its site uses
+// those from then on.
+func (s *Store) AllocateEpisodes(ctx context.Context, seriesKey string, siteNumbers bool, ids []int64) ([]Item, error) {
 	if seriesKey == "" {
 		return nil, errors.New("allocating episodes: a series needs a key")
 	}
@@ -293,7 +316,15 @@ func (s *Store) AllocateEpisodes(ctx context.Context, seriesKey string, ids []in
 			if items[i].Episode != 0 {
 				continue
 			}
-			season, episode, err := nextEpisode(ctx, tx, seriesKey, items[i].episodeDate())
+			numbering, err := numberingOf(ctx, tx, seriesKey, siteNumbers, items[i].Media)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, "INSERT INTO series (series_key, numbering) VALUES (?, ?) ON CONFLICT DO NOTHING",
+				seriesKey, numbering); err != nil {
+				return err
+			}
+			season, episode, err := nextNumber(ctx, tx, seriesKey, numbering, items[i].Media, items[i].episodeDate())
 			if err != nil {
 				return err
 			}
@@ -311,9 +342,13 @@ func (s *Store) AllocateEpisodes(ctx context.Context, seriesKey string, ids []in
 	return items, nil
 }
 
-// PreviewEpisode returns the number a video published on date would get now, without taking it.
-func (s *Store) PreviewEpisode(ctx context.Context, seriesKey string, date time.Time) (season, episode int, err error) {
-	season, episode, err = nextEpisode(ctx, s.db, seriesKey, date)
+// PreviewEpisode returns the number a video would get now, without taking it. date is when it was
+// published or, if the site does not say, added.
+func (s *Store) PreviewEpisode(ctx context.Context, seriesKey string, siteNumbers bool, media model.Media, date time.Time) (season, episode int, err error) {
+	numbering, err := numberingOf(ctx, s.db, seriesKey, siteNumbers, media)
+	if err == nil {
+		season, episode, err = nextNumber(ctx, s.db, seriesKey, numbering, media, date)
+	}
 	if err != nil {
 		return 0, 0, fmt.Errorf("previewing episode number: %w", err)
 	}
@@ -325,6 +360,46 @@ func (i Item) episodeDate() time.Time {
 		return i.CreatedAt
 	}
 	return i.Media.PublishedAt.UTC()
+}
+
+// numberingOf returns how a series is numbered, or would be if media were its first episode.
+func numberingOf(ctx context.Context, q querier, seriesKey string, siteNumbers bool, media model.Media) (string, error) {
+	var numbering string
+	err := q.QueryRowContext(ctx, "SELECT numbering FROM series WHERE series_key = ?", seriesKey).Scan(&numbering)
+	if !errors.Is(err, sql.ErrNoRows) {
+		return numbering, err
+	}
+	if siteNumbers && (media.Season > 0 || media.IsSpecial) && media.Episode > 0 {
+		return numberedBySite, nil
+	}
+	return numberedByDate, nil
+}
+
+func nextNumber(ctx context.Context, q querier, seriesKey, numbering string, media model.Media, date time.Time) (season, episode int, err error) {
+	if numbering == numberedBySite {
+		return nextSiteEpisode(ctx, q, seriesKey, media)
+	}
+	return nextEpisode(ctx, q, seriesKey, date)
+}
+
+// nextSiteEpisode returns the site's number if it names a season too and the number is free. Otherwise
+// it continues the season, which is the series' latest when the site names none. Specials are season 0.
+func nextSiteEpisode(ctx context.Context, q querier, seriesKey string, media model.Media) (season, episode int, err error) {
+	wanted := media.Episode
+	if season = media.Season; season == 0 && !media.IsSpecial {
+		wanted = 0
+		if err := q.QueryRowContext(ctx, "SELECT MAX(COALESCE(MAX(season), 1), 1) FROM item WHERE series_key = ?", seriesKey).Scan(&season); err != nil {
+			return 0, 0, err
+		}
+	}
+	var taken bool
+	var last int
+	err = q.QueryRowContext(ctx, "SELECT COALESCE(MAX(episode = ?), 0), COALESCE(MAX(episode), 0) FROM item WHERE series_key = ? AND season = ?",
+		wanted, seriesKey, season).Scan(&taken, &last)
+	if wanted > 0 && !taken {
+		return season, wanted, err
+	}
+	return season, last + 1, err
 }
 
 // nextEpisode is safe because its callers hold the write lock, and the unique index on item backs

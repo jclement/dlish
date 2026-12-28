@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jclement/dlish/internal/queue"
 	"github.com/jclement/dlish/internal/store"
 )
 
@@ -108,27 +109,27 @@ func (s *Server) feedEvents(ctx context.Context) {
 			return
 		case <-time.After(eventsGather):
 		}
-		items, status := s.Queue.Changes.Take()
+		changed := s.Queue.Changes.Take()
 		if s.hub.isEmpty() {
 			continue
 		}
-		if len(items) > eventsAtOnce {
+		if changed.Reload || len(changed.Items) > eventsAtOnce {
 			s.hub.send(Event{Type: "resync"})
 			continue
 		}
-		if err := s.sendChanges(ctx, items, status); err != nil && ctx.Err() == nil {
+		if err := s.sendChanges(ctx, changed); err != nil && ctx.Err() == nil {
 			slog.Error("reading what changed", "error", err)
 			s.hub.send(Event{Type: "resync"})
 		}
 	}
 }
 
-func (s *Server) sendChanges(ctx context.Context, items []int64, status bool) error {
+func (s *Server) sendChanges(ctx context.Context, changed queue.Changed) error {
 	view, err := s.newView(ctx)
 	if err != nil {
 		return err
 	}
-	for _, id := range items {
+	for _, id := range changed.Items {
 		item, err := s.Store.GetItem(ctx, id)
 		if errors.Is(err, store.ErrNotFound) {
 			continue
@@ -142,7 +143,10 @@ func (s *Server) sendChanges(ctx context.Context, items []int64, status bool) er
 		}
 		s.hub.send(Event{Type: "item", Item: &shown})
 	}
-	if status {
+	if changed.Shows {
+		s.hub.send(Event{Type: "subscriptions"})
+	}
+	if changed.Status {
 		current, err := s.status(ctx)
 		if err != nil {
 			return err

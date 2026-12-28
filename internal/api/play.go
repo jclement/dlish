@@ -56,7 +56,7 @@ func newPlayer(tools playback.Tools, cache string) (*player, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &player{probes: &playback.Prober{Tools: tools}, remuxer: playback.NewRemuxer(tools), converter: converter}, nil
+	return &player{probes: &playback.Prober{Tools: tools}, remuxer: playback.NewRemuxer(tools, cache), converter: converter}, nil
 }
 
 // ---- Opening ----

@@ -6,8 +6,8 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -157,22 +157,26 @@ func (s *Store) ListNewest(ctx context.Context, limit int) ([]Card, error) {
 
 // ---- Shows ----
 
-// Show is a series in a library, with the episodes on disk in order.
-type Show struct {
+// specialSeason holds what is outside a show's own order.
+const specialSeason = 0
+
+// FiledShow is a series in a library, with the episodes on disk in order.
+type FiledShow struct {
 	LibraryID int64
 	SeriesKey string
 	Folder    string
 	Title     string
 	Episodes  []Card
 	// NextID is the episode to play next: the one begun last, else the first unwatched one after the last
-	// watched, else the first unwatched, else the first.
+	// watched, else the first unwatched, else the first. Specials (season 0) come only when no regular
+	// episode is left.
 	NextID int64
 }
 
-// GetShow returns a show. It is ErrNotFound if no episode is on disk.
-func (s *Store) GetShow(ctx context.Context, libraryID int64, seriesKey string) (Show, error) {
-	show := Show{LibraryID: libraryID, SeriesKey: seriesKey}
-	fail := func(err error) (Show, error) {
+// GetFiledShow returns a show. It is ErrNotFound if no episode is on disk.
+func (s *Store) GetFiledShow(ctx context.Context, libraryID int64, seriesKey string) (FiledShow, error) {
+	show := FiledShow{LibraryID: libraryID, SeriesKey: seriesKey}
+	fail := func(err error) (FiledShow, error) {
 		return show, fmt.Errorf("reading show %s: %w", seriesKey, translate(err))
 	}
 	if err := s.db.QueryRowContext(ctx, "SELECT folder FROM show_folder WHERE library_id = ? AND series_key = ?",
@@ -194,31 +198,80 @@ func (s *Store) GetShow(ctx context.Context, libraryID int64, seriesKey string) 
 	return show, nil
 }
 
-func (s *Store) nextUp(ctx context.Context, show Show) (int64, error) {
-	var last sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `SELECT w.item_id FROM watch w JOIN item i ON i.id = w.item_id
+// ShowPlace is where GetFiledShow finds a show.
+type ShowPlace struct {
+	LibraryID int64
+	SeriesKey string
+}
+
+// ShowPlaces returns the filed show of every subscription that has one, by the subscription's ID. After
+// a change of library that is the one with the newest video. Videos that another subscription filed do
+// not count, since they are episodes of that one. A pasted video joined its channel, not a playlist.
+func (s *Store) ShowPlaces(ctx context.Context) (map[int64]ShowPlace, error) {
+	// With one MAX, SQLite takes the other columns from the row that has it.
+	rows, err := s.db.QueryContext(ctx, `SELECT e.show_id, i.library_id, i.series_key, MAX(i.updated_at)
+		FROM show_entry e JOIN show ON show.id = e.show_id AND show.subscribed = 1 JOIN item i ON i.id = e.item_id
+		JOIN show_folder f ON f.library_id = i.library_id AND f.series_key = i.series_key
+		WHERE i.state = 'have' AND (i.show_id = e.show_id OR i.show_id IS NULL AND show.source = 'channel')
+		GROUP BY e.show_id`)
+	places := map[int64]ShowPlace{}
+	_, err = collect(rows, err, func(row scanner) (id int64, err error) {
+		var place ShowPlace
+		var newest int64
+		err = row.Scan(&id, &place.LibraryID, &place.SeriesKey, &newest)
+		places[id] = place
+		return id, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("looking for the shows of subscriptions: %w", err)
+	}
+	return places, nil
+}
+
+func (s *Store) nextUp(ctx context.Context, show FiledShow) (int64, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT w.item_id FROM watch w JOIN item i ON i.id = w.item_id
 		WHERE i.library_id = ? AND i.series_key = ? AND i.state = 'have' AND (w.position_ms > 0 OR w.watched_at IS NOT NULL)
-		ORDER BY w.updated_at DESC, i.season DESC, i.episode DESC LIMIT 1`, show.LibraryID, show.SeriesKey).Scan(&last)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		ORDER BY w.updated_at DESC, i.season DESC, i.episode DESC`, show.LibraryID, show.SeriesKey)
+	seen, err := collect(rows, err, func(row scanner) (id int64, err error) {
+		err = row.Scan(&id)
+		return id, err
+	})
+	if err != nil {
 		return 0, err
 	}
-	first, isPast := int64(0), !last.Valid
+	var regular, specials []Card
 	for _, episode := range show.Episodes {
-		if episode.ItemID == last.Int64 {
-			if episode.Position > 0 {
-				return episode.ItemID, nil
-			}
-			isPast = true
-		}
-		if episode.Watched {
-			continue
-		}
-		if isPast {
+		if len(seen) > 0 && episode.ItemID == seen[0] && episode.Position > 0 {
 			return episode.ItemID, nil
 		}
-		first = cmp.Or(first, episode.ItemID)
+		if episode.Season == specialSeason {
+			specials = append(specials, episode)
+		} else {
+			regular = append(regular, episode)
+		}
 	}
-	return cmp.Or(first, show.Episodes[0].ItemID), nil
+	return cmp.Or(firstLeft(regular, seen), firstLeft(specials, seen), append(regular, specials...)[0].ItemID), nil
+}
+
+// firstLeft picks what to play from episodes in order: the one of them that was seen last if it is not
+// finished, else the first unwatched one after it, else the first unwatched. It is 0 if all are watched.
+// seen lists what was begun or watched, the latest first.
+func firstLeft(episodes []Card, seen []int64) int64 {
+	last := -1
+	for _, id := range seen {
+		if last = slices.IndexFunc(episodes, func(episode Card) bool { return episode.ItemID == id }); last >= 0 {
+			break
+		}
+	}
+	if last >= 0 && episodes[last].Position > 0 {
+		return episodes[last].ItemID
+	}
+	for _, episode := range slices.Concat(episodes[last+1:], episodes[:last+1]) {
+		if !episode.Watched {
+			return episode.ItemID
+		}
+	}
+	return 0
 }
 
 // ---- One video ----
@@ -229,7 +282,7 @@ type Playable struct {
 	Card     Card
 	Files    []File
 	ShowName string // empty for a single video
-	// Next is the episode after this one, if there is one on disk.
+	// Next is the episode after this one, if there is one on disk. A special leads only to other specials.
 	Next *Card
 }
 
@@ -260,7 +313,7 @@ func (s *Store) GetPlayable(ctx context.Context, id int64) (Playable, error) {
 		return fail(translate(err))
 	}
 	found.ShowName = showTitle(found.Card.SeriesKey, folder, found.Card.Channel)
-	next, err := s.videoCards(ctx, `WHERE library_id = ?1 AND series_key = ?2 AND (season, episode) > (?3, ?4)
+	next, err := s.videoCards(ctx, `WHERE library_id = ?1 AND series_key = ?2 AND (season, episode) > (?3, ?4) AND (season = 0) = (?3 = 0)
 		ORDER BY season, episode LIMIT 1`, found.Card.LibraryID, found.Card.SeriesKey, found.Card.Season, found.Card.Episode)
 	if err != nil {
 		return fail(err)
@@ -297,12 +350,9 @@ func (s *Store) SaveProgress(ctx context.Context, id int64, position, duration t
 	} else if position < barelyStarted {
 		position = 0
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO watch (item_id, position_ms, watched_at, updated_at) VALUES (?, ?, ?, ?)
-		ON CONFLICT (item_id) DO UPDATE SET position_ms = excluded.position_ms,
-			watched_at = COALESCE(excluded.watched_at, watched_at), updated_at = excluded.updated_at`,
-		id, position.Milliseconds(), finished, now)
-	if err != nil {
-		return false, fmt.Errorf("noting how far video %d was watched: %w", id, notFoundIfForeign(err))
+	if err := putWatch(ctx, s.db, `position_ms = excluded.position_ms, watched_at = COALESCE(excluded.watched_at, watched_at)`,
+		id, position, finished, now); err != nil {
+		return false, fmt.Errorf("noting how far video %d was watched: %w", id, err)
 	}
 	return finished != nil, nil
 }
@@ -316,10 +366,8 @@ func (s *Store) SetWatched(ctx context.Context, ids []int64, watched bool) error
 	}
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		for _, id := range ids {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO watch (item_id, position_ms, watched_at, updated_at) VALUES (?, 0, ?, ?)
-				ON CONFLICT (item_id) DO UPDATE SET position_ms = 0, watched_at = excluded.watched_at, updated_at = excluded.updated_at`,
-				id, at, now); err != nil {
-				return notFoundIfForeign(err)
+			if err := putWatch(ctx, tx, `position_ms = 0, watched_at = excluded.watched_at`, id, 0, at, now); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -330,10 +378,18 @@ func (s *Store) SetWatched(ctx context.Context, ids []int64, watched bool) error
 	return nil
 }
 
-// notFoundIfForeign reads a broken reference to an item as what it is: there is no such item.
-func notFoundIfForeign(err error) error {
-	if err = translate(err); errors.Is(err, ErrInUse) {
-		return ErrNotFound
+// putWatch writes a video's row, or changes the one it has as update says. Only a video that is on disk can
+// be watched: any other is ErrNotFound.
+func putWatch(ctx context.Context, q querier, update string, id int64, position time.Duration, watchedAt any, now int64) error {
+	done, err := q.ExecContext(ctx, `INSERT INTO watch (item_id, position_ms, watched_at, updated_at)
+		SELECT id, ?, ?, ? FROM item WHERE id = ? AND state = 'have'
+		ON CONFLICT (item_id) DO UPDATE SET updated_at = excluded.updated_at, `+update,
+		position.Milliseconds(), watchedAt, now, id)
+	if err != nil {
+		return translate(err)
 	}
-	return err
+	if changed, err := done.RowsAffected(); err != nil || changed == 0 {
+		return cmp.Or(err, ErrNotFound)
+	}
+	return nil
 }

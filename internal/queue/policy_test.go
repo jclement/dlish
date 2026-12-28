@@ -15,6 +15,7 @@ func TestDecide(t *testing.T) {
 		failure failed
 		job     store.Job
 		media   model.Media
+		show    int64
 		wait    time.Duration // zero: a person must decide
 		keep    bool
 		site    bool
@@ -29,6 +30,8 @@ func TestDecide(t *testing.T) {
 		"needs login":              {failure: failed{class: model.ErrNeedsLogin}},
 		"members only":             {failure: failed{class: model.ErrMembersOnly}},
 		"unavailable":              {failure: failed{class: model.ErrUnavailable}},
+		"unavailable, of a show":   {failure: failed{class: model.ErrUnavailable}, show: 1, job: store.Job{Attempt: 1}, wait: 7 * 24 * time.Hour},
+		"unavailable, twice":       {failure: failed{class: model.ErrUnavailable}, show: 1, job: store.Job{Attempt: 2}},
 		"unsupported":              {failure: failed{class: model.ErrUnsupported}},
 		"blocked":                  {failure: failed{class: model.ErrBlocked}},
 		"not live, no start":       {failure: failed{class: model.ErrNotLiveYet}, wait: 15 * time.Minute, keep: true},
@@ -44,7 +47,7 @@ func TestDecide(t *testing.T) {
 		"gave up":                  {failure: failed{class: model.ErrUnknown, final: true}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			got := defaultSchedule.decide(test.failure, test.job, test.media, now)
+			got := defaultSchedule.decide(test.failure, test.job, store.Item{Media: test.media, ShowID: test.show}, now)
 			wait := time.Duration(0)
 			if !got.RunAfter.IsZero() {
 				wait = got.RunAfter.Sub(now)

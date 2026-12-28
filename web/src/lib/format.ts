@@ -65,6 +65,15 @@ export function timeOfDay(iso: string, now = new Date()): string {
   return `${time} on ${date.toLocaleDateString("en-GB", { day: "numeric", month: "long" })}`;
 }
 
+/** "just now", "20 minutes ago", "3 hours ago" or "2 days ago". */
+export function ago(iso: string, now = new Date()): string {
+  const minutes = Math.floor((now.getTime() - new Date(iso).getTime()) / 60_000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${count(minutes, "minute")} ago`;
+  if (minutes < 48 * 60) return `${count(Math.floor(minutes / 60), "hour")} ago`;
+  return `${count(Math.floor(minutes / 1440), "day")} ago`;
+}
+
 /** Days since a yt-dlp version was made. Versions are dates: 2026.12.12, or with a time after it. */
 export function versionAge(version: string, now = new Date()): number | undefined {
   const [year, month, day] = version.split(".").map(Number);

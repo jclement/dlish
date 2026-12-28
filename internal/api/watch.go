@@ -135,12 +135,12 @@ func (s *Server) getShow(_ http.ResponseWriter, r *http.Request) (any, error) {
 	return shown, nil
 }
 
-func (s *Server) showAsked(r *http.Request) (store.Show, error) {
+func (s *Server) showAsked(r *http.Request) (store.FiledShow, error) {
 	library, err := libraryNumber(r.URL.Query())
 	if err != nil {
-		return store.Show{}, err
+		return store.FiledShow{}, err
 	}
-	return s.Store.GetShow(r.Context(), library, r.URL.Query().Get("key"))
+	return s.Store.GetFiledShow(r.Context(), library, r.URL.Query().Get("key"))
 }
 
 func showPlot(library model.Library, folder string) string {
@@ -183,7 +183,7 @@ func (s *Server) getArtwork(w http.ResponseWriter, r *http.Request) {
 	writePicture(w, r, content, err)
 }
 
-func (s *Server) artwork(r *http.Request, show store.Show, kind string) ([]byte, error) {
+func (s *Server) artwork(r *http.Request, show store.FiledShow, kind string) ([]byte, error) {
 	library, err := s.Store.GetLibrary(r.Context(), show.LibraryID)
 	if err != nil {
 		return nil, err

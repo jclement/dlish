@@ -123,7 +123,7 @@ func (w *world) open(dir string) {
 	w.queue, err = New(w.t.Context(), Config{Store: db, Versions: w.versions, Runner: ytdlp.Runner{ProxyURL: testProxy},
 		Gap: func() time.Duration { return time.Millisecond }})
 	w.must(err)
-	w.queue.schedule.poll = 20 * time.Millisecond
+	w.queue.schedule.poll, w.queue.schedule.health = 20*time.Millisecond, 100*time.Millisecond
 	w.queue.updates.checked = time.Now() // no update unless a test wants one
 }
 
@@ -557,19 +557,59 @@ func testStreamFoundLate(t *testing.T, ending string) {
 	}
 }
 
+// untilHealthy waits until the libraries were looked at.
+func (w *world) untilHealthy() {
+	w.t.Helper()
+	w.until("the library to be known", func() bool { _, isKnown := w.queue.Health()[w.library.ID]; return isKnown })
+}
+
+// A disk that is away keeps only its own downloads waiting, and those go on by themselves.
+func TestLibraryAwayHoldsUpNoOther(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	other := model.Library{Name: "Other", Path: filepath.Join(w.dir, "other"), Layout: model.LayoutPlain, ProfileID: w.library.ProfileID}
+	w.must(filing.InitLibrary(other.Path))
+	other, err := w.store.CreateLibrary(t.Context(), other)
+	w.must(err)
+	first, second := w.add(w.fake.Video("example.test", "one", nil)), w.add(w.fake.Video("example.test", "two", nil))
+	w.must(os.Remove(filepath.Join(w.library.Path, filing.MarkerName)))
+	probe, err := w.queue.Probe(t.Context(), w.fake.Video("example.test", "three", nil))
+	w.must(err)
+	third, err := w.queue.Add(t.Context(), *probe.Media, store.Route{LibraryID: other.ID, Reason: "test"}, 0, false)
+	w.must(err)
+	w.start()
+	w.untilJob(third, model.JobDone)
+	for _, item := range []store.Item{first, second} {
+		if job := w.job(item); job.State != model.JobQueued || job.ErrorClass != "" {
+			t.Errorf("a job for the library that is away: %+v", job)
+		}
+	}
+	w.must(filing.InitLibrary(w.library.Path))
+	w.untilJob(first, model.JobDone)
+	w.untilJob(second, model.JobDone)
+}
+
 func TestLibraryNotMounted(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
-	w.queue.schedule.notMounted = 50 * time.Millisecond
+	w.queue.schedule.notMounted, w.queue.schedule.health = 50*time.Millisecond, time.Hour
 	marker := filepath.Join(w.library.Path, filing.MarkerName)
-	w.must(os.Remove(marker))
 	w.start()
+	w.untilHealthy()
+	w.must(os.Remove(marker)) // so a download is the first to notice
 	item := w.add(w.fake.Video("example.test", "one", nil))
 	w.until("a failure", func() bool { return strings.Contains(w.job(item).ErrorText, "mounted") })
 	if tree := w.tree(); len(tree) != 0 || w.fake.Count("download") != 0 {
 		t.Errorf("dlish touched a library that is not mounted: %q", tree)
 	}
+	next := w.add(w.fake.Video("example.test", "two", nil))
+	time.Sleep(100 * time.Millisecond)
+	if job := w.job(next); job.State != model.JobQueued {
+		t.Errorf("another download tried the same library: %+v", job)
+	}
 	w.must(filing.InitLibrary(w.library.Path))
+	w.queue.CheckLibraries(t.Context(), false)
+	w.untilJob(next, model.JobDone)
 	if job := w.untilJob(item, model.JobDone); job.Attempt != 0 {
 		t.Errorf("waiting counted as %d attempts", job.Attempt)
 	}
@@ -586,7 +626,7 @@ func TestCookiesAreUsedOnlyWhenNeeded(t *testing.T) {
 	item := w.add(link)
 	w.untilJob(item, model.JobNeedsUser)
 	w.must(w.store.SaveCookie(t.Context(), "example.test", jar))
-	w.must(w.queue.RetrySignIn(t.Context(), "example.test"))
+	w.must(w.queue.RetrySignIn(t.Context(), "example.test", true))
 	w.untilJob(item, model.JobDone)
 	stored, err := w.store.ListCookies(t.Context())
 	if err != nil || stored[0].LastOKAt.IsZero() {
