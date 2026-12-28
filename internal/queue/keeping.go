@@ -1,4 +1,5 @@
-// Deleting videos: one that a person chose, and those a subscription no longer keeps.
+// Deleting videos: one that a person chose, and those a subscription no longer keeps. Many at once, and whole
+// shows, are in deleting.go.
 //
 // The database says first that a video is deleted, and its files go after. Whatever interrupts that, a
 // later round finishes it. Only files dlish wrote and nobody changed are ever removed: filing.Remove.
@@ -161,15 +162,19 @@ func (q *Queue) examine(ctx context.Context, files []store.File) ([]filing.Fate,
 		if problem := q.checkLibrary(library, false).Problem; problem != "" {
 			return nil, &Refusal{Known: true, Text: problem + " Nothing was deleted."}
 		}
+		var places []int // in files, of those in this library
+		var filed []filing.File
 		for i, file := range files {
-			if file.LibraryID != id {
-				continue
+			if file.LibraryID == id {
+				places, filed = append(places, i), append(filed, asFiled(file))
 			}
-			found, err := filing.Examine(library, []filing.File{asFiled(file)})
-			if err != nil {
-				return nil, &Refusal{Known: true, Text: Sentence(err) + " Nothing was deleted."}
-			}
-			fates[i] = found[0]
+		}
+		found, err := filing.Examine(library, filed)
+		if err != nil {
+			return nil, &Refusal{Known: true, Text: Sentence(err) + " Nothing was deleted."}
+		}
+		for i, at := range places {
+			fates[at] = found[i]
 		}
 	}
 	return fates, nil
@@ -260,6 +265,7 @@ func (q *Queue) tidy(ctx context.Context, useDays bool) {
 	if err := q.finishDeleting(ctx); err != nil && ctx.Err() == nil {
 		slog.Error("deleting the files of videos", "error", err)
 	}
+	q.wakeDeletions() // a deleted show may have waited for that
 }
 
 // finishDeleting removes the files of every deleted video that still has some. Those on a disk that is

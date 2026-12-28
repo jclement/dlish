@@ -121,6 +121,8 @@ type Entry struct {
 	model.ListingEntry
 	// Wanted queues it, unless dlish already has it or it was removed. Otherwise it is only noted.
 	Wanted bool
+	// Again queues it even if it was removed, because a person said so.
+	Again bool
 	// JobSite is what the one-at-a-time limit applies to.
 	JobSite string
 	// NotBefore leaves it out after all, if its page shows that it is older.
@@ -254,6 +256,11 @@ func (s *Store) addEntries(ctx context.Context, tx *sql.Tx, show Show, entries [
 				millis(entry.NotBefore), found.ItemID); err != nil {
 				return tally, err
 			}
+		case entry.Again:
+			if err := s.bringBack(ctx, tx, show, found.ItemID, entry, route, profileID, priority); err != nil {
+				return tally, fmt.Errorf("%s: %w", entry.Key(), err)
+			}
+			tally.Added = append(tally.Added, found.ItemID)
 		default:
 			tally.Removed++
 		}
@@ -335,6 +342,19 @@ func listedPlaces(ctx context.Context, tx *sql.Tx, showID int64, keys []string) 
 		}
 	}
 	return top, 0, nil
+}
+
+// bringBack queues a video that was deleted, skipped, cancelled or lost, for the show that now wants it. A
+// person asked for it, so no limit of the show leaves it out: that would forget that it was ever here.
+func (s *Store) bringBack(ctx context.Context, tx *sql.Tx, show Show, itemID int64, entry Entry, route Route, profileID int64, priority int) error {
+	now := s.now().UnixMilli()
+	if err := execOne(ctx, tx, `UPDATE item SET state = 'wanted', library_id = ?, rule_id = ?, route_reason = ?, show_id = ?,
+			not_before = NULL, asked = 1, updated_at = ? WHERE id = ?`,
+		nullID(route.LibraryID), nullID(route.RuleID), route.Reason, show.ID, now, itemID); err != nil {
+		return err
+	}
+	_, err := insertJob(ctx, tx, NewJob{ItemID: itemID, Priority: priority, Site: entry.JobSite, ProfileID: profileID}, now, now)
+	return err
 }
 
 const (

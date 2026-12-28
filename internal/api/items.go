@@ -428,7 +428,8 @@ func (s *Server) status(ctx context.Context) (Status, error) {
 		status.Libraries = append(status.Libraries, LibraryHealth{
 			LibraryID: library.ID, Problem: state.Problem, FreeBytes: state.FreeBytes, TotalBytes: state.TotalBytes})
 	}
-	return status, nil
+	status.Deleting, err = s.deleting(ctx)
+	return status, err
 }
 
 // thenStatus answers with the status after a change.

@@ -178,3 +178,39 @@ func TestRemoveFromAnUnmountedLibrary(t *testing.T) {
 		t.Errorf("tree = %q", tree)
 	}
 }
+
+func TestRemoveShow(t *testing.T) {
+	const show = "Copper Kettle [UCxxxx]"
+	library, result := filed(t, episode(), nil)
+	shared := slices.DeleteFunc(slices.Clone(result.Files), func(file File) bool { return !file.Shared })
+	for i := range shared {
+		shared[i].Shared = false // as the show's own record has them
+	}
+	names, err := ShowFiles(library, show)
+	if err != nil || !slices.Equal(names, []string{show + "/tvshow.nfo", show + "/poster.jpg"}) {
+		t.Errorf("found %q, %v", names, err)
+	}
+	if _, err := Remove(library, own(result.Files)); err != nil {
+		t.Fatal(err)
+	}
+	mine := filepath.Join(library.Path, show, "notes.txt")
+	writeFile(t, mine, "a person's own")
+	if left, err := RemoveShow(library, show, shared); err != nil || len(left) != 0 {
+		t.Errorf("left %+v, %v", left, err)
+	}
+	if tree := readTree(t, library); len(tree) != 1 || tree[show+"/notes.txt"] == "" {
+		t.Errorf("tree = %q", tree)
+	}
+	if err := os.Remove(mine); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RemoveShow(library, show, shared); err != nil {
+		t.Error(err)
+	}
+	if _, err := os.Stat(filepath.Join(library.Path, show)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the empty folder is still there: %v", err)
+	}
+	if names, err := ShowFiles(library, show); err != nil || len(names) != 0 {
+		t.Errorf("found %q, %v", names, err)
+	}
+}
