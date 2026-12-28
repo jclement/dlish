@@ -148,6 +148,9 @@ func (q *Queue) TakeOff(ctx context.Context, itemID int64) error {
 	if slices.ContainsFunc(fates, func(fate filing.Fate) bool { return fate != filing.FateGone }) {
 		return &Refusal{Known: true, Text: "Some of this video's files are there after all, so it stays."}
 	}
+	if err := q.awaitingRecovery(ctx, itemID); err != nil {
+		return err
+	}
 	if err := q.Store.MarkMissing(ctx, itemID); err != nil {
 		return err
 	}

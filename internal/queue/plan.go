@@ -244,6 +244,9 @@ func (q *Queue) recheckLater(ctx context.Context, id int64) {
 }
 
 func (q *Queue) checkFile(ctx context.Context, item store.Item) (store.Item, error) {
+	if pending, err := q.Store.PendingRename(ctx, item.ID); err != nil || pending {
+		return item, err
+	}
 	files, err := q.Store.ListFiles(ctx, item.ID)
 	if err != nil {
 		return item, err

@@ -90,6 +90,7 @@ type Queue struct {
 	deletingMoves map[int64]int
 	viewers       map[int64]int
 	moving        map[int64]chan struct{}
+	switching     map[int64]bool
 	rechecking    map[int64]bool
 	moveProblem   string
 	runs          map[int64]*run

@@ -8,7 +8,7 @@ import (
 	"log/slog"
 	"maps"
 	"sync"
-	"syscall"
+
 	"time"
 
 	"github.com/jclement/dlish/internal/filing"
@@ -211,18 +211,8 @@ func inspect(library model.Library, write bool) LibraryHealth {
 	case err != nil:
 		state.Problem = Sentence(err)
 	}
-	state.FreeBytes, state.TotalBytes, _ = diskSpace(library.Path)
+	state.FreeBytes, state.TotalBytes, _ = filing.DiskSpace(library.Path)
 	return state
-}
-
-func diskSpace(path string) (free, total int64, err error) {
-	var stat syscall.Statfs_t
-	if err := syscall.Statfs(path, &stat); err != nil {
-		return 0, 0, fmt.Errorf("measuring the disk of %s: %w", path, err)
-	}
-	// The types of these fields differ between systems.
-	size := int64(stat.Bsize)
-	return int64(stat.Bavail) * size, int64(stat.Blocks) * size, nil
 }
 
 // ---- A full disk ----
@@ -247,11 +237,11 @@ func (q *Queue) holdFor(ctx context.Context, item store.Item) bool {
 	if err != nil {
 		return false
 	}
-	free, _, err := diskSpace(library.Path)
+	free, _, err := filing.DiskSpace(library.Path)
 	if err != nil || free >= roomToResume {
 		return false
 	}
-	q.setHold(&diskHold{libraryID: library.ID, path: library.Path, freeThen: free, measure: diskSpace})
+	q.setHold(&diskHold{libraryID: library.ID, path: library.Path, freeThen: free, measure: filing.DiskSpace})
 	return true
 }
 

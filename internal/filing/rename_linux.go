@@ -1,6 +1,10 @@
 package filing
 
-import "golang.org/x/sys/unix"
+import (
+	"syscall"
+
+	"golang.org/x/sys/unix"
+)
 
 func exclusiveRename(a int, old string, b int, name string) error {
 	return unix.Renameat2(a, old, b, name, unix.RENAME_NOREPLACE)
@@ -17,3 +21,5 @@ func shareClock(fd int) bool {
 	}
 	return false
 }
+
+func changeTime(s *syscall.Stat_t) int64 { return s.Ctim.Nano() }

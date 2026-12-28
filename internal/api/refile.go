@@ -107,3 +107,9 @@ func (s *Server) retryMoves(_ http.ResponseWriter, r *http.Request) (any, error)
 	s.Queue.Changes.Status()
 	return s.thenStatus(r.Context(), err)
 }
+
+func (s *Server) giveUpMoves(_ http.ResponseWriter, r *http.Request) (any, error) {
+	err := s.Store.GiveUpMoves(r.Context())
+	s.Queue.Changes.Status()
+	return s.thenStatus(r.Context(), err)
+}

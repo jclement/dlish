@@ -33,6 +33,7 @@ func TestRefileAgreement(t *testing.T) {
 		}
 	}
 	b.want(200, "POST", "/moves/retry", nil, nil)
+	b.want(200, "POST", "/moves/give-up", nil, nil)
 	if stale := b.want(409, "POST", "/moves", MoveRequest{Scope: scope, Token: "different"}, nil); stale.Move == nil || stale.Move.Token != plan.Token {
 		t.Fatal(stale)
 	}

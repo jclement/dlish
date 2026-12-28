@@ -20,7 +20,12 @@ import (
 )
 
 func copySetup(t *testing.T) (*world, store.MoveWork, MoveVideo) {
+	return copyLayout(t, model.LayoutPlain)
+}
+func copyLayout(t *testing.T, layout model.Layout) (*world, store.MoveWork, MoveVideo) {
 	w := newWorld(t)
+	w.library.Layout = layout
+	w.must(w.store.UpdateLibrary(t.Context(), w.library))
 	ctx := t.Context()
 	w.start()
 	item := w.add(w.fake.Video("example.test", "one", nil))
@@ -380,8 +385,10 @@ func TestRefileRecoveryIndependent(t *testing.T) {
 func TestRefileRecoveryParking(t *testing.T) {
 	w, n, v := copySetup(t)
 	ctx := t.Context()
+	marker := filepath.Join(w.library.Path, filing.MarkerName)
 	w.queue.moveDisk.Copy = func(out io.Writer, in io.Reader) (int64, error) {
 		_, _ = io.CopyN(out, in, 1)
+		w.must(os.Rename(marker, marker+".away"))
 		return 1, syscall.ENOSPC
 	}
 	if err := w.queue.moveOne(ctx, n); !errors.Is(err, syscall.ENOSPC) {
@@ -403,6 +410,7 @@ func TestRefileRecoveryParking(t *testing.T) {
 	if item.State != model.ItemHave {
 		t.Fatal(item.State)
 	}
+	w.must(os.Rename(marker+".away", marker))
 	w.open(w.dir)
 	w.must(w.store.RetryMoves(ctx, true))
 	next, err := w.store.NextMove(ctx)
@@ -504,6 +512,8 @@ func crashCopy(t *testing.T) {
 	if r.Moved != 1 {
 		t.Fatal(r)
 	}
+	released(t, w, work.ID)
+	settledBatch(t, w)
 	emptyStage(t, spec.From)
 	emptyStage(t, spec.To)
 }

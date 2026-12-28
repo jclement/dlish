@@ -265,3 +265,30 @@ func TestRefileRecoveryUnsupported(t *testing.T) {
 		}
 	}
 }
+
+// Leave exactly the private names a killed probe could have made. A nearby
+// file is not evidence of ownership and must survive recovery.
+func TestRefileReleaseProbes(t *testing.T) {
+	f := newMoveFixture(t)
+	ctx := t.Context()
+	d := MoveFS{Copy: func(io.Writer, io.Reader) (int64, error) { return 0, syscall.EIO }}
+	if _, err := d.Refile(ctx, f.from, f.to, f.plan, f, func(string) {}); !errors.Is(err, syscall.EIO) {
+		t.Fatal(err)
+	}
+	var j journalEntry
+	must(t, json.Unmarshal(f.entry, &j))
+	for _, lib := range []model.Library{f.from, f.to} {
+		for _, suffix := range []string{"-probe", "-probe-new", "-probe-neighbor"} {
+			must(t, os.WriteFile(filepath.Join(lib.Path, j.Staging+suffix), nil, fileMode))
+		}
+	}
+	must(t, os.Mkdir(filepath.Join(f.from.Path, j.Moves[0].Retire+"-parent"), folderMode))
+	must(t, f.run(ctx, MoveFS{}, func(string) {}))
+	for _, lib := range []model.Library{f.from, f.to} {
+		entries, err := os.ReadDir(filepath.Join(lib.Path, stagingRoot))
+		must(t, err)
+		if len(entries) != 1 || entries[0].Name() != filepath.Base(j.Staging)+"-probe-neighbor" {
+			t.Fatal(entries)
+		}
+	}
+}

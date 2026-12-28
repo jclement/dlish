@@ -216,7 +216,7 @@ export function Moving() {
   const client = useQueryClient();
   const moving = useStatus().data?.moving;
   const action = useMutation({
-    mutationFn: (action: "retry" | "stop" | "dismiss") =>
+    mutationFn: (action: "give-up" | "retry" | "stop" | "dismiss") =>
       action === "dismiss"
         ? request<Status>("DELETE", "/moves")
         : request<Status>("POST", `/moves/${action}`),
@@ -256,6 +256,18 @@ export function Moving() {
               >
                 Retry paused moves
               </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={action.isPending}
+                onClick={() => action.mutate("give-up")}
+              >
+                Stop trying
+              </button>
+              <p className="basis-full">
+                Stop trying undoes unfinished moves. If the video has switched libraries, the new video stays
+                and we leave any old files alone.
+              </p>
             </>
           )}
           {(!!moving.waiting || !moving.deferred) && (
@@ -274,7 +286,9 @@ export function Moving() {
               <summary>Move problems ({moving.problems.length})</summary>
               <ul>
                 {moving.problems.map((problem) => (
-                  <li key={problem}>{problem}</li>
+                  <li className="whitespace-pre-wrap" key={problem}>
+                    {problem}
+                  </li>
                 ))}
               </ul>
             </details>

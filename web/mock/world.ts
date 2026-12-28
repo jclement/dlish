@@ -1129,6 +1129,9 @@ export class World {
         this.status.moving = { total: work.length, waiting: work.length, moved: 0, problems: [] };
         return { data: this.statusChanged() };
       }
+      case "POST /moves/give-up":
+        if (this.status.moving) this.status.moving.deferred = 0;
+        return { data: this.statusChanged() };
       case "POST /moves/retry":
         if (this.status.moving) {
           this.status.moving.waiting += this.status.moving.deferred ?? 0;

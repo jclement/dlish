@@ -181,30 +181,39 @@ nobody wanted, because that is how a check knows what is new.
   A yes repeats the preview and checks a digest of the ordered plan and answer. A change
   returns a fresh question. Episode allocation during preview rolls back.
 - **One worker per pair of free libraries.** Moves that share either library wait their turn.
-  Stop skips unstarted videos. An item claim excludes playback, and a durable started flag
-  protects it against deletion and missing-file checks. A missed shelves check runs again
-  after the lock clears. File operations run outside the global lock, even publication on a
-  slow mount. The short catalog switch takes it and checks settings, playback, jobs, deletion
-  and the old records again. The item, arrival time and watch row survive.
-- **Publish without replacing.** Probe for exclusive rename or a hard link with provable
-  identity before changing public names. Log both names, size, time and a content digest.
-  A case change takes two hops. A pending rename normally needs one matching end. Two
-  names require a logged link attempt and proof of identity. Between libraries, log an
-  incomplete private copy before writing, then flush and compare it byte for byte. The video
-  goes last. Only unsupported directory sync errors are tolerated.
-- **Cleanup and recovery.** Verify the destination after the switch. Compare the two files
-  again before retiring an original to its own private name and again before unlinking it.
-  Undo checks the surviving original before reversing publication and before discarding
-  the staged copy. Require single links and check for aliased parent folders when the names
-  could match. Generated NFO bytes live in the plan and a different earlier version stays.
-  Prune only empty directories with a recorded identity from a successful mkdir.
-- **Paused moves** keep the plan, journal, phase, library references and reason in `refile`.
-  They count separately from successes and waiting work, survive dismissal and new batches,
-  and retry after ten minutes or on request.
-- **Whole shows.** Plan episodes first. Put artwork and the folder reservation on the last
-  outstanding transfer, or finish the folder alone if the episodes are already in place.
-  Check the other episodes before starting that work and in the switch transaction.
-  After a stop, a new preview can finish the show in a different order.
+  Stop skips unstarted videos. Playback can continue during a copy and during cleanup. The
+  worker checks for viewers and refuses new playback only around the video rename and switch.
+  The durable started flag protects the video from deletion and expiry. Other videos can still
+  expire. A missing-file check consults that flag before and after looking at the disk. Starting
+  a move takes the shelves lock briefly so it cannot start and undo during that look.
+- **Publish without replacing.** The preview checks link counts and space for copies. Check
+  again before copying. Probe exclusive rename or a hard link with provable identity on both
+  disks. Probe names derive from the journal under `.dlish` so a retry can clean those exact
+  names. Log both ends before a rename. A case change takes two hops. A pending rename
+  normally needs one matching end. Two names require a logged link attempt and proof of
+  identity. The video goes last. Only unsupported directory sync errors are tolerated.
+- **Read costs.** Local renames check size and time without reading file contents. A layout
+  change or different generated NFO length calls for new metadata. Preserve the older file
+  under `.dlish`. Between libraries, log the incomplete file before creation, hash the input
+  while copying and verify the flushed copy in one pass. A changed file or recovery can need
+  another read. The short catalog transaction checks settings, eligibility and prior records.
+  The item, arrival time and watch row survive.
+- **Cleanup and recovery.** After the switch, retire an original to its journalled private name.
+  Save that step before unlinking, so a retry never takes a later occupant of the public name.
+  Require separate single-link files, check the markers, compare byte for byte and verify the
+  digest during comparison. Save removal before advancing. A changed sidecar stays without
+  blocking the video. Before the switch, undo in reverse order and verify the survivor before
+  discarding a complete copy. If a sidecar's old name is taken, leave both files.
+- **Paused moves.** An untouched failure releases its row. An interrupted move that cannot
+  finish or undo keeps the plan, journal, phase, library references and reason in `refile`.
+  Retry after ten minutes or on request. Stop trying drops untouched work, persists a request
+  to undo an interrupted publication, or immediately releases a recorded video without
+  touching the old disk. The report includes possible paths even when a disk is away.
+- **Whole shows.** Plan episodes first and check for remaining episodes before moving shared
+  files and again at the switch. If an episode stayed behind, a new preview can finish the
+  folder in another order. When leaving a show layout, save unchanged show files with no
+  public destination in `.dlish`. Leave changed artwork in place. Prune only empty directories
+  with a recorded identity from a successful mkdir.
 
 ## How a video is deleted
 

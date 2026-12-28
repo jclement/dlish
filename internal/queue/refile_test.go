@@ -81,6 +81,8 @@ func testRefileCrash(t *testing.T) {
 			r, err := w.store.MoveReport(ctx)
 			w.must(err)
 			emptyStage(t, w.library)
+			released(t, w, item.ID)
+			settledBatch(t, w)
 			if r.Moved != 1 || len(r.Problems) != 0 {
 				t.Fatal(r)
 			}
@@ -227,10 +229,12 @@ func testRefileRounds(t *testing.T) {
 			w.must(w.queue.moveOne(ctx, next))
 			home[id] = target.ID
 		}
+		settledBatch(t, w)
 		for _, l := range libs {
 			emptyStage(t, l)
 		}
 		for _, one := range ids {
+			released(t, w, one)
 			card, err := w.store.GetPlayable(ctx, one)
 			w.must(err)
 			if card.Card.Position != time.Minute || card.Card.LibraryID != home[one] {
@@ -312,13 +316,20 @@ func testRefileLinkedRootsAndAway(t *testing.T) {
 	w.must(err)
 	marker := filepath.Join(old.Path, filing.MarkerName)
 	w.must(os.Rename(marker, marker+".away"))
-	if err = w.queue.moveOne(ctx, work); !errors.Is(err, filing.ErrNotMounted) {
-		t.Fatal(err)
+	w.must(w.queue.moveOne(ctx, work))
+	released(t, w, work.ID)
+	r, err := w.store.MoveReport(ctx)
+	w.must(err)
+	if len(r.Problems) != 1 || r.Deferred != 0 || r.Moved != 0 {
+		t.Fatal(r)
 	}
 	if _, err = os.Stat(plan.Videos[0].To); !os.IsNotExist(err) {
 		t.Fatal("file appeared on an absent disk")
 	}
 	w.must(os.Rename(marker+".away", marker))
+	w.must(w.queue.StartMove(ctx, scope, plan.Token))
+	work, err = w.store.NextMove(ctx)
+	w.must(err)
 	w.must(w.queue.moveOne(ctx, work))
 	if _, err = os.Stat(plan.Videos[0].To); err != nil {
 		t.Fatal(err)
@@ -406,6 +417,8 @@ func testRefileAcrossLibrariesCrashAtEachRename(t *testing.T) {
 	current, err := w.store.GetItem(ctx, item.ID)
 	w.must(err)
 	emptyStage(t, target)
+	released(t, w, item.ID)
+	settledBatch(t, w)
 	if current.Episode == 0 || current.Route.LibraryID != target.ID {
 		t.Fatal(current)
 	}
@@ -561,6 +574,8 @@ func TestRefileCaseCrash(t *testing.T) {
 		w.must(err)
 		w.must(w.queue.moveOne(ctx, next))
 		emptyStage(t, w.library)
+		released(t, w, item.ID)
+		settledBatch(t, w)
 		files, err = w.store.ListFiles(ctx, item.ID)
 		w.must(err)
 		for _, f := range files {

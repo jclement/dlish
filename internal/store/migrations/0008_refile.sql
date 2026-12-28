@@ -8,6 +8,7 @@ CREATE TABLE refile (
   title TEXT NOT NULL,
   plan BLOB NOT NULL,
   journal BLOB,
+  give_up INTEGER NOT NULL DEFAULT 0,
   started INTEGER NOT NULL DEFAULT 0,
   retry_at INTEGER NOT NULL DEFAULT 0,
   problem TEXT NOT NULL DEFAULT '',

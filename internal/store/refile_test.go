@@ -3,6 +3,7 @@ package store
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 )
@@ -92,5 +93,53 @@ func TestRefileDeferred(t *testing.T) {
 	must(t, err)
 	if string(w.Plan) != "both paths" || string(w.Journal) != "private paths" {
 		t.Fatal(w)
+	}
+}
+
+func TestRefileReleaseExpiry(t *testing.T) {
+	s, _ := openTest(t)
+	ctx := t.Context()
+	show, ids := keeping(t, s, Keep{Last: 1, Unwatched: true})
+	must(t, s.BeginMove(ctx, []MoveWork{{ID: ids[3], Title: "paused", Plan: []byte("plan")}}))
+	n, e := s.NextMove(ctx)
+	must(t, e)
+	must(t, s.DeferMove(ctx, n.Seq, "away"))
+	gone, e := s.Expire(ctx, show.ID, ids, true)
+	must(t, e)
+	if len(gone) != 3 || slices.Contains(gone, ids[3]) {
+		t.Fatal(gone)
+	}
+	other := films
+	other.ID = "another"
+	sub, tally := addShow(t, s, other, true, listed("f", "g", "h"))
+	arrive(t, s, tally.Added...)
+	change(t, s, "UPDATE show SET subscribed_at=? WHERE id=?", s.now().AddDate(0, 0, -100).UnixMilli(), sub.ID)
+	sub.Keep = show.Keep
+	save(t, s, sub)
+	if also := expire(t, s, sub.ID, nil, true); len(also) != 2 {
+		t.Fatal("blocked another subscription", also)
+	}
+
+}
+
+func TestRefileReleaseUntouched(t *testing.T) {
+	s, _ := openTest(t)
+	ctx := t.Context()
+	first := MoveWork{ID: 1, Title: "first", Plan: []byte("plan")}
+	second := MoveWork{ID: 2, Title: "other", Plan: []byte("later")}
+	must(t, s.BeginMove(ctx, []MoveWork{first, second}))
+	row, e := s.NextMove(ctx)
+	must(t, e)
+	must(t, s.DeferMove(ctx, row.Seq, "away"))
+	must(t, s.GiveUpMoves(ctx))
+	r, e := s.MoveReport(ctx)
+	must(t, e)
+	if r.Total != 1 || r.Waiting != 1 || r.Deferred != 0 {
+		t.Fatal(r)
+	}
+	next, e := s.NextMove(ctx)
+	must(t, e)
+	if next.ID != 2 {
+		t.Fatal(next)
 	}
 }

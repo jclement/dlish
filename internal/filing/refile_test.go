@@ -53,14 +53,14 @@ func TestRefileSidecars(t *testing.T) {
 			return
 		}
 		linked++
-		if linked < len(plan) {
+		if linked < len(plan)+changed {
 			if _, e := os.Stat(filepath.Join(lib.Path, plan[len(plan)-1].To)); !os.IsNotExist(e) {
 				t.Fatal("video visible before sidecars")
 			}
 		}
 	})
 	must(t, err)
-	if linked != len(plan) {
+	if linked != len(plan)+changed {
 		t.Fatal(linked)
 	}
 	must(t, (MoveFS{}).VerifyTransfer(ctx, lib, lib, plan, j))

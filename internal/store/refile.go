@@ -13,7 +13,7 @@ type MoveWork struct {
 	Seq, ID, Source, Target int64
 	Title                   string
 	Plan, Journal           []byte
-	Recorded                bool
+	Recorded, GiveUp        bool
 }
 
 type MoveReport struct {
@@ -59,7 +59,7 @@ func (s *Store) BeginMove(ctx context.Context, list []MoveWork) error {
 }
 
 func (s *Store) NextMove(ctx context.Context) (w MoveWork, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT seq,item_id,title,plan,journal,recorded FROM refile WHERE outcome='' AND retry_at=0 ORDER BY seq LIMIT 1`).Scan(&w.Seq, &w.ID, &w.Title, &w.Plan, &w.Journal, &w.Recorded)
+	err = s.db.QueryRowContext(ctx, `SELECT seq,item_id,title,plan,journal,recorded,give_up FROM refile WHERE outcome='' AND retry_at=0 ORDER BY seq LIMIT 1`).Scan(&w.Seq, &w.ID, &w.Title, &w.Plan, &w.Journal, &w.Recorded, &w.GiveUp)
 	return w, translate(err)
 }
 
@@ -68,8 +68,23 @@ func (s *Store) StopMove(ctx context.Context) error {
 	return err
 }
 
-func (s *Store) FinishMove(ctx context.Context, seq int64, outcome string) error {
-	return execOne(ctx, s.db, "UPDATE refile SET source=NULL,target=NULL,started=0,retry_at=0,problem='',outcome=?,journal=NULL,plan=x'' WHERE seq=? AND outcome=''", outcome, seq)
+// GiveUpMoves releases recorded moves without consulting the old disk.
+// Only an interrupted publication needs a worker to undo it.
+func (s *Store) GiveUpMoves(ctx context.Context) error {
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM refile WHERE retry_at>0 AND journal IS NULL"); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE refile SET outcome='moved',problem='Stopped trying. The new video stays. No further files will be removed. '||problem,source=NULL,target=NULL,started=0,retry_at=0,plan=x'',journal=NULL WHERE retry_at>0 AND recorded=1`); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, "UPDATE refile SET give_up=1,retry_at=0 WHERE retry_at>0")
+		return err
+	})
+}
+
+func (s *Store) FinishMove(ctx context.Context, seq int64, outcome string, notes ...string) error {
+	return execOne(ctx, s.db, "UPDATE refile SET source=NULL,target=NULL,started=0,retry_at=0,problem=?,outcome=?,journal=NULL,plan=x'' WHERE seq=? AND outcome=''", strings.Join(notes, " "), outcome, seq)
 }
 
 type MoveJournal struct {
@@ -246,7 +261,7 @@ func (s *Store) StartMoveItem(ctx context.Context, seq int64) error {
 }
 
 func (s *Store) MoveBySeq(ctx context.Context, seq int64) (w MoveWork, err error) {
-	err = s.db.QueryRowContext(ctx, "SELECT seq,item_id,title,plan,journal,recorded FROM refile WHERE seq=? AND outcome=''", seq).Scan(&w.Seq, &w.ID, &w.Title, &w.Plan, &w.Journal, &w.Recorded)
+	err = s.db.QueryRowContext(ctx, "SELECT seq,item_id,title,plan,journal,recorded,give_up FROM refile WHERE seq=? AND outcome=''", seq).Scan(&w.Seq, &w.ID, &w.Title, &w.Plan, &w.Journal, &w.Recorded, &w.GiveUp)
 	return w, translate(err)
 }
 

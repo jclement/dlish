@@ -49,6 +49,9 @@ const (
 type Move struct {
 	// During a library move, a temporary name can hold the old NFO or a case-only rename.
 	Index      int      `json:"transfer,omitempty"`
+	Retired    bool     `json:"retired,omitempty"`
+	Removed    bool     `json:"removed,omitempty"`
+	Changed    int64    `json:"changed,omitempty"`
 	Retire     string   `json:"retire,omitempty"`
 	Incomplete bool     `json:"incomplete,omitempty"`
 	Digest     string   `json:"digest,omitempty"`

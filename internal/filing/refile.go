@@ -31,16 +31,21 @@ type Transfer struct {
 // MoveFS has the ordinary disk behaviour at its zero value. Tests can model
 // shares with unreliable file numbers, case folding or limited rename support.
 type MoveFS struct {
-	Remove     func(*os.Root, string) error
-	SyncFile   func(*os.File) error
-	Link       func(*os.Root, string, string) error
-	Copy       func(io.Writer, io.Reader) (int64, error)
-	Times      func(*os.Root, string, time.Time, time.Time) error
-	Identity   SameFile
-	ShareClock func(int) bool
-	Stat       func(*os.Root, string) (fs.FileInfo, error)
-	Rename     func(int, string, int, string) error
-	SyncDir    func(*os.Root, string) error
+	Space       func(string) (int64, int64, error)
+	Open        func(*os.Root, string) (*os.File, error)
+	BeforeMedia func() error
+	Left        func(string)
+	Recovering  bool
+	Remove      func(*os.Root, string) error
+	SyncFile    func(*os.File) error
+	Link        func(*os.Root, string, string) error
+	Copy        func(io.Writer, io.Reader) (int64, error)
+	Times       func(*os.Root, string, time.Time, time.Time) error
+	Identity    SameFile
+	ShareClock  func(int) bool
+	Stat        func(*os.Root, string) (fs.FileInfo, error)
+	Rename      func(int, string, int, string) error
+	SyncDir     func(*os.Root, string) error
 }
 
 func (disk MoveFS) remove(root *os.Root, name string) error {
@@ -86,6 +91,58 @@ func (disk MoveFS) unchanged(root *os.Root, file File) error {
 	return nil
 }
 
+func DiskSpace(path string) (free, total int64, err error) {
+	var stat syscall.Statfs_t
+	if err := syscall.Statfs(path, &stat); err != nil {
+		return 0, 0, fmt.Errorf("measuring the disk of %s: %w", path, err)
+	}
+	// The types of these fields differ between systems.
+	size := int64(stat.Bsize)
+	return int64(stat.Bavail) * size, int64(stat.Blocks) * size, nil
+}
+
+func (disk MoveFS) room(root *os.Root, need int64) error {
+	if need == 0 {
+		return nil
+	}
+	measure := disk.Space
+	if measure == nil {
+		measure = DiskSpace
+	}
+	free, _, err := measure(root.Name())
+	if err != nil {
+		return err
+	}
+	if free < need {
+		return fmt.Errorf("not enough free space for the copy: %w", syscall.ENOSPC)
+	}
+	return nil
+}
+
+func (disk MoveFS) single(root *os.Root, name string) error {
+	info, err := disk.stat(root, name)
+	if err != nil {
+		return err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Nlink != 1 || !info.Mode().IsRegular() {
+		return fmt.Errorf("cannot move %s between libraries without a single link", name)
+	}
+	return nil
+}
+
+func (t Transfer) bytes() int64 {
+	if t.Content != nil {
+		return int64(len(t.Content))
+	}
+	return t.Source.Size
+}
+
+// Earlier versions and artwork with no destination stay outside media scans.
+func SavedPath(f File) string {
+	return fmt.Sprintf("%s/saved-%x%s", stagingRoot, sha256.Sum256([]byte(fmt.Sprint(f.Path, "/", f.ModifiedAt.UnixNano()))), path.Ext(f.Path))
+}
+
 // RefilePlan uses the same tokens and metadata as a download. Keep every recorded
 // suffix, including languages the current profile would no longer fetch.
 func (disk MoveFS) RefilePlan(from model.Library, req Request, files []File, newShow bool) ([]Transfer, error) {
@@ -103,6 +160,11 @@ func (disk MoveFS) RefilePlan(from model.Library, req Request, files []File, new
 	for _, file := range files {
 		if err := disk.unchanged(src, file); err != nil {
 			return nil, err
+		}
+		if from.ID != req.Library.ID {
+			if err = disk.single(src, file.Path); err != nil {
+				return nil, err
+			}
 		}
 		if file.Kind == FileMedia {
 			if video != "" {
@@ -173,22 +235,25 @@ func (disk MoveFS) RefilePlan(from model.Library, req Request, files []File, new
 			transfers = append(transfers, Transfer{Source: File{Kind: FileNFO, Shared: move.Shared}, To: move.To, Content: move.content})
 			continue
 		}
-		old, err := src.ReadFile(transfers[i].Source.Path)
-		if err != nil {
-			return nil, err
-		}
-		if !bytes.Equal(old, move.content) {
-			transfers[i].Content = move.content
-			// A rewritten NFO has no identical successor. Preserve the previous
-			// version, including when the new name differs only in capitals.
-			if from.ID == req.Library.ID && strings.EqualFold(transfers[i].Source.Path, move.To) {
-				backup := transfers[i].Source.Path + ".previous"
-				if _, e := disk.stat(src, backup); !errors.Is(e, fs.ErrNotExist) {
-					return nil, ErrCollision
-				}
-				transfers[i].Backup = backup
+		// A local move renames existing metadata without reading it. A
+		// different generated length or a layout change calls for a new NFO.
+		t := &transfers[i]
+		if t.Source.Size != int64(len(move.content)) || from.Layout != req.Library.Layout {
+			t.Content = move.content
+			t.Backup = SavedPath(t.Source)
+			if _, e := disk.stat(src, t.Backup); !errors.Is(e, fs.ErrNotExist) {
+				return nil, ErrCollision
 			}
 		}
+	}
+	var need int64
+	for _, t := range transfers {
+		if from.ID != req.Library.ID || t.Content != nil {
+			need += t.bytes()
+		}
+	}
+	if err = disk.room(dst, need); err != nil {
+		return nil, err
 	}
 	slices.SortStableFunc(transfers, func(a, b Transfer) int {
 		return boolToInt(a.Source.Kind == FileMedia) - boolToInt(b.Source.Kind == FileMedia)
@@ -216,15 +281,26 @@ func (f *filer) vacant(base string, ours map[string]bool) error {
 	return nil
 }
 
-func input(src *os.Root, t Transfer) (io.ReadCloser, error) {
+func (disk MoveFS) open(root *os.Root, name string) (*os.File, error) {
+	if disk.Open != nil {
+		return disk.Open(root, name)
+	}
+	return root.Open(name)
+}
+
+func (disk MoveFS) input(src *os.Root, t Transfer) (io.ReadCloser, error) {
 	if t.Content != nil {
 		return io.NopCloser(bytes.NewReader(t.Content)), nil
 	}
-	return src.Open(t.Source.Path)
+	return disk.open(src, t.Source.Path)
 }
 
-func (disk MoveFS) copyForMove(src, dst *os.Root, t Transfer, name string) error {
-	in, err := input(src, t)
+func (disk MoveFS) copyForMove(src, dst *os.Root, t Transfer, m *Move) error {
+	name := m.From
+	if err := disk.room(dst, t.bytes()); err != nil {
+		return err
+	}
+	in, err := disk.input(src, t)
 	if err != nil {
 		return err
 	}
@@ -238,7 +314,9 @@ func (disk MoveFS) copyForMove(src, dst *os.Root, t Transfer, name string) error
 	if copyBytes == nil {
 		copyBytes = io.Copy
 	}
-	_, err = copyBytes(out, in)
+	h := sha256.New()
+	_, err = copyBytes(out, io.TeeReader(in, h))
+	m.Digest = fmt.Sprintf("%x", h.Sum(nil))
 	syncFile := disk.SyncFile
 	if syncFile == nil {
 		syncFile = (*os.File).Sync
@@ -258,28 +336,26 @@ func (disk MoveFS) copyForMove(src, dst *os.Root, t Transfer, name string) error
 	return nil
 }
 
-func (disk MoveFS) compareCopy(src, dst *os.Root, t Transfer, name string) error {
+func (disk MoveFS) compareCopy(src, dst *os.Root, t Transfer, name string, m Move) error {
 	info, err := disk.stat(dst, name)
 	if err != nil {
 		return err
 	}
-	size := t.Source.Size
-	if t.Content != nil {
-		size = int64(len(t.Content))
-	}
+	size := t.bytes()
 	if !info.Mode().IsRegular() || info.Size() != size {
 		return errors.New("the copy changed size")
 	}
-	in, err := input(src, t)
+	in, err := disk.input(src, t)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = in.Close() }()
-	out, err := dst.Open(name)
+	out, err := disk.open(dst, name)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = out.Close() }()
+	h := sha256.New()
 	a, b := make([]byte, 128<<10), make([]byte, 128<<10)
 	for left := size; left > 0; {
 		n := min(int64(len(a)), left)
@@ -292,6 +368,7 @@ func (disk MoveFS) compareCopy(src, dst *os.Root, t Transfer, name string) error
 		if !bytes.Equal(a[:n], b[:n]) {
 			return errors.New("the copy differs from the original")
 		}
+		h.Write(a[:n])
 		left -= n
 	}
 	for _, reader := range []io.Reader{in, out} {
@@ -301,6 +378,9 @@ func (disk MoveFS) compareCopy(src, dst *os.Root, t Transfer, name string) error
 			}
 			return errors.New("a file grew during comparison")
 		}
+	}
+	if m.Digest != "" && fmt.Sprintf("%x", h.Sum(nil)) != m.Digest {
+		return ErrUnclearMove
 	}
 	return nil
 }
@@ -400,11 +480,29 @@ func (r *relocation) sameNames(a, b string) bool {
 	return same(x, y)
 }
 
+func (r *relocation) cleanProbes() error {
+	names := []string{r.entry.Staging + "-probe", r.entry.Staging + "-probe-new"}
+	for _, m := range r.entry.Moves {
+		if m.Retire != "" {
+			names = append(names, m.Retire+"-parent")
+		}
+	}
+	for _, name := range names {
+		if err := r.root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
 // Probe with private, disposable names before touching the first public file.
 func (r *relocation) supported() (err error) {
 	// Use a regular file like the video. A share may treat folders differently.
-	a := path.Join(stagingRoot, "probe-"+rand.Text())
+	a := r.entry.Staging + "-probe"
 	b := a + "-new"
+	if err = r.cleanProbes(); err != nil {
+		return err
+	}
 	if err = writeNew(r.root, a, nil); err != nil {
 		return err
 	}
@@ -425,8 +523,8 @@ func (r *relocation) supported() (err error) {
 	return nil
 }
 
-func digest(root *os.Root, name string) (string, error) {
-	f, err := root.Open(name)
+func (disk MoveFS) digest(root *os.Root, name string) (string, error) {
+	f, err := disk.open(root, name)
 	if err != nil {
 		return "", err
 	}
@@ -438,11 +536,11 @@ func digest(root *os.Root, name string) (string, error) {
 	return fmt.Sprintf("%x", h.Sum(nil)), nil
 }
 
-func verifyDigest(root *os.Root, name string, m Move) error {
+func (disk MoveFS) verifyDigest(root *os.Root, name string, m Move) error {
 	if m.Digest == "" {
 		return ErrUnclearMove
 	}
-	got, err := digest(root, name)
+	got, err := disk.digest(root, name)
 	if err != nil {
 		return err
 	}
@@ -471,13 +569,10 @@ func (r *relocation) rename(ctx context.Context, from, to string) error {
 		return err
 	}
 	r.checkpoint("move linked")
-	return r.finishLink(from, to, r.entry.Moves[i])
+	return r.finishLink(from, to)
 }
 
-func (r *relocation) finishLink(from, to string, m Move) error {
-	if err := verifyDigest(r.root, to, m); err != nil {
-		return err
-	}
+func (r *relocation) finishLink(from, to string) error {
 	if err := r.syncDirs(to); err != nil {
 		return err
 	}
@@ -510,7 +605,7 @@ func (r *relocation) settle(ctx context.Context, proceed bool) error {
 		return err
 	}
 	if m.Linked && fits(a, m) && fits(b, m) && r.sameNames(from, to) {
-		if err = r.finishLink(from, to, m); err != nil {
+		if err = r.finishLink(from, to); err != nil {
 			return err
 		}
 		a = nil
@@ -529,11 +624,20 @@ func (r *relocation) settle(ctx context.Context, proceed bool) error {
 		if b != nil {
 			return ErrCollision
 		}
-		if err = verifyDigest(r.root, from, m); err != nil {
-			return err
+		if m.Copy && (r.entry.Undo || r.disk.Recovering || changedAt(a) != m.Changed) {
+			if err = r.disk.verifyDigest(r.root, from, m); err != nil {
+				return err
+			}
 		}
 		if err = r.rename(ctx, from, to); err != nil {
 			return err
+		}
+		if m.Copy && !e.Undo {
+			info, err := r.disk.stat(r.root, to)
+			if err != nil {
+				return err
+			}
+			e.Moves[e.Step].Changed = changedAt(info)
 		}
 		r.checkpoint("move renamed")
 	}
@@ -543,8 +647,10 @@ func (r *relocation) settle(ctx context.Context, proceed bool) error {
 	if err = r.syncDirs(from); err != nil {
 		return err
 	}
-	if err = verifyDigest(r.root, to, m); err != nil {
-		return err
+	if m.Copy && a == nil {
+		if err = r.disk.verifyDigest(r.root, to, m); err != nil {
+			return err
+		}
 	}
 	if e.Undo {
 		e.Step--
@@ -600,10 +706,10 @@ func operations(local bool, transfers []Transfer, staging string) []Move {
 			moves = append(moves, m)
 			continue
 		}
-		if t.RemoveAfterCopy(local) {
+		if t.removeAfterCopy(local) {
 			m.Retire = fmt.Sprintf("%s-source-%d", staging, i)
 		}
-		if local && m.From != "" && strings.EqualFold(m.From, m.To) {
+		if local && m.From != "" && (t.Backup != "" || strings.EqualFold(m.From, m.To)) {
 			// Two distinct hops also work when a lookup accepts either spelling.
 			temp := m
 			temp.To = path.Join(staging, fmt.Sprintf("old-%d", i))
@@ -631,16 +737,15 @@ func (r *relocation) discardCopy(src *os.Root, t Transfer, m Move, info fs.FileI
 	if !info.Mode().IsRegular() {
 		return ErrCollision
 	}
-	size := t.Source.Size
-	if t.Content != nil {
-		size = int64(len(t.Content))
-	}
-	if !m.Incomplete || info.Size() >= size {
+	if !m.Incomplete || info.Size() >= t.bytes() {
 		if err := r.disk.checkPair(src, r.root, t, m, m.From); err != nil {
 			return err
 		}
 	} else if t.Content == nil {
-		if err := verifyDigest(src, t.Source.Path, m); err != nil {
+		if err := r.disk.single(src, t.Source.Path); err != nil {
+			return err
+		}
+		if err := r.disk.unchanged(src, t.Source); err != nil {
 			return err
 		}
 	}
@@ -648,10 +753,19 @@ func (r *relocation) discardCopy(src *os.Root, t Transfer, m Move, info fs.FileI
 }
 
 func (r *relocation) prepareCopy(ctx context.Context, src *os.Root, t Transfer, m *Move) error {
-	if t.Source.Path != "" && t.Content == nil {
+	var before int64
+	if t.Content == nil {
+		if err := r.disk.single(src, t.Source.Path); err != nil {
+			return err
+		}
 		if err := r.disk.unchanged(src, t.Source); err != nil {
 			return err
 		}
+		info, err := r.disk.stat(src, t.Source.Path)
+		if err != nil {
+			return err
+		}
+		before = changedAt(info)
 	}
 	if m.Incomplete {
 		// The intent precedes creation, so a short write or a failed timestamp
@@ -663,23 +777,34 @@ func (r *relocation) prepareCopy(ctx context.Context, src *os.Root, t Transfer, 
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
-		if err := r.disk.copyForMove(src, r.root, t, m.From); err != nil {
+		if err := r.disk.copyForMove(src, r.root, t, m); err != nil {
 			return err
 		}
 		r.checkpoint("move written")
 	}
-	if err := r.disk.compareCopy(src, r.root, t, m.From); err != nil {
-		return err
+	if t.Content == nil {
+		info, err := r.disk.stat(src, t.Source.Path)
+		if err != nil {
+			return err
+		}
+		if before != changedAt(info) {
+			return ErrUnclearMove
+		}
 	}
 	info, err := r.disk.stat(r.root, m.From)
 	if err != nil {
 		return err
 	}
-	m.Size, m.PlacedAt = info.Size(), info.ModTime()
-	m.Incomplete = false
-	if err = verifyDigest(r.root, m.From, *m); err != nil {
-		return err
+	if info.Size() != t.bytes() {
+		return io.ErrShortWrite
 	}
+	if t.Content == nil || src.Name() != r.root.Name() {
+		if err = r.disk.verifyDigest(r.root, m.From, *m); err != nil {
+			return err
+		}
+	}
+	m.Size, m.PlacedAt, m.Changed = info.Size(), info.ModTime(), changedAt(info)
+	m.Incomplete = false
 	if err = r.save(ctx, r.entry); err != nil {
 		return err
 	}
@@ -716,18 +841,13 @@ func (disk MoveFS) Refile(ctx context.Context, from, to model.Library, transfers
 				}
 			}
 		}
-		// Bind every step to the starting bytes, including the second hop
-		// of a case-only rename and files that will only move much later.
-		for i := range e.Moves {
-			m := &e.Moves[i]
-			t := transfers[m.Index]
-			if m.Copy && t.Content != nil {
-				m.Digest = fmt.Sprintf("%x", sha256.Sum256(t.Content))
-				continue
-			}
-			m.Digest, err = digest(src, t.Source.Path)
-			if err != nil {
-				return nil, err
+		if from.ID != to.ID {
+			for _, t := range transfers {
+				if t.Source.Path != "" {
+					if err = disk.single(src, t.Source.Path); err != nil {
+						return nil, err
+					}
+				}
 			}
 		}
 		if err = r.save(ctx, *e); err != nil {
@@ -743,7 +863,7 @@ func (disk MoveFS) Refile(ctx context.Context, from, to model.Library, transfers
 	}
 	for i, m := range expected {
 		saved := e.Moves[i]
-		if saved.From != m.From || saved.To != m.To || saved.Copy != m.Copy || saved.Temporary != m.Temporary {
+		if saved.Index != m.Index || saved.Retire != m.Retire || saved.From != m.From || saved.To != m.To || saved.Copy != m.Copy || saved.Temporary != m.Temporary {
 			return nil, fmt.Errorf("%w. The move journal and plan disagree", ErrUnclearMove)
 		}
 	}
@@ -767,7 +887,7 @@ func (disk MoveFS) Refile(ctx context.Context, from, to model.Library, transfers
 			if err = src.MkdirAll(stagingRoot, folderMode); err != nil {
 				return nil, err
 			}
-			source := relocation{filer: newFiler(src, j), disk: disk}
+			source := relocation{filer: newFiler(src, j), disk: disk, entry: *e}
 			if err = source.supported(); err != nil {
 				return nil, err
 			}
@@ -781,21 +901,14 @@ func (disk MoveFS) Refile(ctx context.Context, from, to model.Library, transfers
 	}
 	if from.ID == to.ID {
 		for _, t := range transfers {
-			if t.Backup != "" {
-				ours[t.Backup] = true
-			}
 			if strings.EqualFold(t.Source.Path, t.To) {
 				ours[t.Source.Path] = true
 			}
 		}
 	}
-	n := 0
 	for i := range e.Moves {
 		m := &e.Moves[i]
-		t := transfers[n]
-		if !m.Temporary {
-			n++
-		}
+		t := transfers[m.Index]
 		if i < e.Step {
 			continue
 		}
@@ -823,18 +936,31 @@ func (disk MoveFS) Refile(ctx context.Context, from, to model.Library, transfers
 				return nil, err
 			}
 		}
+		if m.Kind == FileMedia && disk.BeforeMedia != nil {
+			if err = disk.BeforeMedia(); err != nil {
+				return nil, err
+			}
+			disk.BeforeMedia = nil
+		}
 		if err = r.advance(ctx); err != nil {
 			return nil, err
 		}
 		ours[m.To] = true
 	}
-	return r.files()
+	return r.files(false)
 }
 
-func (r *relocation) files() ([]File, error) {
+func changedAt(info fs.FileInfo) int64 {
+	if s, ok := info.Sys().(*syscall.Stat_t); ok {
+		return changeTime(s)
+	}
+	return 0
+}
+
+func (r *relocation) files(mediaOnly bool) ([]File, error) {
 	var files []File
 	for _, m := range r.entry.Moves {
-		if m.Temporary {
+		if m.Temporary || mediaOnly && m.Kind != FileMedia {
 			continue
 		}
 		info, err := r.disk.stat(r.root, m.To)
@@ -844,8 +970,10 @@ func (r *relocation) files() ([]File, error) {
 		if !fits(info, m) {
 			return nil, fmt.Errorf("%s changed during the move", m.To)
 		}
-		if err = verifyDigest(r.root, m.To, m); err != nil {
-			return nil, err
+		if m.Copy && (r.disk.Recovering || m.Changed != changedAt(info)) {
+			if err = r.disk.verifyDigest(r.root, m.To, m); err != nil {
+				return nil, err
+			}
 		}
 		files = append(files, File{Path: m.To, Kind: m.Kind, Shared: m.Shared, Size: m.Size, ModifiedAt: info.ModTime()})
 	}
@@ -873,8 +1001,11 @@ func (disk MoveFS) FinishRefile(ctx context.Context, from, to model.Library, tra
 		}
 		return nil
 	}
+	if err = r.cleanProbes(); err != nil {
+		return err
+	}
 	if recorded {
-		if _, err = r.files(); err != nil {
+		if _, err = r.files(true); err != nil {
 			return err
 		}
 	} else {
@@ -883,6 +1014,12 @@ func (disk MoveFS) FinishRefile(ctx context.Context, from, to model.Library, tra
 			return err
 		}
 		defer func() { _ = src.Close() }()
+		if from.ID != to.ID {
+			source := relocation{filer: newFiler(src, j), entry: *e}
+			if err = source.cleanProbes(); err != nil {
+				return err
+			}
+		}
 		if e.Pending {
 			if e.Undo {
 				m, from, to := r.endpoints()
@@ -920,11 +1057,19 @@ func (disk MoveFS) FinishRefile(ctx context.Context, from, to model.Library, tra
 				}
 			}
 			if err = r.advance(ctx); err != nil {
+				if m.Kind != FileMedia && errors.Is(err, ErrCollision) && !e.Pending {
+					e.Rejected = append(e.Rejected, m.To)
+					e.Step--
+					if err = r.save(ctx, *e); err != nil {
+						return err
+					}
+					continue
+				}
 				return err
 			}
 		}
 		for _, m := range e.Moves {
-			if !m.Copy {
+			if !m.Copy || slices.Contains(e.Rejected, m.To) {
 				continue
 			}
 			info, err := disk.stat(root, m.From)
@@ -942,7 +1087,12 @@ func (disk MoveFS) FinishRefile(ctx context.Context, from, to model.Library, tra
 			}
 		}
 	}
-	if err = disk.remove(root, e.Staging); errors.Is(err, fs.ErrNotExist) {
+	for _, name := range e.Rejected {
+		if disk.Left != nil {
+			disk.Left(name)
+		}
+	}
+	if err = disk.remove(root, e.Staging); errors.Is(err, fs.ErrNotExist) || len(e.Rejected) > 0 && errors.Is(err, syscall.ENOTEMPTY) {
 		return nil
 	}
 	return err
@@ -963,22 +1113,22 @@ func (disk MoveFS) VerifyTransfer(ctx context.Context, from, to model.Library, t
 	if !ok || r.entry.Step != len(r.entry.Moves) || r.entry.Undo {
 		return errors.New("the move has not finished")
 	}
-	if _, err = r.files(); err != nil {
+	if _, err = r.files(false); err != nil {
 		return err
 	}
-	return disk.CheckOriginals(from, to, transfers)
+	return disk.checkOriginals(from, to, transfers)
 }
 
 // Before unpublishing a copy, make sure its original still exists. A disk
 // can come back with just the destination after a crash.
-func (disk MoveFS) CheckOriginals(from, to model.Library, transfers []Transfer) error {
+func (disk MoveFS) checkOriginals(from, to model.Library, transfers []Transfer) error {
 	src, err := openLibrary(from)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = src.Close() }()
 	for _, t := range transfers {
-		if t.RemoveAfterCopy(from.ID == to.ID) {
+		if t.removeAfterCopy(from.ID == to.ID) {
 			if err = disk.unchanged(src, t.Source); err != nil {
 				return err
 			}
@@ -989,14 +1139,14 @@ func (disk MoveFS) CheckOriginals(from, to model.Library, transfers []Transfer) 
 
 // A local rename already consumed the old name. Looking it up again
 // could find the destination itself on a case-insensitive share.
-func (t Transfer) RemoveAfterCopy(local bool) bool {
+func (t Transfer) removeAfterCopy(local bool) bool {
 	return t.Source.Path != "" && !local && t.Content == nil
 }
 
 // The server may give one name several file numbers. Require a single
 // link and, for matching names, prove the parents differ with a private
 // directory visible through exactly one handle, even across mount points.
-func (disk MoveFS) distinct(src, dst *os.Root, a, b string) error {
+func (disk MoveFS) distinct(src, dst *os.Root, a, b, private string) error {
 	x, err := disk.stat(src, a)
 	if err != nil {
 		return err
@@ -1018,15 +1168,23 @@ func (disk MoveFS) distinct(src, dst *os.Root, a, b string) error {
 			return ErrUnclearMove
 		}
 	}
-	if foldKey(path.Base(a)) != foldKey(path.Base(b)) {
+	if foldKey(a) != foldKey(b) {
 		return nil
 	}
-	token := ".dlish-parent-" + rand.Text()
-	probe := path.Join(path.Dir(a), token)
+	if private == "" {
+		return ErrUnclearMove
+	}
+	probe := private + "-parent"
+	if err = src.MkdirAll(stagingRoot, folderMode); err != nil {
+		return err
+	}
+	if err = src.Remove(probe); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
 	if err = src.Mkdir(probe, folderMode); err != nil {
 		return err
 	}
-	_, seen := disk.stat(dst, path.Join(path.Dir(b), token))
+	_, seen := disk.stat(dst, probe)
 	if err = src.Remove(probe); err != nil {
 		return err
 	}
@@ -1043,24 +1201,20 @@ func (disk MoveFS) checkPair(src, dst *os.Root, t Transfer, m Move, name string)
 	if err := checkMarker(dst); err != nil {
 		return err
 	}
-	if err := verifyDigest(dst, name, m); err != nil {
-		return err
-	}
 	// Generated bytes have their own complete copy in the durable plan.
 	if t.Content == nil {
 		if err := disk.unchanged(src, t.Source); err != nil {
 			return err
 		}
-		if err := disk.distinct(src, dst, t.Source.Path, name); err != nil {
+		if err := disk.distinct(src, dst, t.Source.Path, name, m.Retire); err != nil {
 			return err
 		}
 	}
-	return disk.compareCopy(src, dst, t, name)
+	return disk.compareCopy(src, dst, t, name, m)
 }
 
 // Move the original out of the public namespace without replacing anything.
-// Compare again there, so an alias or a replacement can never be unlinked
-// just because the two names used to hold the same bytes.
+// Compare the private file with the published one immediately before unlink.
 func (disk MoveFS) RemoveOriginal(ctx context.Context, from, to model.Library, t Transfer, j Journal, checkpoint func(string)) error {
 	src, err := openLibrary(from)
 	if err != nil {
@@ -1080,62 +1234,127 @@ func (disk MoveFS) RemoveOriginal(ctx context.Context, from, to model.Library, t
 	if !ok || i < 0 {
 		return ErrUnclearMove
 	}
-	m := e.Moves[i]
-	r := relocation{filer: newFiler(src, j), disk: disk, entry: e, checkpoint: checkpoint}
-	_, oldErr := disk.stat(src, t.Source.Path)
-	_, privateErr := disk.stat(src, m.Retire)
-	if oldErr != nil && !errors.Is(oldErr, fs.ErrNotExist) {
-		return oldErr
+	m := &e.Moves[i]
+	if m.Removed {
+		return nil
 	}
+	r := relocation{filer: newFiler(src, j), disk: disk, entry: e, checkpoint: checkpoint}
+	info, err := disk.stat(dst, t.To)
+	if err != nil {
+		return err
+	}
+	if !fits(info, *m) {
+		return ErrUnclearMove
+	}
+	if changedAt(info) != m.Changed || disk.Recovering {
+		if err = disk.verifyDigest(dst, t.To, *m); err != nil {
+			return err
+		}
+	}
+	_, privateErr := disk.stat(src, m.Retire)
 	if privateErr != nil && !errors.Is(privateErr, fs.ErrNotExist) {
 		return privateErr
 	}
-	if err = verifyDigest(dst, t.To, m); err != nil {
-		return err
-	}
-	if oldErr != nil && privateErr != nil {
-		return r.syncDirs(m.Retire)
-	}
-	if oldErr == nil {
-		if privateErr == nil {
-			if !r.sameNames(t.Source.Path, m.Retire) {
-				return ErrUnclearMove
-			}
-			if err = r.finishLink(t.Source.Path, m.Retire, m); err != nil {
-				return err
-			}
-		} else {
-			if err = disk.checkPair(src, dst, t, m, t.To); err != nil {
-				return err
-			}
-			if err = src.MkdirAll(stagingRoot, folderMode); err != nil {
-				return err
-			}
-			if err = r.exclusive(t.Source.Path, m.Retire); unsupported(err) {
-				if err = r.link(t.Source.Path, m.Retire); err != nil {
-					return err
-				}
-				if err = r.finishLink(t.Source.Path, m.Retire, m); err != nil {
-					return err
-				}
-			} else if err != nil {
-				return err
-			}
-			checkpoint("move retired")
+	if !m.Retired {
+		_, oldErr := disk.stat(src, t.Source.Path)
+		if oldErr != nil && !errors.Is(oldErr, fs.ErrNotExist) {
+			return oldErr
 		}
+		if oldErr == nil {
+			if privateErr == nil {
+				if !r.sameNames(t.Source.Path, m.Retire) {
+					return ErrUnclearMove
+				}
+				if err = r.finishLink(t.Source.Path, m.Retire); err != nil {
+					return err
+				}
+			} else {
+				if err = disk.unchanged(src, t.Source); err != nil {
+					return err
+				}
+				if err = disk.distinct(src, dst, t.Source.Path, t.To, m.Retire); err != nil {
+					return err
+				}
+				if err = src.MkdirAll(stagingRoot, folderMode); err != nil {
+					return err
+				}
+				if err = r.exclusive(t.Source.Path, m.Retire); unsupported(err) {
+					if err = r.link(t.Source.Path, m.Retire); err != nil {
+						return err
+					}
+					err = r.finishLink(t.Source.Path, m.Retire)
+				}
+				if err != nil {
+					return err
+				}
+				privateErr = nil
+			}
+		}
+		if err = r.syncDirs(t.Source.Path); err != nil {
+			return err
+		}
+		if err = r.syncDirs(m.Retire); err != nil {
+			return err
+		}
+		// From here on, the old public name belongs to whoever uses it next.
+		m.Retired = true
+		if err = r.save(ctx, e); err != nil {
+			return err
+		}
+		checkpoint("move retired")
 	}
-	if err = r.syncDirs(t.Source.Path); err != nil {
-		return err
+	if privateErr == nil {
+		t.Source.Path = m.Retire
+		if err = disk.checkPair(src, dst, t, *m, t.To); err != nil {
+			return err
+		}
+		if err = disk.remove(src, m.Retire); err != nil {
+			return err
+		}
 	}
 	if err = r.syncDirs(m.Retire); err != nil {
 		return err
 	}
-	t.Source.Path = m.Retire
-	if err = disk.checkPair(src, dst, t, m, t.To); err != nil {
+	m.Removed = true
+	return r.save(ctx, e)
+}
+
+// CanSaveEarlier also checks shared artwork with no target in a video library.
+func (disk MoveFS) CanSaveEarlier(lib model.Library, f File) bool {
+	root, err := openLibrary(lib)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = root.Close() }()
+	return disk.unchanged(root, f) == nil && disk.single(root, f.Path) == nil
+}
+
+// SaveEarlier keeps metadata that has no identical successor out of the
+// public library. It never replaces an existing file, even on retry.
+func (disk MoveFS) SaveEarlier(lib model.Library, f File, backup string) error {
+	root, err := openLibrary(lib)
+	if err != nil {
 		return err
 	}
-	if err = disk.remove(src, m.Retire); err != nil {
+	defer func() { _ = root.Close() }()
+	if err = disk.single(root, f.Path); err != nil {
 		return err
 	}
-	return r.syncDirs(m.Retire)
+	if err = disk.unchanged(root, f); err != nil {
+		return err
+	}
+	if err = root.MkdirAll(stagingRoot, folderMode); err != nil {
+		return err
+	}
+	r := relocation{filer: newFiler(root, nil), disk: disk}
+	if err = r.exclusive(f.Path, backup); unsupported(err) {
+		if err = r.link(f.Path, backup); err != nil {
+			return err
+		}
+		err = r.finishLink(f.Path, backup)
+	}
+	if err != nil {
+		return err
+	}
+	return errors.Join(r.syncDirs(backup), r.syncDirs(f.Path))
 }

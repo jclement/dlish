@@ -72,3 +72,20 @@ it("keeps paused moves on the page and retries them", async () => {
   await waitFor(() => expect(requests).toContain("POST /api/v1/moves/retry"));
   await waitFor(() => expect(screen.queryByText("Retry paused moves")).toBeNull());
 });
+
+it("lets a person stop retrying paused moves", async () => {
+  const { user, requests, world } = openApp("/watch");
+  world.reportMove({
+    total: 1,
+    moved: 0,
+    waiting: 0,
+    deferred: 1,
+    problems: ["Check /library/.dlish/move-123-source-0"],
+  });
+  const stop = await screen.findByRole("button", { name: "Stop trying" });
+  expect(screen.getByText(/leave any old files alone/)).toBeDefined();
+  expect(screen.getByText(/move-123-source-0/)).toBeDefined();
+  await user.click(stop);
+  await waitFor(() => expect(requests).toContain("POST /api/v1/moves/give-up"));
+  await screen.findByRole("button", { name: "Dismiss move report" });
+});
