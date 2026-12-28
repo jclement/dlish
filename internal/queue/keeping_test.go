@@ -334,6 +334,35 @@ func TestArtwork(t *testing.T) {
 	}
 }
 
+// Whichever picture cannot be had, the other one is filed with the very first video.
+func TestOnePictureWithoutTheOther(t *testing.T) {
+	t.Parallel()
+	for missing, want := range map[string]string{"avatar": "fanart.png", "banner": "poster.png"} {
+		t.Run(missing, func(t *testing.T) {
+			t.Parallel()
+			w := newWorld(t)
+			w.noFeed()
+			w.library.Layout = model.LayoutShow
+			w.must(w.store.UpdateLibrary(t.Context(), w.library))
+			w.queue.readPicture = func(_ context.Context, link string) ([]byte, error) {
+				if strings.HasSuffix(link, "/"+missing) {
+					return nil, errors.New("404")
+				}
+				return []byte("\x89PNG\x0d\x0a\x1a\x0a and more"), nil
+			}
+			show, _ := w.addShow(w.fake.List("www.youtube.com", filmsID, []any{w.filmsVideo("a", time.Now())}, map[string]any{"id": filmsID,
+				"channel_id": filmsID, "channel": "Films", "thumbnails": []any{map[string]any{"id": "avatar_uncropped", "url": "https://i.test/avatar"},
+					map[string]any{"id": "banner_uncropped", "url": "https://i.test/banner"}}}), Pick{What: PickAll}, true)
+			w.start()
+			w.untilHave(show, "a")
+			w.must(w.stop())
+			if !slices.ContainsFunc(w.tree(), func(name string) bool { return filepath.Base(name) == want }) {
+				t.Errorf("no %s: %q", want, w.tree())
+			}
+		})
+	}
+}
+
 // Without dates the listing's order is all there is, and its first video is the newest.
 func TestKeepsTheNewestWithoutDates(t *testing.T) {
 	t.Parallel()
