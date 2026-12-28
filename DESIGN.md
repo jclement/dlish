@@ -244,13 +244,16 @@ video goes the way above.
   list in the same transaction (`takeOff`). `DeleteAgreed` looks at the list in the transaction that marks the
   video as deleted, so there is no moment in between: either it stays, or it is deleted already and is fetched
   again. As a second safeguard the list notes when the video had arrived. If it has arrived again since, it
-  stays. A show that is added again keeps its own files.
+  stays. A show that is added again keeps its own files. If no person asked, but a check found it in another
+  subscription, it stays too, and the report says so (`listed`).
 - **A search for subtitles does not hold up a deletion, nor is it a wish to keep the video.** The yes ends one that
   is open, and so does the video's turn, whatever state it is in. Only while it puts files beside the video does
   the turn wait, for moments. What it had filed before is on record like any other file, so it counts in the
   question and goes with the video. While a video waits to be deleted, no new search is accepted for it.
 - **Stop** (`StopDeletion`) keeps every video whose turn has not come. The one whose files are just going is
   finished. A subscription that ended with the deleting stays ended, and the report says so (`deletion_end`).
+  What was only in the queue left it with the yes and counts as deleted. One whose old files had come back is
+  looked at once more after that (`findStopped`), and is no longer missing if its video is there.
 - **What did not go is said**, with the reason, on every page until someone dismisses it.
 - **The show's own files** (`tvshow.nfo`, poster, fanart) are on record since `0006_deleting.sql` (`show_file`),
   with size and time, if dlish wrote them. When a whole show is deleted and no video of it is left, they go by

@@ -334,6 +334,7 @@ func TestTheNewerWishWins(t *testing.T) {
 			if tally, err := s.RecordCheck(t.Context(), other.ID, Check{Entries: listed("a")}, route); err != nil || tally.Have != 1 {
 				t.Errorf("%+v, %v", tally, err)
 			}
+			wantListed(t, s, 1)
 		},
 		"it was lost, and a show wants it back": func(t *testing.T, s *Store, id int64) {
 			must(t, s.MarkMissing(t.Context(), id))
@@ -523,4 +524,73 @@ func TestSubtitlesDoNotKeepAShow(t *testing.T) {
 	if empty, err := s.EmptyShows(ctx); err != nil || len(empty) != 1 {
 		t.Errorf("empty %+v, %v; want the show", empty, err)
 	}
+}
+
+func wantListed(t *testing.T, s *Store, want int) {
+	t.Helper()
+	if deletion, err := s.GetDeletion(t.Context()); err != nil || deletion.Listed != want {
+		t.Errorf("%+v, %v; want %d that a subscription wants", deletion, err, want)
+	}
+}
+
+// Only what stays without anybody having asked is news to whoever agreed to delete it.
+func TestReportOfWhatASubscriptionKeeps(t *testing.T) {
+	route := func(Show) Route { return Route{LibraryID: 2} }
+	for name, test := range map[string]struct {
+		wish func(*testing.T, *Store, int64)
+		want int
+	}{
+		"a person adds the list": {func(t *testing.T, s *Store, _ int64) { addShow(t, s, list, true, listed("a")) }, 0},
+		"a check finds it under another name": {func(t *testing.T, s *Store, id int64) {
+			other, _ := addShow(t, s, list, true, nil)
+			_, err := s.RecordCheck(t.Context(), other.ID, Check{Entries: listed("alias")}, route)
+			must(t, err)
+			must(t, s.MergeItem(t.Context(), claim(t, s), id))
+		}, 1},
+		"a person asks for it under another name": {func(t *testing.T, s *Store, id int64) {
+			addShow(t, s, list, true, listed("alias"))
+			change(t, s, "UPDATE item SET asked = 1 WHERE video_id = 'alias'")
+			must(t, s.MergeItem(t.Context(), claim(t, s), id))
+		}, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, _ := openTest(t)
+			_, a, b := doomed(t, s)
+			test.wish(t, s, a)
+			wantDoomed(t, s, b)
+			wantListed(t, s, test.want)
+			_, err := s.DeleteAgreed(t.Context(), b)
+			must(t, err)
+			must(t, s.NoteDeletion(t.Context(), b, OutcomeGone))
+			wantListed(t, s, test.want) // until someone has read it
+			must(t, s.ForgetDeletion(t.Context()))
+			wantListed(t, s, 0)
+		})
+	}
+}
+
+// What was only in the queue counts among what went.
+func TestReportCountsTheQueue(t *testing.T) {
+	ctx := t.Context()
+	s, _ := openTest(t)
+	show, tally := addShow(t, s, films, true, listed("a", "b", "c"))
+	fileAsEpisodes(t, s, tally.Added[:2]...)
+	_, err := s.BeginDeletion(ctx, Scope{Shows: []int64{show.ID}}, agreeToAll)
+	must(t, err)
+	want := func(want Deletion) {
+		t.Helper()
+		if deletion, err := s.GetDeletion(ctx); err != nil || deletion != want {
+			t.Errorf("%+v, %v; want %+v", deletion, err, want)
+		}
+	}
+	want(Deletion{Total: 3, Waiting: 2})
+	must(t, s.StopDeletion(ctx))
+	want(Deletion{Total: 3, Stopped: 2})
+	must(t, s.ForgetDeletion(ctx))
+
+	// With nothing on disk all is done at once, and there is nothing to report.
+	other, _ := addShow(t, s, list, true, listed("y"))
+	_, err = s.BeginDeletion(ctx, Scope{Shows: []int64{other.ID}}, agreeToAll)
+	must(t, err)
+	want(Deletion{})
 }

@@ -431,7 +431,43 @@ func (q *Queue) deleteAgreed(ctx context.Context) (isWaiting bool, err error) {
 		q.Changes.Shows()
 		q.Changes.Setup()
 	}
-	return isWaiting, q.deleteEmptyShows(ctx)
+	isUnclear, err := q.findStopped(ctx)
+	return isWaiting || isUnclear, errors.Join(err, q.deleteEmptyShows(ctx))
+}
+
+// findStopped looks at videos that waited to be fetched again when someone deleted them, and that a stop then kept. The
+// question may have named old files of theirs that had come back, and with those dlish has the video. It reports
+// whether some have to wait for their library.
+func (q *Queue) findStopped(ctx context.Context) (isWaiting bool, err error) {
+	ids, err := q.Store.StoppedMissing(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, id := range ids {
+		files, err := q.Store.ListFiles(ctx, id)
+		if err != nil {
+			return false, err
+		}
+		own := slices.DeleteFunc(files, func(file store.File) bool { return file.Kind != string(filing.FileMedia) })
+		fates, _, err := q.lookAt(ctx, own)
+		var refused *Refusal
+		if errors.As(err, &refused) {
+			isWaiting = true
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if len(own) == 0 || slices.ContainsFunc(fates, func(fate filing.Fate) bool { return fate != filing.FateGoes }) {
+			continue // it is missing
+		}
+		if err := q.Store.MarkFound(ctx, id); err != nil {
+			return false, err
+		}
+		q.Changes.Item(id)
+		q.Changes.Shows()
+	}
+	return isWaiting, nil
 }
 
 func (q *Queue) rest(ctx context.Context) {

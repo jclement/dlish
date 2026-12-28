@@ -400,7 +400,11 @@ func (q *Queue) readDetails(r *run, runner ytdlp.Runner) error {
 		if err != nil {
 			return err
 		}
-		return cmp.Or(q.Store.MergeItem(r.ctx, r.job, known.ID), errLeftOut)
+		if err := q.Store.MergeItem(r.ctx, r.job, known.ID); err != nil {
+			return err
+		}
+		q.Changes.Status() // that one may have been about to be deleted
+		return errLeftOut
 	}
 	if err != nil {
 		return err

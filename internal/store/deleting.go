@@ -254,6 +254,11 @@ func (s *Store) doom(ctx context.Context, tx *sql.Tx, video Candidate, withFiles
 			return nil, err
 		}
 		if !withFiles || !video.IsRecorded {
+			// It is done with, and noted all the same: a report counts every video that the person agreed to.
+			if _, err := tx.ExecContext(ctx, `INSERT INTO deletion_item (item_id, outcome, with_files) VALUES (?, 'gone', 0)
+				ON CONFLICT (item_id) DO UPDATE SET outcome = 'gone', with_files = 0, arrived_at = NULL`, video.ItemID); err != nil {
+				return nil, err
+			}
 			return &job, s.buryEntry(ctx, tx, video.ItemID)
 		}
 		// It is again what it was before someone asked for it once more.
@@ -312,6 +317,7 @@ const (
 	OutcomeGone    Outcome = "gone"
 	OutcomeKept    Outcome = "kept"    // its own file is not there as dlish left it, so all of it stays
 	OutcomeUnseen  Outcome = "unseen"  // dlish cannot look at its files, so all of it stays
+	OutcomeListed  Outcome = "listed"  // a subscription came to want it by itself before its turn
 	OutcomeStopped Outcome = "stopped" // someone stopped the deleting before its turn
 	OutcomeStuck   Outcome = "stuck"   // it counts as deleted, but some files could not be deleted yet
 )
@@ -319,7 +325,7 @@ const (
 // Deletion is how far the deleting is. Waiting are still to go, and the others in Total that no number here
 // counts are gone.
 type Deletion struct {
-	Total, Waiting, Kept, Unseen, Stopped, Stuck int
+	Total, Waiting, Kept, Unseen, Listed, Stopped, Stuck int
 }
 
 // GetDeletion returns how far the deleting is. All is zero if there is none, and none to report on.
@@ -336,6 +342,8 @@ func (s *Store) GetDeletion(ctx context.Context) (deletion Deletion, err error) 
 			deletion.Kept = count
 		case OutcomeUnseen:
 			deletion.Unseen = count
+		case OutcomeListed:
+			deletion.Listed = count
 		case OutcomeStopped:
 			deletion.Stopped = count
 		case OutcomeStuck:
@@ -469,6 +477,13 @@ func takeOff(ctx context.Context, tx *sql.Tx, itemID int64) (bool, error) {
 	return true, clearReport(ctx, tx)
 }
 
+// noteListed is takeOff for a video that dlish has and that a subscription wants by itself. No person said so, so
+// whoever agreed to delete it has to learn that it stays.
+func noteListed(ctx context.Context, tx *sql.Tx, itemID int64) error {
+	_, err := tx.ExecContext(ctx, "UPDATE deletion_item SET outcome = 'listed' WHERE item_id = ? AND outcome = ''", itemID)
+	return err
+}
+
 // KeepItem keeps a video that dlish has and that was to be deleted, because a person asked for it. It reports
 // false, and changes nothing, if that is not so.
 func (s *Store) KeepItem(ctx context.Context, itemID int64) (isKept bool, err error) {
@@ -501,6 +516,32 @@ func (s *Store) StopDeletion(ctx context.Context) error {
 	})
 	if err != nil {
 		return fmt.Errorf("stopping the deleting: %w", err)
+	}
+	return nil
+}
+
+// StoppedMissing returns the videos that StopDeletion kept and that count as missing, though files are on record. One
+// that waited to be fetched again does, and its old files may have come back: see MarkFound.
+func (s *Store) StoppedMissing(ctx context.Context) ([]int64, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT item_id FROM deletion_item JOIN item ON id = item_id
+		WHERE outcome = 'stopped' AND state = 'missing' AND EXISTS (SELECT 1 FROM file WHERE file.item_id = id) ORDER BY item_id`)
+	ids, err := collect(rows, err, func(row scanner) (id int64, err error) {
+		err = row.Scan(&id)
+		return id, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("looking for kept videos that count as missing: %w", err)
+	}
+	return ids, nil
+}
+
+// MarkFound records that the files of a missing video are there after all. Look at the disk first. It is not new,
+// so its times stay. Its library is that of the files, as someone may have asked for it in another one since.
+func (s *Store) MarkFound(ctx context.Context, itemID int64) error {
+	if _, err := s.db.ExecContext(ctx, `UPDATE item SET state = 'have',
+			library_id = COALESCE((SELECT library_id FROM file WHERE item_id = item.id AND kind = 'media'), library_id)
+		WHERE id = ? AND state = 'missing'`, itemID); err != nil {
+		return fmt.Errorf("marking item %d as found: %w", itemID, err)
 	}
 	return nil
 }

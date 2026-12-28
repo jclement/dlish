@@ -149,9 +149,19 @@ it("deletes shows and single videos together from Watch, and a whole season", as
 it("reports what was kept until someone has read it", async () => {
   const { world, user } = openApp("/settings");
   await screen.findByRole("heading", { name: "Settings" });
-  world.reportDeletion({ total: 5, waiting: 0, kept: 1, unseen: 2, stopped: 0, stuck: 0, unsubscribed: [] });
+  world.reportDeletion({
+    total: 6,
+    waiting: 0,
+    kept: 1,
+    unseen: 2,
+    listed: 1,
+    stopped: 0,
+    stuck: 0,
+    unsubscribed: [],
+  });
   expect(await screen.findByText(/1 video stayed, because someone changed or moved its file/)).toBeDefined();
   expect(screen.getByText(/2 videos stayed, because dlish cannot look at their files/)).toBeDefined();
+  expect(screen.getByText(/1 video stayed, because another subscription has come to want it/)).toBeDefined();
   expect(screen.getByText("Deleted 2 videos.")).toBeDefined();
   await press(user, "All right");
   await waitFor(() => expect(screen.queryByText(/1 video stayed/)).toBeNull());
@@ -238,18 +248,22 @@ it("stops half way, and says how many went, how many stayed and what ended", asy
   await press(user, "Delete the show and its files");
   await yes(user, /^Delete \d+ videos$/);
   const total = Number((await screen.findByText(/^Deleting \d+ videos$/)).textContent?.match(/\d+/)?.[0]);
+  // What was only in the queue is done with at once.
+  const queued = Number((await screen.findByText(/^\d+ of \d+ done$/)).textContent?.match(/\d+/)?.[0]);
+  expect(queued).toBeGreaterThan(0);
   act(() => world.tick());
-  await screen.findByText(`1 of ${total} done`);
+  await screen.findByText(`${queued + 1} of ${total} done`);
   await press(user, "Stop deleting");
-  expect(await screen.findByText("Deleted 1 video.")).toBeDefined();
+  const went = `Deleted ${queued + 1} videos.`;
+  expect(await screen.findByText(went)).toBeDefined();
   expect(
-    screen.getByText(new RegExp(`${total - 1} videos? stayed, because the deleting was stopped`)),
+    screen.getByText(new RegExp(`${total - queued - 1} videos? stayed, because the deleting was stopped`)),
   ).toBeDefined();
   expect(screen.getByText(/The subscription to Otter & Bean has ended all the same/)).toBeDefined();
   for (let i = 0; i < total; i++) act(() => world.tick());
-  expect(screen.getByText("Deleted 1 video.")).toBeDefined();
+  expect(screen.getByText(went)).toBeDefined();
   await press(user, "All right");
-  await waitFor(() => expect(screen.queryByText("Deleted 1 video.")).toBeNull());
+  await waitFor(() => expect(screen.queryByText(went)).toBeNull());
 });
 
 it("names the video in its answer, and says when old files go with one that waits", async () => {
