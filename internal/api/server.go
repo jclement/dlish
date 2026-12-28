@@ -49,6 +49,7 @@ type Server struct {
 	player   *player
 	origins  *http.CrossOriginProtection
 	export   exporter
+	imports  importList
 	searches chan struct{} // holds one for each search that runs
 }
 
@@ -74,6 +75,7 @@ func (s *Server) Run(ctx context.Context) {
 	s.writeExport(ctx)
 	s.feedEvents(ctx)
 	s.player.converter.Close()
+	s.imports.stop()
 	s.lookups.stop()
 	s.hub.close()
 }
@@ -105,6 +107,10 @@ func (s *Server) routes() []route {
 		{method: "GET", path: "/status", answer: s.getStatus},
 		{method: "GET", path: "/events", raw: s.getEvents},
 
+		{method: "POST", path: "/imports", answer: s.scanImport},
+		{method: "GET", path: "/imports/{id}", answer: s.getImport},
+		{method: "POST", path: "/imports/{id}", answer: s.saveImport},
+		{method: "DELETE", path: "/imports/{id}", answer: s.stopImport},
 		{method: "POST", path: "/lookup", answer: s.postLookup},
 		{method: "POST", path: "/lookup/{id}/preview", answer: s.postPreview},
 		{method: "GET", path: "/lookup/{id}/entries", answer: s.getEntries},

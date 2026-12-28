@@ -11,8 +11,8 @@ that Jellyfin reads without a plugin.
 - **Whole shows.** Paste a channel or playlist and take all of it, the newest few, everything since a
   date, or the ones you tick. Subscribe, and dlish checks it for new videos. A subscription can skip
   Shorts, replays, members-only videos, words in the title or lengths, and keep only the newest.
-- **Deletes only what it wrote.** Delete one video, a selection, or a whole show with its files. You see every
-  title first, and a file you put in or changed yourself stays, always.
+- **Deletes only files it manages.** Delete one video, a selection, or a whole show with its files. You see every
+  title first. Files you changed or kept under your control stay.
 - **Libraries and rules.** "If the channel is X or Y, file it in Kids." First match wins, and dlish
   always shows which rule matched and why.
 - **Move videos.** Open a library or show, or select videos in Watch and choose Move.
@@ -56,6 +56,14 @@ If you enable IPv6 for Docker, block the container from your home's IPv6 network
 devices there usually have public addresses, which dlish cannot tell from the internet.
 
 Locked out? `docker compose exec dlish dlish reset-password`
+
+### Import or rebuild a library
+
+In Everything, choose **Import from disk**. Pick a library and optionally a folder inside it.
+Review the videos found by `.info.json`, dlish NFO or a final `[id]` with a site you enter.
+Tick entries from `archive.txt` to have subscriptions skip them. Files stay in place. Only allow
+dlish to manage them if it may later move or delete them too. After a stop, scan again.
+Keep a config backup for subscriptions, watch history and settings.
 
 ### Going back after an update
 

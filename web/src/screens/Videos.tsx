@@ -9,6 +9,7 @@ import { Field, LoadError, Loading, useTitle } from "../ui/parts";
 import { Selectable, SelectButton, useSelection } from "../ui/selecting";
 import { EarlierCopy, hasEarlierCopy, percentOf, VideoRow } from "../ui/video";
 import { DeleteSelected } from "./DeleteQuestion";
+import { ImportVideos } from "./Import";
 
 const STATES: [string, string][] = [
   ["", "Everything"],
@@ -48,7 +49,10 @@ export function Videos({ search }: { search: ItemSearch }) {
   const pages = Math.max(1, Math.ceil(total / perPage));
   return (
     <div className="wrap pt-7">
-      <h1>Everything</h1>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h1>Everything</h1>
+        <ImportVideos />
+      </div>
       <div className="my-5 grid gap-4 md:grid-cols-[2fr_1fr_1fr]">
         <Field label="Search titles and channels">
           {(ids) => (

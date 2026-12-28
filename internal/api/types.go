@@ -645,3 +645,33 @@ type Moving struct {
 	Problem  string   `json:"problem,omitempty"`
 	Problems []string `json:"problems"`
 }
+
+// Imports keep the paths and file observations on the server.
+type ImportScan struct {
+	LibraryID int64  `json:"library_id"`
+	Folder    string `json:"folder"`
+	Site      string `json:"site"`
+}
+type ImportChoice struct {
+	Rows   []int `json:"rows"`
+	Manage bool  `json:"manage"`
+}
+type ImportEntry struct {
+	Path     string   `json:"path"`
+	Title    string   `json:"title"`
+	Site     string   `json:"site"`
+	VideoID  string   `json:"video_id"`
+	Source   string   `json:"source"`
+	Sidecars []string `json:"sidecars"`
+	Problem  string   `json:"problem"`
+	Relink   bool     `json:"relink"`
+	Saved    bool     `json:"saved"`
+}
+type ImportStatus struct {
+	ID      string        `json:"id"`
+	Phase   string        `json:"phase"`
+	Count   int           `json:"count"`
+	Total   int           `json:"total"`
+	Problem string        `json:"problem"`
+	Entries []ImportEntry `json:"entries"`
+}

@@ -787,6 +787,37 @@ export interface Moving {
   problem?: string;
   problems: string[];
 }
+/**
+ * Imports keep the paths and file observations on the server.
+ */
+export interface ImportScan {
+  library_id: number /* int64 */;
+  folder: string;
+  site: string;
+}
+export interface ImportChoice {
+  rows: number /* int */[];
+  manage: boolean;
+}
+export interface ImportEntry {
+  path: string;
+  title: string;
+  site: string;
+  video_id: string;
+  source: string;
+  sidecars: string[];
+  problem: string;
+  relink: boolean;
+  saved: boolean;
+}
+export interface ImportStatus {
+  id: string;
+  phase: string;
+  count: number /* int */;
+  total: number /* int */;
+  problem: string;
+  entries: ImportEntry[];
+}
 
 //////////
 // source: types_watch.go

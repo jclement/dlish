@@ -453,3 +453,37 @@ func (i info) onlyVideo() (info, bool) {
 	}
 	return nil, false
 }
+
+// ArchivedMedia reads only the public description. Download addresses,
+// thumbnails, cookies and paths in somebody else's archive are not instructions.
+func ArchivedMedia(data []byte) (model.Media, error) {
+	if !json.Valid(data) {
+		return model.Media{}, fmt.Errorf("invalid JSON")
+	}
+	i, err := parseInfo(data)
+	if err != nil {
+		return model.Media{}, err
+	}
+	if i.text("id") == "" || i.extractor() == "" {
+		return model.Media{}, fmt.Errorf("missing site or ID")
+	}
+	link := i.pageURL(&url.URL{})
+	if i.extractor() == "generic" && link.Host == "" {
+		return model.Media{}, fmt.Errorf("missing page address")
+	}
+	m := i.media(link)
+	m.Thumbnail, m.ChannelURL, m.AudioExt = "", "", ""
+	// A query or fragment may carry a signed address. Keep only the video
+	// identifier on YouTube, where it is part of the page address.
+	link.Fragment, link.RawFragment = "", ""
+	if link.RawQuery != "" {
+		if (link.Hostname() == "www.youtube.com" || link.Hostname() == "youtube.com") && link.Query().Get("v") == m.ID {
+			link.RawQuery = url.Values{"v": {m.ID}}.Encode()
+		} else {
+			m.URL = ""
+			return m, nil
+		}
+	}
+	m.URL = link.String()
+	return m, nil
+}

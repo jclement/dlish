@@ -17,6 +17,8 @@ import type {
   DeleteScope,
   Event,
   Hold,
+  ImportChoice,
+  ImportStatus,
   Item,
   Job,
   KeepPreview,
@@ -838,6 +840,8 @@ export class World {
     };
   }
 
+  importChoice?: ImportChoice;
+  private imported?: ImportStatus;
   private moves: Array<{ id: number; to: string; library: number }> = [];
   private movePlan(scope: MoveScope) {
     const items = scope.selection
@@ -1117,6 +1121,62 @@ export class World {
         const show = this.watching.show(query) ?? fail(notFound("show"));
         const subscription = this.shows.find(({ title }) => title === show.title);
         return { data: { ...show, ...(subscription ? { subscription_id: subscription.id } : {}) } };
+      }
+      case "POST /imports": {
+        this.importChoice = undefined;
+        const first = {
+          title: "Evening ferry",
+          path: "Trips/Evening ferry.mp4",
+          source: ".info.json",
+          site: "youtube",
+          video_id: "ferry",
+          problem: "",
+          relink: false,
+          saved: false,
+          sidecars: ["Evening ferry.info.json", "Evening ferry.en.srt"],
+        };
+        this.imported = {
+          id: "1",
+          phase: "ready",
+          count: 4,
+          total: 0,
+          problem: "",
+          entries: [
+            first,
+            {
+              ...first,
+              title: "Harbour",
+              path: "Harbour.mkv",
+              source: "dlish NFO",
+              video_id: "port",
+              sidecars: ["Harbour.nfo"],
+              relink: true,
+            },
+            { ...first, path: "Another copy.mp4", problem: "Already known.", sidecars: [] },
+            {
+              ...first,
+              title: "island",
+              path: "archive.txt",
+              source: "archive.txt",
+              video_id: "island",
+              sidecars: [],
+            },
+          ],
+        };
+        return { data: this.imported };
+      }
+      case "GET /imports/#":
+        return { data: this.imported };
+      case "DELETE /imports/#":
+        return { data: {} };
+      case "POST /imports/#": {
+        const choice = await body<ImportChoice>();
+        this.importChoice = choice;
+        if (this.imported) {
+          this.imported.phase = "done";
+          for (const [i, entry] of this.imported.entries.entries()) entry.saved = choice.rows.includes(i);
+        }
+        return { data: {} };
       }
       case "POST /move-preview":
         return { data: this.movePlan(await body()).plan };
