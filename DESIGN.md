@@ -173,11 +173,16 @@ nobody wanted, because that is how a check knows what is new.
 
 - **The database first.** The item becomes a tombstone (`deleted`), and its file records stay until the
   files are gone. If dlish stops in between, the next round finishes it. If someone asks for the video
-  again first, nothing is deleted. Files are not filed and deleted at the same time (`Queue.shelves`).
+  again first, nothing is deleted yet. Files are not filed and deleted at the same time (`Queue.shelves`).
 - **Only dlish's own files.** `file.found` marks one that was in the library before dlish came to file
   it. That one stays, and so does one whose size or time has changed, a symlink, whatever else is in the
   folder, and what the show shares. The folder goes only when it is empty. The time is read back from the
   disk after filing, and 2 seconds of difference count as none, because FAT and some network shares round.
+- **A new copy replaces the old one.** If a deleted video is asked for again before its files are gone, or after they
+  could not be deleted, the new copy may go to another folder. In the transaction that records it, the files that are
+  not part of it become `old` (`replaceFiles`), and only after that they are deleted by the same rules. Those that
+  cannot be deleted yet stay on record and are tried again every hour. Nothing shows them or counts them as the
+  video's. One that is the same on disk as a file that stays, under a name in other capitals, is left alone.
 - **The question comes from the same code.** `filing.Examine` says for each file what `filing.Remove` would
   do. If no file would go, nothing is deleted and the record stays: another disk may be mounted there, or a
   share or a restored backup may show other times than before. A video whose files are all gone can be taken

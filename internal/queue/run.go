@@ -332,9 +332,7 @@ func (q *Queue) succeeded(ctx context.Context, r *run) {
 		return // it says nothing about whether this yt-dlp can download
 	}
 	slog.Info("filed", "title", r.item.Media.Title, "site", r.job.Site)
-	if r.item.ShowID != 0 {
-		q.Tidy() // it may have taken the place of an older one
-	}
+	q.Tidy() // it may have taken the place of an older one, or of an earlier copy of itself
 	if r.version == "" {
 		return // filing only
 	}

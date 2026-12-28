@@ -238,3 +238,25 @@ func TestExamineGoesOnAfterAFileItCannotSee(t *testing.T) {
 		t.Errorf("without the disk: %v", err)
 	}
 }
+
+func TestIsAny(t *testing.T) {
+	library, result := filed(t, episode(), nil)
+	name := result.Files[0].Path
+	if err := os.Link(filepath.Join(library.Path, name), filepath.Join(library.Path, "SAME.mkv")); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		file   string
+		others []string
+		want   bool
+	}{
+		{"SAME.mkv", []string{"gone.mkv", name}, true},
+		{"SAME.mkv", []string{"gone.mkv", result.Files[1].Path}, false},
+		{"SAME.mkv", nil, false},
+		{"gone.mkv", []string{name}, false},
+	} {
+		if got, err := IsAny(library, test.file, test.others); err != nil || got != test.want {
+			t.Errorf("%s among %q: %v, %v", test.file, test.others, got, err)
+		}
+	}
+}

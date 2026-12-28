@@ -98,6 +98,33 @@ func Remove(library model.Library, files []File) (left []File, err error) {
 	return left, nil
 }
 
+// IsAny reports whether a file is the same one on disk as any of others. Many disks take names for equal that differ in
+// capitals or in how an accent is written, so comparing names does not tell.
+func IsAny(library model.Library, file string, others []string) (bool, error) {
+	root, err := openLibrary(library)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = root.Close() }()
+	info, err := root.Lstat(file)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("looking at %s: %w", file, err)
+	}
+	for _, other := range others {
+		its, err := root.Lstat(other)
+		if err == nil && os.SameFile(info, its) {
+			return true, nil
+		}
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return false, fmt.Errorf("looking at %s: %w", other, err)
+		}
+	}
+	return false, nil
+}
+
 // removeEmpty deletes a folder if nothing is in it. The disk itself refuses to delete one that holds
 // anything, so there is no gap between looking and deleting.
 func removeEmpty(root *os.Root, folder string) {

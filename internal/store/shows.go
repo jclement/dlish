@@ -744,7 +744,7 @@ func (s *Store) TotalsByShow(ctx context.Context) (map[int64]ShowTotals, error) 
 				WHERE job.item_id = item.id AND job.state IN ('queued', 'running', 'waiting', 'needs_user') AND NOT `+isNoted+`) THEN 1 END),
 			COUNT(CASE WHEN EXISTS (SELECT 1 FROM job WHERE job.item_id = item.id AND `+isNoted+`) THEN 1 END),
 			COUNT(CASE WHEN item.state = 'have' AND item.updated_at > ? THEN 1 END),
-			COALESCE(SUM((SELECT SUM(size) FROM file WHERE file.item_id = item.id)), 0)
+			COALESCE(SUM((SELECT SUM(size) FROM file WHERE file.item_id = item.id AND kind <> 'old')), 0)
 		FROM show_entry JOIN show ON show.id = show_entry.show_id AND show.subscribed = 1 JOIN item ON item.id = show_entry.item_id
 		GROUP BY show_entry.show_id`, s.now().Add(-24*time.Hour).UnixMilli())
 	_, err = collect(rows, err, func(row scanner) (id int64, err error) {

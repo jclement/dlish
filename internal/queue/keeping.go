@@ -223,18 +223,15 @@ func librariesOf(files []store.File) []int64 {
 	return ids
 }
 
-// removeFiles deletes what is on record of a deleted video, and then the record. If someone asked for
-// the video again meanwhile, it does nothing.
+// removeFiles deletes what is on record of a deleted video, and then the record. If someone asked for the video again
+// meanwhile, its files stay until a new copy is filed, which may turn out to be the same ones. Of a video that has a
+// new copy it deletes what is left of the earlier one.
 func (q *Queue) removeFiles(ctx context.Context, itemID int64) (Deleted, error) {
 	// Nothing may be filed meanwhile: it could be this video, or go to the folder that is now empty.
 	q.shelves.Lock()
 	defer q.shelves.Unlock()
 	var deleted Deleted
-	item, err := q.Store.GetItem(ctx, itemID)
-	if err != nil || item.State != model.ItemDeleted {
-		return deleted, err
-	}
-	recorded, err := q.Store.ListFiles(ctx, itemID)
+	recorded, err := q.Store.FilesToRemove(ctx, itemID)
 	if err != nil {
 		return deleted, err
 	}
@@ -245,7 +242,12 @@ func (q *Queue) removeFiles(ctx context.Context, itemID int64) (Deleted, error) 
 		}
 		var files []filing.File
 		for _, file := range recorded {
-			if file.LibraryID == id {
+			if file.LibraryID != id {
+				continue
+			}
+			if isInUse, err := q.isInUse(ctx, library, itemID, file); err != nil {
+				return deleted, err
+			} else if !isInUse {
 				files = append(files, asFiled(file))
 			}
 		}
@@ -259,6 +261,18 @@ func (q *Queue) removeFiles(ctx context.Context, itemID int64) (Deleted, error) 
 		}
 	}
 	return deleted, q.Store.ForgetFiles(ctx, itemID)
+}
+
+// isInUse reports whether a file of an earlier copy is on disk the same as one that stays.
+func (q *Queue) isInUse(ctx context.Context, library model.Library, itemID int64, file store.File) (bool, error) {
+	if file.Kind != store.FileOld {
+		return false, nil
+	}
+	others, err := q.Store.MayBeSame(ctx, itemID, file)
+	if err != nil {
+		return false, err
+	}
+	return filing.IsAny(library, file.Path, others)
 }
 
 // ---- What subscriptions keep ----
@@ -297,7 +311,7 @@ func (q *Queue) tidy(ctx context.Context, useDays bool) {
 	q.wakeDeletions() // a deleted show may have waited for that
 }
 
-// finishDeleting removes the files of every deleted video that still has some. Those on a disk that is
+// finishDeleting removes the files of every deleted video that still has some, and of earlier copies. Those on a disk that is
 // away wait until it is back.
 func (q *Queue) finishDeleting(ctx context.Context) error {
 	buried, err := q.Store.BuriedItems(ctx)
@@ -310,7 +324,7 @@ func (q *Queue) finishDeleting(ctx context.Context) error {
 	}
 	var failures []error
 	for _, id := range buried {
-		files, err := q.Store.ListFiles(ctx, id)
+		files, err := q.Store.FilesToRemove(ctx, id)
 		if err != nil {
 			return errors.Join(append(failures, err)...)
 		}

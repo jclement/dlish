@@ -165,8 +165,8 @@ func candidates(ctx context.Context, q querier, items, shows []int64, places []S
 			UNION SELECT i.id FROM item i JOIN place ON i.library_id = place.library_id AND i.series_key = place.series_key
 			UNION SELECT id FROM item WHERE show_id IN (SELECT id FROM whole)
 			UNION SELECT item_id FROM show_entry WHERE show_id IN (SELECT id FROM whole) AND wanted = 1 AND item_id IS NOT NULL)
-		SELECT i.id, i.title, (SELECT COALESCE(SUM(size), 0) FROM file WHERE item_id = i.id), i.published_at,
-			i.extractor || ' ' || i.video_id, COALESCE(i.library_id, 0), i.state, EXISTS (SELECT 1 FROM file WHERE item_id = i.id),
+		SELECT i.id, i.title, (SELECT COALESCE(SUM(size), 0) FROM file WHERE item_id = i.id AND kind <> 'old'), i.published_at,
+			i.extractor || ' ' || i.video_id, COALESCE(i.library_id, 0), i.state, EXISTS (SELECT 1 FROM file WHERE item_id = i.id AND kind <> 'old'),
 			job.id IS NOT NULL, EXISTS (SELECT 1 FROM filing_journal WHERE job_id = job.id),
 			-- Whoever picks a video knows the show it is filed with. A whole show has no say in its own videos.
 			(SELECT json_group_array(DISTINCT s.title) FROM show_entry e JOIN show s ON s.id = e.show_id
@@ -274,9 +274,9 @@ func (s *Store) doom(ctx context.Context, tx *sql.Tx, video Candidate, withFiles
 	return ended, err
 }
 
-// buryEntry deletes a video of which no file goes.
+// buryEntry deletes a video of which no file goes, except those of an earlier copy: that was deleted before.
 func (s *Store) buryEntry(ctx context.Context, tx *sql.Tx, id int64) error {
-	if _, err := tx.ExecContext(ctx, "DELETE FROM file WHERE item_id = ?", id); err != nil {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM file WHERE item_id = ? AND kind <> 'old'", id); err != nil {
 		return err
 	}
 	return s.bury(ctx, tx, id)
@@ -524,7 +524,7 @@ func (s *Store) StopDeletion(ctx context.Context) error {
 // that waited to be fetched again does, and its old files may have come back: see MarkFound.
 func (s *Store) StoppedMissing(ctx context.Context) ([]int64, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT item_id FROM deletion_item JOIN item ON id = item_id
-		WHERE outcome = 'stopped' AND state = 'missing' AND EXISTS (SELECT 1 FROM file WHERE file.item_id = id) ORDER BY item_id`)
+		WHERE outcome = 'stopped' AND state = 'missing' AND EXISTS (SELECT 1 FROM file WHERE file.item_id = id AND kind <> 'old') ORDER BY item_id`)
 	ids, err := collect(rows, err, func(row scanner) (id int64, err error) {
 		err = row.Scan(&id)
 		return id, err
