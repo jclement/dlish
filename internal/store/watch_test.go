@@ -181,6 +181,69 @@ func TestNextEpisode(t *testing.T) {
 	wantErr(t, err, ErrNotFound)
 }
 
+// Specials are season 0, which sorts first but must be chosen last.
+func TestSpecialsComeLast(t *testing.T) {
+	s, c := openTest(t)
+	ctx := t.Context()
+	special := addFiled(t, s, c, "special", kettle, 1, 100*time.Second)
+	one := addFiled(t, s, c, "one", kettle, 101, 100*time.Second)
+	two := addFiled(t, s, c, "two", kettle, 102, 100*time.Second)
+	_, err := s.db.ExecContext(ctx, "UPDATE item SET season = 0 WHERE id = ?", special)
+	must(t, err)
+	next := func(why string, want int64) {
+		t.Helper()
+		c.now = c.now.Add(time.Minute)
+		show, err := s.GetShow(ctx, 1, kettle)
+		must(t, err)
+		if show.NextID != want {
+			t.Errorf("%s: next is %d, not %d", why, show.NextID, want)
+		}
+	}
+	next("nothing seen", one)
+	must(t, s.SetWatched(ctx, []int64{two}, true))
+	next("the last is seen, but not the first", one)
+	must(t, s.SetWatched(ctx, []int64{two}, false))
+	must(t, s.SetWatched(ctx, []int64{one}, true))
+	c.now = c.now.Add(time.Minute)
+	must(t, s.SetWatched(ctx, []int64{special}, true))
+	next("a special in between", two)
+	must(t, s.SetWatched(ctx, []int64{two}, true))
+	next("all seen", one)
+	must(t, s.SetWatched(ctx, []int64{special}, false))
+	next("only the special is left", special)
+	must(t, s.SetWatched(ctx, []int64{two}, false))
+	_, err = s.SaveProgress(ctx, special, 50*time.Second, 100*time.Second)
+	must(t, err)
+	next("half way through the special", special)
+	for _, id := range []int64{special, two} { // neither leads into the other's order
+		if video, err := s.GetPlayable(ctx, id); err != nil || video.Next != nil {
+			t.Errorf("after %d comes %+v, %v", id, video.Next, err)
+		}
+	}
+}
+
+// A mark on a video that is not on disk would keep it from being deleted.
+func TestOnlyVideosOnDiskAreWatched(t *testing.T) {
+	s, c := openTest(t)
+	ctx := t.Context()
+	wanted := addItem(t, s, "wanted", boxingDay).ID
+	_, err := s.SaveProgress(ctx, wanted, time.Minute, time.Hour)
+	wantErr(t, err, ErrNotFound)
+	wantErr(t, s.SetWatched(ctx, []int64{wanted}, true), ErrNotFound)
+
+	filed := addFiled(t, s, c, "filed", "", 0, time.Hour)
+	must(t, s.SetWatched(ctx, []int64{filed}, true))
+	_, err = s.db.ExecContext(ctx, "DELETE FROM file WHERE item_id = ?", filed)
+	must(t, err)
+	_, err = s.db.ExecContext(ctx, "DELETE FROM item WHERE id = ?", filed)
+	must(t, err)
+	var left int
+	must(t, s.db.QueryRowContext(ctx, "SELECT count(*) FROM watch").Scan(&left))
+	if left != 0 {
+		t.Errorf("%d marks are left of a video that is gone", left)
+	}
+}
+
 func TestShowTitle(t *testing.T) {
 	for _, test := range []struct{ key, folder, channel, want string }{
 		{"youtube:channel:UCxxxx", "Old Name [UCxxxx]", "New Name", "New Name"},

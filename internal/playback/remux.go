@@ -45,11 +45,12 @@ func (i Info) RemuxPlaylist() string {
 		}
 		lengths[n] = max(end-start, time.Millisecond)
 	}
-	return playlist(lengths, HeaderName)
+	return playlist(lengths, HeaderName, 0)
 }
 
-// playlist is an HLS playlist of a finished video, with the names PieceName gives.
-func playlist(lengths []time.Duration, header string) string {
+// playlist is an HLS playlist of a finished video, with the names pieceName gives. A player begins at this
+// time by itself, without asking for the start first.
+func playlist(lengths []time.Duration, header string, at time.Duration) string {
 	longest := time.Second
 	for _, length := range lengths {
 		longest = max(longest, length)
@@ -57,6 +58,9 @@ func playlist(lengths []time.Duration, header string) string {
 	var text strings.Builder
 	fmt.Fprintf(&text, "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n"+
 		"#EXT-X-TARGETDURATION:%d\n#EXT-X-MAP:URI=%q\n", int64((longest+time.Second-1)/time.Second), header)
+	if at > 0 {
+		fmt.Fprintf(&text, "#EXT-X-START:TIME-OFFSET=%.3f,PRECISE=YES\n", at.Seconds())
+	}
 	for n, length := range lengths {
 		fmt.Fprintf(&text, "#EXTINF:%.3f,\n%s\n", length.Seconds(), pieceName(n))
 	}
@@ -85,22 +89,28 @@ func PieceNumber(name string) (n int, ok bool) {
 // Remuxer repackages. The zero value is not ready: use NewRemuxer.
 type Remuxer struct {
 	tools  Tools
+	dir    string
 	places chan struct{}
 }
 
-// NewRemuxer returns a Remuxer that runs a few programs at a time at most.
-func NewRemuxer(tools Tools) *Remuxer {
-	return &Remuxer{tools: tools, places: make(chan struct{}, remuxAtOnce)}
+// NewRemuxer returns a Remuxer that runs a few programs at a time at most. It uses dir for a moment, for
+// what a viewer does not take as fast as it is made.
+func NewRemuxer(tools Tools, dir string) *Remuxer {
+	return &Remuxer{tools: tools, dir: dir, places: make(chan struct{}, remuxAtOnce)}
 }
 
 // Header writes what a player needs before any piece.
 func (r *Remuxer) Header(ctx context.Context, source Source, to io.Writer) error {
-	return r.run(ctx, source, 0, func(header []byte, _ io.Reader) error {
-		if _, err := to.Write(header); err != nil {
-			return err
-		}
+	var header []byte
+	err := r.run(ctx, source, 0, func(made []byte, _ io.Reader) error {
+		header = made
 		return errEnough
 	})
+	if err != nil {
+		return err
+	}
+	_, err = to.Write(header)
+	return err
 }
 
 // errEnough says that the rest of ffmpeg's output is not wanted. It must then be stopped: with nobody
@@ -109,13 +119,40 @@ var errEnough = errors.New("no more is wanted")
 
 // Piece writes one piece. An error after the first write leaves it cut off, and the caller must not
 // let that pass for a whole one.
+//
+// The viewer gets it while it is made, but ffmpeg never waits for the viewer. Otherwise a few on slow lines
+// would hold every place, and everyone else would wait for them.
 func (r *Remuxer) Piece(ctx context.Context, source Source, n int, to io.Writer) error {
+	if checkRoom(r.dir) != nil {
+		return r.piece(ctx, source, n, to) // slower for others, but it plays
+	}
+	made, err := newSpool(r.dir)
+	if err != nil {
+		return fmt.Errorf("making room for a piece: %w", err)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		made.finish(r.piece(ctx, source, n, made))
+	}()
+	// The source and the spool are in use until the run has ended.
+	defer func() {
+		cancel()
+		<-ended
+		_ = made.file.Close()
+	}()
+	return made.copyTo(ctx, to)
+}
+
+func (r *Remuxer) piece(ctx context.Context, source Source, n int, to io.Writer) error {
 	return r.run(ctx, source, n, func(_ []byte, rest io.Reader) error {
 		_, err := io.Copy(to, rest)
 		return err
 	})
 }
 
+// run holds one of the places for as long as ffmpeg runs.
 func (r *Remuxer) run(ctx context.Context, source Source, n int, use func(header []byte, rest io.Reader) error) error {
 	if n >= len(source.Info.pieces) {
 		return fmt.Errorf("piece %d of %d: %w", n, len(source.Info.pieces), ErrNoPiece)
