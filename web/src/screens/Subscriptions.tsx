@@ -164,7 +164,7 @@ function Details({ id }: { id: number }) {
         </p>
       )}
       <LeftOutNote leftOut={subscription.left_out} />
-      {subscription.unclear_count > 0 && <p className="mt-2">{unclearText(subscription.unclear_count)}</p>}
+      {!!subscription.unclear_count && <p className="mt-2">{unclearText(subscription.unclear_count)}</p>}
       <Actions subscription={subscription} />
       <h3 className="mt-7 mb-3">Latest videos</h3>
       {latest.length ? (

@@ -331,9 +331,10 @@ export interface Subscription {
   keep_days: number /* int */; // keeps videos for so long after they arrive; zero is for ever
   delete_unwatched: boolean; // whether those limits also delete videos nobody has watched
   /**
-   * UnclearCount is how many videos stay although there are more than KeepLast, as in KeepPreview.
+   * UnclearCount is how many videos stay although there are more than KeepLast, as in KeepPreview. The list
+   * leaves it out.
    */
-  unclear_count: number /* int */;
+  unclear_count?: number /* int */;
   checking: boolean; // now
   checked_at?: string;
   next_check_at?: string;

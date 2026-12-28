@@ -175,6 +175,26 @@ func TestResumeAsksFirst(t *testing.T) {
 	}
 }
 
+// How many videos a limit cannot place is for the page of one subscription. The list would work it out for all.
+func TestUnclearCount(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	b := w.signedIn()
+	path, got := b.subscribeTo("one", "two")
+	for _, item := range got.Latest {
+		known, err := w.store.GetItem(t.Context(), item.ID)
+		w.must(err)
+		known.Media.PublishedAt = time.Time{}
+		w.must(w.store.UpdateItemMedia(t.Context(), item.ID, known.Media))
+	}
+	b.want(http.StatusOK, "PUT", path, SubscriptionChange{Keep: &KeepRequest{KeepLast: new(1), DeleteUnwatched: new(true)}}, &got)
+	var all []Subscription
+	b.want(http.StatusOK, "GET", "/subscriptions", nil, &all)
+	if got.UnclearCount != 2 || len(all) != 1 || all[0].UnclearCount != 0 {
+		t.Errorf("one: %d, in the list: %+v", got.UnclearCount, all)
+	}
+}
+
 // slowBody hands out its end only after something else has happened.
 type slowBody struct {
 	parts []string
