@@ -16,10 +16,17 @@ CREATE INDEX show_file_series ON show_file(library_id, series_key);
 -- What a person agreed to delete. It is done one video at a time, and goes on after a restart. The rows stay
 -- until all are done, so that progress can be shown, and those that need explaining until a person has read it.
 CREATE TABLE deletion_item (
-  item_id INTEGER PRIMARY KEY REFERENCES item(id) ON DELETE CASCADE,
-  outcome TEXT NOT NULL DEFAULT ''       -- empty while it waits, else store.Outcome
+  item_id    INTEGER PRIMARY KEY REFERENCES item(id) ON DELETE CASCADE,
+  outcome    TEXT NOT NULL DEFAULT '',   -- empty while it waits, else store.Outcome
+  with_files INTEGER NOT NULL,           -- 1 if the person was told that files of it go. Without that none does
+  arrived_at INTEGER                     -- the item's then. Another one now means that it was fetched again since
 ) STRICT;
 CREATE INDEX deletion_waiting ON deletion_item(item_id) WHERE outcome = '';
+
+-- Subscriptions that ended with it, for the report to someone who stops it half way.
+CREATE TABLE deletion_end (
+  show_id INTEGER PRIMARY KEY REFERENCES show(id) ON DELETE CASCADE
+) STRICT;
 
 -- Shows whose own files go once no video of theirs is left.
 CREATE TABLE deletion_show (

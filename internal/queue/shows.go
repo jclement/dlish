@@ -343,6 +343,7 @@ func (q *Queue) announce(tally store.Tally) {
 		q.Changes.Item(id)
 	}
 	q.Changes.Shows()
+	q.Changes.Status() // some may have been about to be deleted
 	q.Wake()
 }
 

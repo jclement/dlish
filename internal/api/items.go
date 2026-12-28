@@ -67,6 +67,9 @@ func (v *view) item(ctx context.Context, item store.Item) (Item, error) {
 		shown.Files = append(shown.Files, File{
 			Path: filepath.Join(v.libraries[file.LibraryID].Path, filepath.FromSlash(file.Path)), Kind: file.Kind, SizeBytes: file.Size})
 	}
+	if shown.IsDoomed, err = v.server.Store.IsDoomed(ctx, item.ID); err != nil {
+		return shown, err
+	}
 	job, err := v.server.Store.OpenJob(ctx, item.ID)
 	if errors.Is(err, store.ErrNotFound) {
 		return shown, nil

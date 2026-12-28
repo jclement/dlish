@@ -73,7 +73,11 @@ type Deleting struct {
 	Total   int `json:"total"`
 	Waiting int `json:"waiting"` // still to go
 	Kept    int `json:"kept"`    // stayed after all, as their file was changed or moved meanwhile
+	Unseen  int `json:"unseen"`  // stayed, as dlish could not look at their files
+	Stopped int `json:"stopped"` // stayed, as someone stopped the deleting before their turn
 	Stuck   int `json:"stuck"`   // files that could not be deleted yet; dlish tries again by itself
+	// Unsubscribed are the titles of the subscriptions that ended with it.
+	Unsubscribed []string `json:"unsubscribed"`
 	// Problem is a sentence if it cannot go on now, as when a disk is away.
 	Problem string `json:"problem,omitempty"`
 }
@@ -375,14 +379,16 @@ type DeletePlan struct {
 // PlannedVideo is one video of a DeletePlan.
 type PlannedVideo struct {
 	ItemID      int64      `json:"item_id"`
+	Key         string     `json:"key"` // tells it from another video that has its ID by the time of the answer
 	Title       string     `json:"title"`
 	PublishedAt *time.Time `json:"published_at,omitempty"`
 	SizeBytes   int64      `json:"size_bytes"`
-	IsWaiting   bool       `json:"is_waiting"` // not downloaded yet: it leaves the queue
+	IsWaiting   bool       `json:"is_waiting"` // waits to be downloaded: it leaves the queue
+	HasFiles    bool       `json:"has_files"`  // files of it go. One that waits can have some from an earlier time
 	WantedBy    []string   `json:"wanted_by"`  // the titles of other shows that want it
 	IsAsked     bool       `json:"is_asked"`   // someone added it by its own link
 	// Why is why it stays: "changed" (its file is not as dlish left it), "missing" (its file is not where dlish put
-	// it) or "filing" (it is being filed). Empty for one that goes.
+	// it), "filing" (it is being filed) or "unseen" (dlish cannot look at its files). Empty for one that goes.
 	Why string `json:"why,omitempty"`
 }
 
@@ -401,9 +407,16 @@ type DeleteRequest struct {
 // DeleteAgreement holds every video of the DeletePlan. If deleting would do anything else by now, nothing changes, and the
 // answer is an error with a fresh plan.
 type DeleteAgreement struct {
-	Goes   []int64 `json:"goes"`
-	Ticked []int64 `json:"ticked"` // of Choose
-	Stays  []int64 `json:"stays"`  // Stays, and those of Choose without a tick
+	Goes   []ShownVideo `json:"goes"`
+	Ticked []ShownVideo `json:"ticked"` // of Choose
+	Stays  []ShownVideo `json:"stays"`  // Stays, and those of Choose without a tick
+}
+
+// ShownVideo is a PlannedVideo as the person saw it.
+type ShownVideo struct {
+	ItemID   int64  `json:"item_id"`
+	Key      string `json:"key"`
+	HasFiles bool   `json:"has_files"`
 }
 
 // ---- Items and jobs ----
@@ -418,6 +431,8 @@ type Item struct {
 	AddedAt     time.Time       `json:"added_at"`
 	Files       []File          `json:"files"`
 	Job         *Job            `json:"job,omitempty"`
+	// IsDoomed is set if someone agreed to delete it and its turn has not come. Adding it again keeps it.
+	IsDoomed bool `json:"is_doomed,omitempty"`
 }
 
 // DeletePreview says what deleting a video would do now, file by file. If no file goes, deleting is refused.

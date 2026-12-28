@@ -46,7 +46,7 @@ func (s *Server) postDeletion(w http.ResponseWriter, r *http.Request) (any, erro
 		return nil, err
 	}
 	setDeadlines(w, planLimit) // a refusal looks at every file again
-	agreed := queue.Agreement{Goes: wanted.Agreed.Goes, Ticked: wanted.Agreed.Ticked, Stays: wanted.Agreed.Stays}
+	agreed := queue.Agreement{Goes: asShown(wanted.Agreed.Goes), Ticked: asShown(wanted.Agreed.Ticked), Stays: asShown(wanted.Agreed.Stays)}
 	// Once begun it is finished, even if the browser leaves.
 	err = s.Queue.StartDeletion(context.WithoutCancel(r.Context()), scope, agreed)
 	if !errors.Is(err, queue.ErrNotAgreed) {
@@ -58,6 +58,19 @@ func (s *Server) postDeletion(w http.ResponseWriter, r *http.Request) (any, erro
 	}
 	return nil, &failure{http.StatusConflict, Error{Code: codeConflict, Delete: &plan,
 		Message: "Something has changed since you were asked. Nothing was deleted. Look at the list again and choose."}}
+}
+
+func asShown(videos []ShownVideo) []queue.Shown {
+	shown := make([]queue.Shown, len(videos))
+	for i, video := range videos {
+		shown[i] = queue.Shown(video)
+	}
+	return shown
+}
+
+// postDeletionStop keeps every video whose turn has not come.
+func (s *Server) postDeletionStop(_ http.ResponseWriter, r *http.Request) (any, error) {
+	return s.thenStatus(r.Context(), s.Queue.StopDeletion(context.WithoutCancel(r.Context())))
 }
 
 // deleteDeletion takes the report on the last deletion off the screen.
@@ -114,16 +127,17 @@ func (s *Server) planDeletion(ctx context.Context, scope store.Scope) (DeletePla
 	return shown, nil
 }
 
-func plannedVideos(videos []store.Candidate) []PlannedVideo {
+func plannedVideos(videos []queue.DoomedVideo) []PlannedVideo {
 	shown := make([]PlannedVideo, len(videos))
 	for i, video := range videos {
-		shown[i] = plannedVideo(video)
+		shown[i] = plannedVideo(video.Candidate)
+		shown[i].HasFiles = video.HasFiles
 	}
 	return shown
 }
 
 func plannedVideo(video store.Candidate) PlannedVideo {
-	shown := PlannedVideo{ItemID: video.ItemID, Title: video.Title, SizeBytes: video.Bytes, IsWaiting: video.IsQueued,
+	shown := PlannedVideo{ItemID: video.ItemID, Key: video.Key, Title: video.Title, SizeBytes: video.Bytes, IsWaiting: video.IsQueued,
 		WantedBy: orEmpty(video.WantedBy), IsAsked: video.IsAsked}
 	if !video.PublishedAt.IsZero() {
 		shown.PublishedAt = &video.PublishedAt
@@ -137,5 +151,7 @@ func (s *Server) deleting(ctx context.Context) (*Deleting, error) {
 	if err != nil || deletion.Total == 0 {
 		return nil, err
 	}
-	return &Deleting{Total: deletion.Total, Waiting: deletion.Waiting, Kept: deletion.Kept, Stuck: deletion.Stuck, Problem: problem}, nil
+	ended, err := s.Store.EndedShows(ctx)
+	return &Deleting{Total: deletion.Total, Waiting: deletion.Waiting, Kept: deletion.Kept, Unseen: deletion.Unseen, Stopped: deletion.Stopped,
+		Stuck: deletion.Stuck, Unsubscribed: orEmpty(ended), Problem: problem}, err
 }

@@ -2,13 +2,17 @@
 //
 // findDoom decides what a request covers, for the question before it and for the deletion itself, so the two
 // cannot differ. BeginDeletion only notes what is to go. The queue then deletes one video after another with
-// DeleteItem, however long that takes. This file changes no disk.
+// DeleteAgreed, however long that takes. This file changes no disk.
+//
+// The newer wish wins: whoever asks for a video again meanwhile takes it off the list of what is to be deleted,
+// in the same transaction. See takeOff.
 package store
 
 import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/jclement/dlish/internal/model"
@@ -34,8 +38,12 @@ type Doom struct {
 // Candidate is a video that a Scope covers: it has files, or waits in the queue.
 type Candidate struct {
 	Spare
+	// Key is the site's name for the video. An ID can come to mean another one: see dropItem.
+	Key       string
 	LibraryID int64
 	State     model.ItemState
+	// IsRecorded is set if there are files on record. Those of a video that waits to be fetched again are from before.
+	IsRecorded bool
 	// IsQueued is set if it has an unfinished download, and IsFiling if that has begun to put files into the
 	// library, or stopped half way.
 	IsQueued, IsFiling bool
@@ -130,7 +138,7 @@ func placesOf(ctx context.Context, q querier, shows []int64, named []ShowPlace) 
 	})
 }
 
-// openJobs are the states of an unfinished download.
+// openJobs are the states of an unfinished job.
 const openJobs = "('queued', 'running', 'waiting', 'needs_user')"
 
 // candidates reads the videos picked by hand and those of whole shows: what is filed with the show, what the
@@ -157,7 +165,8 @@ func candidates(ctx context.Context, q querier, items, shows []int64, places []S
 			UNION SELECT i.id FROM item i JOIN place ON i.library_id = place.library_id AND i.series_key = place.series_key
 			UNION SELECT id FROM item WHERE show_id IN (SELECT id FROM whole)
 			UNION SELECT item_id FROM show_entry WHERE show_id IN (SELECT id FROM whole) AND wanted = 1 AND item_id IS NOT NULL)
-		SELECT i.id, i.title, (SELECT COALESCE(SUM(size), 0) FROM file WHERE item_id = i.id), i.published_at, COALESCE(i.library_id, 0), i.state,
+		SELECT i.id, i.title, (SELECT COALESCE(SUM(size), 0) FROM file WHERE item_id = i.id), i.published_at,
+			i.extractor || ' ' || i.video_id, COALESCE(i.library_id, 0), i.state, EXISTS (SELECT 1 FROM file WHERE item_id = i.id),
 			job.id IS NOT NULL, EXISTS (SELECT 1 FROM filing_journal WHERE job_id = job.id),
 			-- Whoever picks a video knows the show it is filed with. A whole show has no say in its own videos.
 			(SELECT json_group_array(DISTINCT s.title) FROM show_entry e JOIN show s ON s.id = e.show_id
@@ -167,7 +176,7 @@ func candidates(ctx context.Context, q querier, items, shows []int64, places []S
 			i.asked = 1 AND i.id NOT IN (SELECT id FROM picked) AND EXISTS (SELECT 1 FROM whole)
 				AND (i.show_id IS NULL OR EXISTS (SELECT 1 FROM show s WHERE s.id = i.show_id AND s.subscribed = 1))
 		FROM covered JOIN item i ON i.id = covered.id
-		LEFT JOIN job ON job.item_id = i.id AND job.state IN `+openJobs+`
+		LEFT JOIN job ON job.item_id = i.id AND job.kind = '`+JobDownload+`' AND job.state IN `+openJobs+`
 		WHERE i.state IN ('have', 'missing') OR job.id IS NOT NULL
 		ORDER BY i.channel COLLATE NOCASE, i.series_key, i.season, i.episode, i.published_at, i.id`, encoded...)
 	return collect(rows, err, scanCandidate)
@@ -176,8 +185,8 @@ func candidates(ctx context.Context, q querier, items, shows []int64, places []S
 func scanCandidate(row scanner) (one Candidate, err error) {
 	var published sql.NullInt64
 	var wantedBy string
-	if err := row.Scan(&one.ItemID, &one.Title, &one.Bytes, &published, &one.LibraryID, &one.State, &one.IsQueued, &one.IsFiling,
-		&wantedBy, &one.IsAsked); err != nil {
+	if err := row.Scan(&one.ItemID, &one.Title, &one.Bytes, &published, &one.Key, &one.LibraryID, &one.State, &one.IsRecorded,
+		&one.IsQueued, &one.IsFiling, &wantedBy, &one.IsAsked); err != nil {
 		return one, err
 	}
 	one.PublishedAt = fromMillis(published)
@@ -186,13 +195,16 @@ func scanCandidate(row scanner) (one Candidate, err error) {
 
 // ---- Beginning ----
 
+// Chosen are the videos that go, by ID, and whether the person was told that files of them go too.
+type Chosen map[int64]bool
+
 // BeginDeletion notes what is to be deleted: check gets what the scope covers and returns the videos that go, or
 // an error, and then nothing changes. All else happens at once: the subscriptions of whole shows end, videos
 // that wait or are being downloaded leave the queue and count as deleted, and those with files wait for
-// NextDeletion. It returns the jobs it ended, whose workers do not know yet.
+// DeleteAgreed. It returns the jobs it ended, whose workers do not know yet.
 //
 // It returns ErrFiling if a chosen video is just being filed.
-func (s *Store) BeginDeletion(ctx context.Context, scope Scope, check func(Doom) ([]int64, error)) (ended []Job, err error) {
+func (s *Store) BeginDeletion(ctx context.Context, scope Scope, check func(Doom) (Chosen, error)) (ended []Job, err error) {
 	err = s.inTx(ctx, func(tx *sql.Tx) error {
 		doom, err := findDoom(ctx, tx, scope)
 		if err != nil {
@@ -205,21 +217,21 @@ func (s *Store) BeginDeletion(ctx context.Context, scope Scope, check func(Doom)
 		if err := forgetReported(ctx, tx); err != nil {
 			return err
 		}
-		goes := make(map[int64]bool, len(chosen))
-		for _, id := range chosen {
-			goes[id] = true
-		}
 		for _, video := range doom.Videos {
-			if !goes[video.ItemID] {
+			withFiles, goes := chosen[video.ItemID]
+			if !goes {
 				continue
 			}
-			if job, err := s.doom(ctx, tx, video); err != nil {
+			if job, err := s.doom(ctx, tx, video, withFiles); err != nil {
 				return fmt.Errorf("item %d: %w", video.ItemID, err)
 			} else if job != nil {
 				ended = append(ended, *job)
 			}
 		}
-		return endShows(ctx, tx, doom)
+		if err := endShows(ctx, tx, doom); err != nil {
+			return err
+		}
+		return clearReport(ctx, tx)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("beginning to delete: %w", err)
@@ -227,24 +239,40 @@ func (s *Store) BeginDeletion(ctx context.Context, scope Scope, check func(Doom)
 	return ended, nil
 }
 
-// doom takes one video out of the queue, or else has its files wait for deletion.
-func (s *Store) doom(ctx context.Context, tx *sql.Tx, video Candidate) (*Job, error) {
-	if !video.IsQueued {
-		_, err := tx.ExecContext(ctx, `INSERT INTO deletion_item (item_id) VALUES (?)
-			ON CONFLICT (item_id) DO UPDATE SET outcome = ''`, video.ItemID)
-		return nil, err
-	}
+// doom takes one video out of the queue, and has its files wait for deletion if the person was told of them. If
+// not, those that turn up later stay: their records go.
+func (s *Store) doom(ctx context.Context, tx *sql.Tx, video Candidate, withFiles bool) (ended *Job, err error) {
 	if video.IsFiling {
 		return nil, ErrFiling
 	}
-	job, err := openJob(ctx, tx, video.ItemID)
-	if err != nil {
-		return nil, err
+	if video.IsQueued {
+		job, err := openJob(ctx, tx, video.ItemID)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.cancelJob(ctx, tx, job.ID); err != nil {
+			return nil, err
+		}
+		if !withFiles || !video.IsRecorded {
+			return &job, s.buryEntry(ctx, tx, video.ItemID)
+		}
+		// It is again what it was before someone asked for it once more.
+		if _, err := tx.ExecContext(ctx, "UPDATE item SET state = 'missing', updated_at = ? WHERE id = ?", s.now().UnixMilli(), video.ItemID); err != nil {
+			return nil, err
+		}
+		ended = &job
 	}
-	if err := s.cancelJob(ctx, tx, job.ID); err != nil {
-		return nil, err
+	_, err = tx.ExecContext(ctx, `INSERT INTO deletion_item (item_id, with_files, arrived_at) SELECT id, ?, arrived_at FROM item WHERE id = ?
+		ON CONFLICT (item_id) DO UPDATE SET outcome = '', with_files = excluded.with_files, arrived_at = excluded.arrived_at`, withFiles, video.ItemID)
+	return ended, err
+}
+
+// buryEntry deletes a video of which no file goes.
+func (s *Store) buryEntry(ctx context.Context, tx *sql.Tx, id int64) error {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM file WHERE item_id = ?", id); err != nil {
+		return err
 	}
-	return &job, s.bury(ctx, tx, video.ItemID)
+	return s.bury(ctx, tx, id)
 }
 
 // endShows ends the subscriptions of whole shows. They want nothing any more, so they keep no video that
@@ -252,6 +280,7 @@ func (s *Store) doom(ctx context.Context, tx *sql.Tx, video Candidate) (*Job, er
 func endShows(ctx context.Context, tx *sql.Tx, doom Doom) error {
 	for _, show := range doom.Shows {
 		for _, change := range []string{
+			"INSERT INTO deletion_end (show_id) SELECT id FROM show WHERE id = ? AND subscribed = 1 ON CONFLICT DO NOTHING",
 			"UPDATE show SET subscribed = 0, paused = 0, next_check_at = NULL, problem = '' WHERE id = ?",
 			"UPDATE show_entry SET wanted = 0, look_at = NULL WHERE show_id = ?",
 			`UPDATE item SET show_id = COALESCE((SELECT MIN(show_id) FROM show_entry WHERE item_id = item.id AND wanted = 1), show_id)
@@ -278,50 +307,192 @@ type Outcome string
 
 // The outcomes.
 const (
-	OutcomeGone  Outcome = "gone"
-	OutcomeKept  Outcome = "kept"  // its own file is not there as dlish left it, so all of it stays
-	OutcomeStuck Outcome = "stuck" // it counts as deleted, but some files could not be deleted yet
+	OutcomeGone    Outcome = "gone"
+	OutcomeKept    Outcome = "kept"    // its own file is not there as dlish left it, so all of it stays
+	OutcomeUnseen  Outcome = "unseen"  // dlish cannot look at its files, so all of it stays
+	OutcomeStopped Outcome = "stopped" // someone stopped the deleting before its turn
+	OutcomeStuck   Outcome = "stuck"   // it counts as deleted, but some files could not be deleted yet
 )
 
-// Deletion is how far the deleting is.
+// Deletion is how far the deleting is. Waiting are still to go, and the others in Total that no number here
+// counts are gone.
 type Deletion struct {
-	Total, Waiting, Kept, Stuck int
+	Total, Waiting, Kept, Unseen, Stopped, Stuck int
 }
 
 // GetDeletion returns how far the deleting is. All is zero if there is none, and none to report on.
 func (s *Store) GetDeletion(ctx context.Context) (deletion Deletion, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(outcome = ''), 0), COALESCE(SUM(outcome = 'kept'), 0), COALESCE(SUM(outcome = 'stuck'), 0)
-		FROM deletion_item`).Scan(&deletion.Total, &deletion.Waiting, &deletion.Kept, &deletion.Stuck)
+	rows, err := s.db.QueryContext(ctx, "SELECT outcome, COUNT(*) FROM deletion_item GROUP BY outcome")
+	_, err = collect(rows, err, func(row scanner) (outcome Outcome, err error) {
+		var count int
+		err = row.Scan(&outcome, &count)
+		deletion.Total += count
+		switch outcome {
+		case "":
+			deletion.Waiting = count
+		case OutcomeKept:
+			deletion.Kept = count
+		case OutcomeUnseen:
+			deletion.Unseen = count
+		case OutcomeStopped:
+			deletion.Stopped = count
+		case OutcomeStuck:
+			deletion.Stuck = count
+		case OutcomeGone:
+		}
+		return outcome, err
+	})
 	if err != nil {
 		return deletion, fmt.Errorf("reading how far deleting is: %w", err)
 	}
 	return deletion, nil
 }
 
+// EndedShows returns the titles of the subscriptions that ended with the deleting and did not come back.
+func (s *Store) EndedShows(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT COALESCE(NULLIF(title, ''), url) FROM show JOIN deletion_end ON show_id = id
+		WHERE subscribed = 0 ORDER BY title COLLATE NOCASE, id`)
+	titles, err := collect(rows, err, func(row scanner) (title string, err error) {
+		err = row.Scan(&title)
+		return title, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("looking for ended subscriptions: %w", err)
+	}
+	return titles, nil
+}
+
+// Waiting is a video that is still to be deleted.
+type Waiting struct {
+	ItemID int64
+	// WithFiles is set if the person was told that files of it go. If not, and there are some after all, it stays.
+	WithFiles bool
+}
+
 // WaitingDeletions returns the videos that are still to be deleted, in the order they came to be known.
-func (s *Store) WaitingDeletions(ctx context.Context) ([]int64, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT item_id FROM deletion_item WHERE outcome = '' ORDER BY item_id")
-	ids, err := collect(rows, err, func(row scanner) (id int64, err error) {
-		err = row.Scan(&id)
-		return id, err
+func (s *Store) WaitingDeletions(ctx context.Context) ([]Waiting, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT item_id, with_files FROM deletion_item WHERE outcome = '' ORDER BY item_id")
+	waiting, err := collect(rows, err, func(row scanner) (one Waiting, err error) {
+		err = row.Scan(&one.ItemID, &one.WithFiles)
+		return one, err
 	})
 	if err != nil {
 		return nil, fmt.Errorf("looking for videos to delete: %w", err)
 	}
-	return ids, nil
+	return waiting, nil
 }
 
-// NoteDeletion records what became of a video. Once none waits and none needs explaining, all is forgotten.
-func (s *Store) NoteDeletion(ctx context.Context, itemID int64, outcome Outcome) error {
-	err := s.inTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, "UPDATE deletion_item SET outcome = ? WHERE item_id = ?", outcome, itemID); err != nil {
+// IsDoomed reports whether a video is still to be deleted.
+func (s *Store) IsDoomed(ctx context.Context, itemID int64) (isDoomed bool, err error) {
+	if err := s.db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM deletion_item WHERE item_id = ? AND outcome = '')", itemID).Scan(&isDoomed); err != nil {
+		return false, fmt.Errorf("looking whether item %d is to be deleted: %w", itemID, err)
+	}
+	return isDoomed, nil
+}
+
+// DeleteAgreed turns a video into a tombstone if it is still to be deleted, and reports whether it is one now. It
+// asks here and not before, because someone may ask for the video or stop the deleting at any moment. It returns
+// ErrJobOpen, and changes nothing, while something else is being done with the video.
+func (s *Store) DeleteAgreed(ctx context.Context, itemID int64) (isDeleted bool, err error) {
+	err = s.inTx(ctx, func(tx *sql.Tx) error {
+		var withFiles, isNewer bool
+		var state model.ItemState
+		err := tx.QueryRowContext(ctx, `SELECT with_files, state = 'have' AND item.arrived_at IS NOT deletion_item.arrived_at, state
+			FROM deletion_item JOIN item ON id = item_id WHERE item_id = ? AND outcome = ''`, itemID).Scan(&withFiles, &isNewer, &state)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, "DELETE FROM deletion_item WHERE NOT EXISTS (SELECT 1 FROM deletion_item WHERE outcome <> 'gone')")
-		return err
+		if state == model.ItemDeleted { // by another way, or before dlish stopped
+			isDeleted = true
+			return nil
+		}
+		if isNewer || state != model.ItemHave && state != model.ItemMissing {
+			_, err := takeOff(ctx, tx, itemID)
+			return err
+		}
+		if _, err := openJob(ctx, tx, itemID); err == nil {
+			return ErrJobOpen
+		} else if !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		isDeleted = true
+		if !withFiles {
+			return s.buryEntry(ctx, tx, itemID)
+		}
+		return s.bury(ctx, tx, itemID)
+	})
+	if err != nil {
+		return false, fmt.Errorf("deleting item %d: %w", itemID, err)
+	}
+	return isDeleted, nil
+}
+
+// NoteDeletion records what became of a video that waited. Once none waits and none needs explaining, all is
+// forgotten.
+func (s *Store) NoteDeletion(ctx context.Context, itemID int64, outcome Outcome) error {
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, "UPDATE deletion_item SET outcome = ? WHERE item_id = ? AND outcome = ''", outcome, itemID); err != nil {
+			return err
+		}
+		return clearReport(ctx, tx)
 	})
 	if err != nil {
 		return fmt.Errorf("noting that item %d was deleted: %w", itemID, err)
+	}
+	return nil
+}
+
+// ---- Thinking again ----
+
+// takeOff takes a video off the list of what is to be deleted, because someone wants it after all, and reports
+// whether it was on it. Everything that makes a video wanted calls it in its own transaction.
+func takeOff(ctx context.Context, tx *sql.Tx, itemID int64) (bool, error) {
+	result, err := tx.ExecContext(ctx, "DELETE FROM deletion_item WHERE item_id = ? AND outcome IN ('', 'stuck')", itemID)
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	if err != nil || count == 0 {
+		return false, err
+	}
+	return true, clearReport(ctx, tx)
+}
+
+// KeepItem keeps a video that dlish has and that was to be deleted, because a person asked for it. It reports
+// false, and changes nothing, if that is not so.
+func (s *Store) KeepItem(ctx context.Context, itemID int64) (isKept bool, err error) {
+	err = s.inTx(ctx, func(tx *sql.Tx) error {
+		item, err := getItem(ctx, tx, itemID)
+		if err != nil || item.State != model.ItemHave {
+			return err
+		}
+		if isKept, err = takeOff(ctx, tx, itemID); err != nil || !isKept {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, "UPDATE item SET asked = 1 WHERE id = ?", itemID)
+		return err
+	})
+	if err != nil {
+		return false, fmt.Errorf("keeping item %d: %w", itemID, err)
+	}
+	return isKept, nil
+}
+
+// StopDeletion keeps every video whose turn has not come. What ended with the deleting stays ended.
+func (s *Store) StopDeletion(ctx context.Context) error {
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		// One that is deleted already is only waiting for its files to go.
+		if _, err := tx.ExecContext(ctx, `UPDATE deletion_item SET outcome = 'stopped' WHERE outcome = ''
+			AND item_id NOT IN (SELECT id FROM item WHERE state = 'deleted')`); err != nil {
+			return err
+		}
+		return forgetKeptShows(ctx, tx)
+	})
+	if err != nil {
+		return fmt.Errorf("stopping the deleting: %w", err)
 	}
 	return nil
 }
@@ -336,7 +507,20 @@ func (s *Store) ForgetDeletion(ctx context.Context) error {
 
 func forgetReported(ctx context.Context, q querier) error {
 	_, err := q.ExecContext(ctx, "DELETE FROM deletion_item WHERE NOT EXISTS (SELECT 1 FROM deletion_item WHERE outcome = '')")
-	return err
+	return errors.Join(err, clearReport(ctx, q))
+}
+
+// clearReport drops a report that has nothing to explain.
+func clearReport(ctx context.Context, q querier) error {
+	for _, change := range []string{
+		"DELETE FROM deletion_item WHERE NOT EXISTS (SELECT 1 FROM deletion_item WHERE outcome <> 'gone')",
+		"DELETE FROM deletion_end WHERE NOT EXISTS (SELECT 1 FROM deletion_item)",
+	} {
+		if _, err := q.ExecContext(ctx, change); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ---- A show's own files ----
@@ -351,16 +535,11 @@ type EmptyShow struct {
 // forgotten: some stayed, or the show was added again. One with files that wait to be deleted waits as well.
 func (s *Store) EmptyShows(ctx context.Context) (empty []EmptyShow, err error) {
 	err = s.inTx(ctx, func(tx *sql.Tx) error {
-		// A video that is missing may be on another disk, so it counts while its files are on record.
-		const its = "SELECT 1 FROM item i WHERE i.library_id = d.library_id AND i.series_key = d.series_key AND "
-		const isThere = "(i.state = 'have' OR EXISTS (SELECT 1 FROM file WHERE item_id = i.id))"
-		if _, err := tx.ExecContext(ctx, `DELETE FROM deletion_show AS d WHERE EXISTS (`+its+isThere+` AND i.state <> 'deleted'
-				AND NOT EXISTS (SELECT 1 FROM deletion_item WHERE item_id = i.id AND outcome = ''))
-			OR EXISTS (`+its+`EXISTS (SELECT 1 FROM job WHERE item_id = i.id AND state IN `+openJobs+`))`); err != nil {
+		if err := forgetKeptShows(ctx, tx); err != nil {
 			return err
 		}
 		rows, err := tx.QueryContext(ctx, `SELECT d.library_id, d.series_key, f.folder FROM deletion_show d
-			JOIN show_folder f ON f.library_id = d.library_id AND f.series_key = d.series_key WHERE NOT EXISTS (`+its+isThere+`)`)
+			JOIN show_folder f ON f.library_id = d.library_id AND f.series_key = d.series_key WHERE NOT EXISTS (`+itsItems+isThere+`)`)
 		empty, err = collect(rows, err, func(row scanner) (one EmptyShow, err error) {
 			err = row.Scan(&one.LibraryID, &one.SeriesKey, &one.Folder)
 			return one, err
@@ -371,6 +550,21 @@ func (s *Store) EmptyShows(ctx context.Context) (empty []EmptyShow, err error) {
 		return nil, fmt.Errorf("looking for shows without videos: %w", err)
 	}
 	return empty, nil
+}
+
+const (
+	// itsItems is SQL for the items of a deletion_show d.
+	itsItems = "SELECT 1 FROM item i WHERE i.library_id = d.library_id AND i.series_key = d.series_key AND "
+	// isThere holds for one that has files. A missing one may be on another disk, so it counts while they are on record.
+	isThere = "(i.state = 'have' OR EXISTS (SELECT 1 FROM file WHERE item_id = i.id))"
+)
+
+// forgetKeptShows drops the deleted shows of which a video stays or is wanted again. Their own files stay too.
+func forgetKeptShows(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `DELETE FROM deletion_show AS d WHERE EXISTS (`+itsItems+isThere+` AND i.state <> 'deleted'
+			AND NOT EXISTS (SELECT 1 FROM deletion_item WHERE item_id = i.id AND outcome = ''))
+		OR EXISTS (`+itsItems+`EXISTS (SELECT 1 FROM job WHERE item_id = i.id AND state IN `+openJobs+`))`)
+	return err
 }
 
 // ListShowFiles returns the files of a show itself that dlish wrote.

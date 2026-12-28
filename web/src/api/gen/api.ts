@@ -85,7 +85,13 @@ export interface Deleting {
   total: number /* int */;
   waiting: number /* int */; // still to go
   kept: number /* int */; // stayed after all, as their file was changed or moved meanwhile
+  unseen: number /* int */; // stayed, as dlish could not look at their files
+  stopped: number /* int */; // stayed, as someone stopped the deleting before their turn
   stuck: number /* int */; // files that could not be deleted yet; dlish tries again by itself
+  /**
+   * Unsubscribed are the titles of the subscriptions that ended with it.
+   */
+  unsubscribed: string[];
   /**
    * Problem is a sentence if it cannot go on now, as when a disk is away.
    */
@@ -474,15 +480,17 @@ export interface DeletePlan {
  */
 export interface PlannedVideo {
   item_id: number /* int64 */;
+  key: string; // tells it from another video that has its ID by the time of the answer
   title: string;
   published_at?: string;
   size_bytes: number /* int64 */;
-  is_waiting: boolean; // not downloaded yet: it leaves the queue
+  is_waiting: boolean; // waits to be downloaded: it leaves the queue
+  has_files: boolean; // files of it go. One that waits can have some from an earlier time
   wanted_by: string[]; // the titles of other shows that want it
   is_asked: boolean; // someone added it by its own link
   /**
    * Why is why it stays: "changed" (its file is not as dlish left it), "missing" (its file is not where dlish put
-   * it) or "filing" (it is being filed). Empty for one that goes.
+   * it), "filing" (it is being filed) or "unseen" (dlish cannot look at its files). Empty for one that goes.
    */
   why?: string;
 }
@@ -505,9 +513,17 @@ export interface DeleteRequest {
  * answer is an error with a fresh plan.
  */
 export interface DeleteAgreement {
-  goes: number /* int64 */[];
-  ticked: number /* int64 */[]; // of Choose
-  stays: number /* int64 */[]; // Stays, and those of Choose without a tick
+  goes: ShownVideo[];
+  ticked: ShownVideo[]; // of Choose
+  stays: ShownVideo[]; // Stays, and those of Choose without a tick
+}
+/**
+ * ShownVideo is a PlannedVideo as the person saw it.
+ */
+export interface ShownVideo {
+  item_id: number /* int64 */;
+  key: string;
+  has_files: boolean;
 }
 /**
  * Item is a video dlish knows, with its unfinished job if there is one.
@@ -521,6 +537,10 @@ export interface Item {
   added_at: string;
   files: File[];
   job?: Job;
+  /**
+   * IsDoomed is set if someone agreed to delete it and its turn has not come. Adding it again keeps it.
+   */
+  is_doomed?: boolean;
 }
 /**
  * DeletePreview says what deleting a video would do now, file by file. If no file goes, deleting is refused.

@@ -52,16 +52,18 @@ func (w *world) plan(scope store.Scope) DeletePlan {
 	return plan
 }
 
+func shownAs(videos []DoomedVideo) (shown []Shown) {
+	for _, video := range videos {
+		shown = append(shown, Shown{video.ItemID, video.Key, video.HasFiles})
+	}
+	return shown
+}
+
 // yesTo is the answer of someone who reads the question and ticks nothing.
-func yesTo(plan DeletePlan) (agreed Agreement) {
-	for _, video := range plan.Goes {
-		agreed.Goes = append(agreed.Goes, video.ItemID)
-	}
-	for _, video := range plan.Choose {
-		agreed.Stays = append(agreed.Stays, video.ItemID)
-	}
+func yesTo(plan DeletePlan) Agreement {
+	agreed := Agreement{Goes: shownAs(plan.Goes), Stays: shownAs(plan.Choose)}
 	for _, video := range plan.Stays {
-		agreed.Stays = append(agreed.Stays, video.ItemID)
+		agreed.Stays = append(agreed.Stays, Shown{ItemID: video.ItemID, Key: video.Key})
 	}
 	return agreed
 }
@@ -89,7 +91,7 @@ func (w *world) isThere(name string) bool {
 	return err == nil
 }
 
-func titles(videos []store.Candidate) (got []string) {
+func titles(videos []DoomedVideo) (got []string) {
 	for _, video := range videos {
 		got = append(got, video.Title)
 	}
@@ -238,7 +240,7 @@ func TestDeletionIsWhatWasShown(t *testing.T) {
 	if len(plan.Choose) != 1 {
 		t.Fatalf("plan: %+v", plan)
 	}
-	w.must(w.queue.StartDeletion(t.Context(), scope, Agreement{Ticked: []int64{plan.Choose[0].ItemID}}))
+	w.must(w.queue.StartDeletion(t.Context(), scope, Agreement{Ticked: shownAs(plan.Choose)}))
 	w.untilDeleted()
 	if left := w.ids(show, model.ItemHave); len(left) != 0 {
 		t.Errorf("left %q", left)
@@ -385,7 +387,7 @@ func TestDeleteAFewVideos(t *testing.T) {
 	if len(plan.ShowFiles)+len(plan.Shows) != 0 || !slices.Equal(titles(plan.Goes), []string{"Video a", "Video b"}) {
 		t.Errorf("plan: %+v", plan)
 	}
-	if err := w.queue.StartDeletion(t.Context(), scope, Agreement{Stays: tally.Added[:2]}); err == nil {
+	if err := w.queue.StartDeletion(t.Context(), scope, Agreement{Stays: shownAs(plan.Goes)}); err == nil {
 		t.Error("nothing was chosen, and it began")
 	}
 	w.must(w.queue.StartDeletion(t.Context(), scope, yesTo(plan)))

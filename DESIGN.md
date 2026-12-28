@@ -190,15 +190,27 @@ video goes the way above.
   what it filed, and what waits for it. Its videos in another library are covered too, and named.
 - **Three lists.** What goes. What goes only if the person ticks it: videos another show also wants, and in a
   whole show those somebody asked for one by one. What stays: a video whose own file was changed or is
-  missing, and one that is being filed or stopped half way through that.
+  missing, one that is being filed or stopped half way through that, and one with a file that cannot be looked
+  at. That last kind never holds up the others; only a library that is away as a whole does.
 - **What was told is what happens.** The answer (`queue.Agreement`) holds every video of the three lists. If
-  one would now go or stay in another way, or is new, nothing changes and the answer is a fresh question.
+  one would now go or stay in another way, or is new, nothing changes and the answer is a fresh question. It
+  names each by its ID and the site's key, as an ID can come to mean another video.
+- **No file goes that was not told of.** A video in the queue can have files from an earlier time, and a lost one
+  can come back. If the question named them (`has_files`), they go. If not, they stay, and dlish drops its record
+  of them, so that no later round deletes them. "In the queue" means a job of the kind `download`.
 - **The answer is quick, the work is not.** `BeginDeletion` is one transaction: subscriptions end, waiting and
   running downloads stop, and the filed videos go on a list (`deletion_item`). It looks at no file.
   `keepDeleting` then takes one video at a time and rests between them, so that a network share and other
   writes get their turn. It looks at the files once more just before, and keeps the video if its own file has
   changed or gone meanwhile. The list survives a restart. A library that is away holds up only its own videos.
-- **What did not go is said** on every page until someone dismisses it.
+- **The newer wish wins.** Whoever asks for a video after the yes, or adds a list that has it, takes it off the
+  list in the same transaction (`takeOff`). `DeleteAgreed` looks at the list in the transaction that marks the
+  video as deleted, so there is no moment in between: either it stays, or it is deleted already and is fetched
+  again. As a second safeguard the list notes when the video had arrived. If it has arrived again since, it
+  stays. A show that is added again keeps its own files.
+- **Stop** (`StopDeletion`) keeps every video whose turn has not come. The one whose files are just going is
+  finished. A subscription that ended with the deleting stays ended, and the report says so (`deletion_end`).
+- **What did not go is said**, with the reason, on every page until someone dismisses it.
 - **The show's own files** (`tvshow.nfo`, poster, fanart) are on record since `0006_deleting.sql` (`show_file`),
   with size and time, if dlish wrote them. When a whole show is deleted and no video of it is left, they go by
   the same rules, and then the folder if it is empty. Those from before that have no record, so they stay, and

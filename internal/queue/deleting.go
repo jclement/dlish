@@ -29,13 +29,14 @@ const (
 	WhyChanged Why = "changed" // dlish did not write the video's own file, or it has changed since
 	WhyMissing Why = "missing" // the file is not where dlish put it: moved, or on another disk
 	WhyFiling  Why = "filing"  // it is being put into the library, or that stopped half way
+	WhyUnseen  Why = "unseen"  // a file of it cannot be looked at, as in a folder without permission to read
 )
 
 // DeletePlan is what deleting comes to.
 type DeletePlan struct {
-	Goes []store.Candidate
+	Goes []DoomedVideo
 	// Choose are videos that go only if a person says so for each: see store.Candidate.NeedsChoice.
-	Choose []store.Candidate
+	Choose []DoomedVideo
 	Stays  []StayingVideo
 	// LeftFiles are files that stay although their video goes or may go, as full paths: dlish did not write them,
 	// or they have changed since.
@@ -44,6 +45,13 @@ type DeletePlan struct {
 	Shows     []store.Show // that go as a whole
 	// IsUnsure is set if nobody noted whether dlish wrote some of the files that go.
 	IsUnsure bool
+}
+
+// DoomedVideo is a video that goes, or may go. Its Bytes are those of the files that go.
+type DoomedVideo struct {
+	store.Candidate
+	// HasFiles is set if files of it go. One that waits in the queue can have some from an earlier time.
+	HasFiles bool
 }
 
 // StayingVideo is a video that cannot be deleted now.
@@ -76,27 +84,46 @@ func (q *Queue) PlanDeletion(ctx context.Context, scope store.Scope) (DeletePlan
 		return plan, err
 	}
 	for _, video := range doom.Videos {
-		id := video.ItemID
-		if video.IsFiling {
-			plan.Stays = append(plan.Stays, StayingVideo{video, WhyFiling})
-			continue
-		}
-		if video.IsQueued {
-			video.Bytes = 0
-		} else if why := whyStays(video.State, files[id], fates[id]); why != "" {
-			plan.Stays = append(plan.Stays, StayingVideo{video, why})
-			continue
-		} else if err := q.addFiles(ctx, &plan, &video, files[id], fates[id]); err != nil {
+		if err := q.planVideo(ctx, &plan, video, files[video.ItemID], fates[video.ItemID]); err != nil {
 			return plan, err
-		}
-		if video.NeedsChoice() {
-			plan.Choose = append(plan.Choose, video)
-		} else {
-			plan.Goes = append(plan.Goes, video)
 		}
 	}
 	plan.ShowFiles, err = q.planShowFiles(ctx, doom.Places)
 	return plan, err
+}
+
+// planVideo puts a video where it belongs in the plan. One that waits in the queue always leaves it. What is there of
+// it from an earlier time goes by the same rules as other files, and else stays.
+func (q *Queue) planVideo(ctx context.Context, plan *DeletePlan, video store.Candidate, files []store.File, fates []filing.Fate) error {
+	state := video.State
+	if video.IsQueued {
+		state = model.ItemMissing
+	}
+	why := whyStays(state, files, fates)
+	switch {
+	case video.IsFiling:
+		plan.Stays = append(plan.Stays, StayingVideo{video, WhyFiling})
+		return nil
+	case why != "" && !video.IsQueued:
+		plan.Stays = append(plan.Stays, StayingVideo{video, why})
+		return nil
+	case why != "":
+		for i := range fates {
+			if fates[i] == filing.FateGoes {
+				fates[i] = filing.FateStays
+			}
+		}
+	}
+	shown := DoomedVideo{Candidate: video}
+	if err := q.addFiles(ctx, plan, &shown, files, fates); err != nil {
+		return err
+	}
+	if video.NeedsChoice() {
+		plan.Choose = append(plan.Choose, shown)
+	} else {
+		plan.Goes = append(plan.Goes, shown)
+	}
+	return nil
 }
 
 // canDelete refuses if nothing is left to delete, or if a disk is away.
@@ -126,7 +153,7 @@ func (q *Queue) examineAll(ctx context.Context, videos []store.Candidate) (map[i
 	files, fates := map[int64][]store.File{}, map[int64][]filing.Fate{}
 	var all []store.File
 	for _, video := range videos {
-		if video.IsQueued {
+		if !video.IsRecorded {
 			continue
 		}
 		its, err := q.Store.ListFiles(ctx, video.ItemID)
@@ -136,7 +163,7 @@ func (q *Queue) examineAll(ctx context.Context, videos []store.Candidate) (map[i
 		files[video.ItemID] = its
 		all = append(all, its...)
 	}
-	found, err := q.examine(ctx, all)
+	found, _, err := q.lookAt(ctx, all)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -154,6 +181,9 @@ func whyStays(state model.ItemState, files []store.File, fates []filing.Fate) Wh
 	if len(files) == 0 || state == model.ItemMissing && !slices.ContainsFunc(fates, func(fate filing.Fate) bool { return fate != filing.FateGone }) {
 		return ""
 	}
+	if slices.Contains(fates, filing.FateUnseen) {
+		return WhyUnseen
+	}
 	why := WhyMissing
 	for i, file := range files {
 		if file.Kind != string(filing.FileMedia) {
@@ -170,14 +200,15 @@ func whyStays(state model.ItemState, files []store.File, fates []filing.Fate) Wh
 }
 
 // addFiles counts what a video frees, and names its files that stay.
-func (q *Queue) addFiles(ctx context.Context, plan *DeletePlan, video *store.Candidate, files []store.File, fates []filing.Fate) error {
+func (q *Queue) addFiles(ctx context.Context, plan *DeletePlan, video *DoomedVideo, files []store.File, fates []filing.Fate) error {
 	video.Bytes = 0
 	for i, file := range files {
 		switch fates[i] {
 		case filing.FateGoes:
+			video.HasFiles = true
 			video.Bytes += file.Size
 			plan.IsUnsure = plan.IsUnsure || file.IsUnsure
-		case filing.FateStays:
+		case filing.FateStays, filing.FateUnseen:
 			library, err := q.Store.GetLibrary(ctx, file.LibraryID)
 			if err != nil {
 				return err
@@ -207,7 +238,7 @@ func (q *Queue) planShowFiles(ctx context.Context, places []store.ShowPlace) (sh
 		if err != nil {
 			return nil, err
 		}
-		fates, err := q.examine(ctx, recorded)
+		fates, _, err := q.lookAt(ctx, recorded)
 		if err != nil {
 			return nil, err
 		}
@@ -219,17 +250,29 @@ func (q *Queue) planShowFiles(ctx context.Context, places []store.ShowPlace) (sh
 			at := slices.IndexFunc(recorded, func(file store.File) bool { return file.Path == name })
 			shown = append(shown, ShowFile{Path: fullPath(library, name), Goes: at >= 0 && fates[at] == filing.FateGoes})
 		}
+		for i, file := range recorded {
+			if fates[i] == filing.FateUnseen {
+				shown = append(shown, ShowFile{Path: fullPath(library, file.Path)})
+			}
+		}
 	}
 	return shown, nil
 }
 
 // ---- The answer ----
 
-// Agreement is what a person said to a DeletePlan, by the videos' IDs.
+// Agreement is what a person said to a DeletePlan.
 type Agreement struct {
-	Goes   []int64 // shown as going
-	Ticked []int64 // shown as needing a choice, and chosen
-	Stays  []int64 // shown, and staying
+	Goes   []Shown // shown as going
+	Ticked []Shown // shown as needing a choice, and chosen
+	Stays  []Shown // shown, and staying
+}
+
+// Shown names a video as a DeletePlan showed it. By its ID alone it could be another one by now.
+type Shown struct {
+	ItemID   int64
+	Key      string // see store.Candidate
+	HasFiles bool   // see DoomedVideo
 }
 
 // ErrNotAgreed means that deleting would not do what the person was shown: ask again.
@@ -237,27 +280,38 @@ var ErrNotAgreed = errors.New("this would not delete what you were shown")
 
 // choose returns the videos that go, or ErrNotAgreed if any would go or stay in another way than was shown. One
 // that is no longer there to delete does not matter.
-func (a Agreement) choose(doom store.Doom) ([]int64, error) {
-	goes, ticked, stays := asSet(a.Goes), asSet(a.Ticked), asSet(a.Stays)
-	var chosen []int64
+func (a Agreement) choose(doom store.Doom) (store.Chosen, error) {
+	goes, ticked, stays := byID(a.Goes), byID(a.Ticked), byID(a.Stays)
+	chosen := store.Chosen{}
 	for _, video := range doom.Videos {
 		id := video.ItemID
-		switch {
-		case !video.IsFiling && (ticked[id] || goes[id] && !video.NeedsChoice()):
-			chosen = append(chosen, id)
-		case ticked[id] || goes[id] || !stays[id]:
+		shown, isTicked := ticked[id]
+		isGoing := isTicked
+		if !isTicked {
+			shown, isGoing = goes[id]
+		}
+		if !isGoing {
+			if stays[id].Key != video.Key {
+				return nil, ErrNotAgreed
+			}
+			continue
+		}
+		// It may have come in since it was shown as a line in the queue.
+		hasNewFiles := video.State == model.ItemHave && video.IsRecorded && !shown.HasFiles
+		if shown.Key != video.Key || video.IsFiling || hasNewFiles || !isTicked && video.NeedsChoice() {
 			return nil, ErrNotAgreed
 		}
+		chosen[id] = shown.HasFiles
 	}
 	return chosen, nil
 }
 
-func asSet(ids []int64) map[int64]bool {
-	set := make(map[int64]bool, len(ids))
-	for _, id := range ids {
-		set[id] = true
+func byID(videos []Shown) map[int64]Shown {
+	known := make(map[int64]Shown, len(videos))
+	for _, video := range videos {
+		known[video.ItemID] = video
 	}
-	return set
+	return known
 }
 
 // StartDeletion does what a person agreed to. Subscriptions end and waiting videos leave the queue at once. The
@@ -273,8 +327,8 @@ func (q *Queue) StartDeletion(ctx context.Context, scope store.Scope, agreed Agr
 	}
 	q.control.Lock() // no download starts or ends meanwhile
 	defer q.control.Unlock()
-	var chosen []int64
-	ended, err := q.Store.BeginDeletion(ctx, scope, func(doom store.Doom) ([]int64, error) {
+	var chosen store.Chosen
+	ended, err := q.Store.BeginDeletion(ctx, scope, func(doom store.Doom) (store.Chosen, error) {
 		var err error
 		if chosen, err = agreed.choose(doom); err == nil && len(chosen) == 0 && len(doom.Shows) == 0 {
 			err = &Refusal{Text: "Tick at least one video."}
@@ -354,16 +408,16 @@ func (q *Queue) keepDeleting(ctx context.Context) {
 // deleteAgreed goes once through all that is to be deleted, and reports whether some of it has to wait.
 func (q *Queue) deleteAgreed(ctx context.Context) (isWaiting bool, err error) {
 	q.discardAbandoned(ctx)
-	ids, err := q.Store.WaitingDeletions(ctx)
+	videos, err := q.Store.WaitingDeletions(ctx)
 	if err != nil {
 		return false, err
 	}
 	away := map[int64]bool{} // libraries that had a problem in this round
-	for _, id := range ids {
+	for _, video := range videos {
 		if ctx.Err() != nil {
 			return true, ctx.Err()
 		}
-		isDone, err := q.deleteNext(ctx, id, away)
+		isDone, err := q.deleteNext(ctx, video, away)
 		if err != nil {
 			return true, err
 		}
@@ -373,7 +427,7 @@ func (q *Queue) deleteAgreed(ctx context.Context) (isWaiting bool, err error) {
 			q.rest(ctx)
 		}
 	}
-	if len(ids) > 0 {
+	if len(videos) > 0 {
 		q.Changes.Shows()
 		q.Changes.Setup()
 	}
@@ -387,17 +441,21 @@ func (q *Queue) rest(ctx context.Context) {
 	}
 }
 
-// deleteNext deletes one video and notes what became of it. It reports false if that has to wait, and why in
-// Deletion.
-func (q *Queue) deleteNext(ctx context.Context, id int64, away map[int64]bool) (isDone bool, err error) {
-	files, err := q.Store.ListFiles(ctx, id)
+// deleteNext deletes one video and notes what became of it. It reports false if that has to wait. If that is because
+// a library is away, Deletion says so.
+func (q *Queue) deleteNext(ctx context.Context, video store.Waiting, away map[int64]bool) (isDone bool, err error) {
+	// Since the round began someone may have asked for it, or stopped the deleting.
+	if isDoomed, err := q.Store.IsDoomed(ctx, video.ItemID); err != nil || !isDoomed {
+		return err == nil, err
+	}
+	files, err := q.Store.ListFiles(ctx, video.ItemID)
 	if err != nil {
 		return false, err
 	}
 	if slices.ContainsFunc(librariesOf(files), func(id int64) bool { return away[id] }) {
 		return false, nil
 	}
-	outcome, err := q.deleteOne(ctx, id, files)
+	outcome, err := q.deleteOne(ctx, video, files)
 	var refused *Refusal
 	if errors.As(err, &refused) {
 		for _, id := range librariesOf(files) {
@@ -406,14 +464,22 @@ func (q *Queue) deleteNext(ctx context.Context, id int64, away map[int64]bool) (
 		q.noteDeleteProblem(Sentence(err))
 		return false, nil
 	}
+	if errors.Is(err, store.ErrJobOpen) {
+		return false, nil // something else is being done with it, which ends
+	}
 	if err != nil {
 		return false, err
 	}
-	q.noteDeleteProblem("")
-	if err := q.Store.NoteDeletion(ctx, id, outcome); err != nil {
+	if len(away) == 0 {
+		q.noteDeleteProblem("")
+	}
+	if outcome == "" {
+		return true, nil
+	}
+	if err := q.Store.NoteDeletion(ctx, video.ItemID, outcome); err != nil {
 		return false, err
 	}
-	q.Changes.Item(id)
+	q.Changes.Item(video.ItemID)
 	q.Changes.Status()
 	return true, nil
 }
@@ -428,30 +494,38 @@ func (q *Queue) noteDeleteProblem(problem string) {
 	}
 }
 
-// deleteOne looks at the files once more, since much can have happened to them after the person agreed. A
-// *Refusal says that this is not possible now.
-func (q *Queue) deleteOne(ctx context.Context, id int64, files []store.File) (store.Outcome, error) {
+// deleteOne looks at the files once more, since much can have happened to them after the person agreed. It returns no
+// outcome if the video is not on the list any more. A *Refusal says that their library is away.
+func (q *Queue) deleteOne(ctx context.Context, video store.Waiting, files []store.File) (store.Outcome, error) {
+	id := video.ItemID
 	item, err := q.Store.GetItem(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return store.OutcomeGone, nil
+	}
 	if err != nil {
 		return "", err
 	}
-	if item.State != model.ItemHave && item.State != model.ItemMissing && item.State != model.ItemDeleted {
-		return store.OutcomeGone, nil // someone asked for it again, after its files were gone
-	}
 	if item.State != model.ItemDeleted {
-		fates, err := q.examine(ctx, files)
+		fates, unseen, err := q.lookAt(ctx, files)
 		if err != nil {
 			return "", err
 		}
-		if why := whyStays(item.State, files, fates); why != "" {
-			slog.Info("kept a video that was to be deleted", "item", id, "why", why)
+		q.crashAt("looked")
+		why := whyStays(item.State, files, fates)
+		if why == "" && !video.WithFiles && slices.Contains(fates, filing.FateGoes) {
+			why = WhyMissing // it was, and nobody agreed to lose what is back
+		}
+		if why != "" {
+			slog.Info("kept a video that was to be deleted", "item", id, "why", why, "error", unseen)
+			if why == WhyUnseen {
+				return store.OutcomeUnseen, nil
+			}
 			return store.OutcomeKept, nil
 		}
-		if err := q.Store.DeleteItem(ctx, id); errors.Is(err, store.ErrJobOpen) {
-			return store.OutcomeGone, nil
-		} else if err != nil {
+		if isDeleted, err := q.Store.DeleteAgreed(ctx, id); err != nil || !isDeleted {
 			return "", err
 		}
+		q.crashAt("buried")
 	}
 	if _, err := q.removeFiles(context.WithoutCancel(ctx), id); err != nil {
 		slog.Error("deleting the files of a video", "item", id, "error", err)
@@ -508,6 +582,19 @@ func (q *Queue) discardAbandoned(ctx context.Context) {
 	for _, job := range jobs {
 		q.discard(ctx, job)
 	}
+}
+
+// StopDeletion keeps every video whose turn has not come, and reports on what went and what stayed. Subscriptions that
+// ended stay so.
+func (q *Queue) StopDeletion(ctx context.Context) error {
+	if err := q.Store.StopDeletion(ctx); err != nil {
+		return err
+	}
+	q.noteDeleteProblem("")
+	q.Changes.Reload()
+	q.Changes.Status()
+	q.wakeDeletions() // for the own files of shows that are gone altogether
+	return nil
 }
 
 // ForgetDeletion drops the report on a finished deletion, once a person has read it.

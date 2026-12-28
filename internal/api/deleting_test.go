@@ -3,24 +3,26 @@ package api
 import (
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/jclement/dlish/internal/filing"
 	"github.com/jclement/dlish/internal/model"
+	"github.com/jclement/dlish/internal/store"
 )
+
+func shownAs(videos []PlannedVideo) (shown []ShownVideo) {
+	for _, video := range videos {
+		shown = append(shown, ShownVideo{video.ItemID, video.Key, video.HasFiles})
+	}
+	return shown
+}
 
 // yesTo is the answer of someone who reads a plan and ticks nothing.
 func yesTo(scope DeleteScope, plan DeletePlan) DeleteRequest {
-	yes := DeleteRequest{Scope: scope}
-	for _, video := range plan.Goes {
-		yes.Agreed.Goes = append(yes.Agreed.Goes, video.ItemID)
-	}
-	for _, video := range slices.Concat(plan.Choose, plan.Stays) {
-		yes.Agreed.Stays = append(yes.Agreed.Stays, video.ItemID)
-	}
-	return yes
+	return DeleteRequest{Scope: scope, Agreed: DeleteAgreement{Goes: shownAs(plan.Goes), Stays: shownAs(slices.Concat(plan.Choose, plan.Stays))}}
 }
 
 // untilDeleted waits until no video waits to be deleted, and returns the status then.
@@ -52,7 +54,7 @@ func TestDeleteSubscriptionWithItsVideos(t *testing.T) {
 	}
 
 	// A yes to anything but the whole list is refused with the list as it is now.
-	short := DeleteRequest{Scope: scope, Agreed: DeleteAgreement{Goes: []int64{plan.Goes[0].ItemID}}}
+	short := DeleteRequest{Scope: scope, Agreed: DeleteAgreement{Goes: shownAs(plan.Goes[:1])}}
 	refused := b.want(http.StatusConflict, "POST", "/deletions", short, nil)
 	if refused.Delete == nil || len(refused.Delete.Goes) != 2 {
 		t.Errorf("refused with %+v", refused)
@@ -104,9 +106,12 @@ func TestDeletionReport(t *testing.T) {
 		t.Fatalf("plan: %+v", plan)
 	}
 	// The question did not know of the new file yet.
-	both := DeleteRequest{Scope: scope, Agreed: DeleteAgreement{Goes: scope.ItemIDs}}
+	both := DeleteRequest{Scope: scope, Agreed: DeleteAgreement{Goes: shownAs(slices.Concat(plan.Goes, plan.Stays))}}
+	for i := range both.Agreed.Goes {
+		both.Agreed.Goes[i].HasFiles = true
+	}
 	b.want(http.StatusOK, "POST", "/deletions", both, nil)
-	if status := b.untilDeleted(); status.Deleting == nil || *status.Deleting != (Deleting{Total: 2, Kept: 1}) {
+	if status := b.untilDeleted(); status.Deleting == nil || status.Deleting.Total != 2 || status.Deleting.Kept != 1 || status.Deleting.Unsubscribed == nil {
 		t.Errorf("report: %+v", status.Deleting)
 	}
 	b.want(http.StatusOK, "GET", "/items?state=have", nil, &items)
@@ -117,5 +122,47 @@ func TestDeletionReport(t *testing.T) {
 	b.want(http.StatusOK, "DELETE", "/deletions", nil, &status)
 	if status.Deleting != nil {
 		t.Errorf("still reported: %+v", status.Deleting)
+	}
+}
+
+// The disk is away, so nothing goes yet. Meanwhile someone asks for one of the videos, and someone stops the rest.
+func TestThinkingAgain(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	b := w.signedIn()
+	_, subscription := b.subscribeTo("one", "two", "three")
+	library, err := w.store.GetLibrary(t.Context(), subscription.LibraryID)
+	w.must(err)
+	w.must(os.Remove(filepath.Join(library.Path, filing.MarkerName)))
+	// Over HTTP the disk would have to go just after the answer.
+	_, err = w.store.BeginDeletion(t.Context(), store.Scope{Shows: []int64{subscription.ID}}, func(doom store.Doom) (store.Chosen, error) {
+		chosen := store.Chosen{}
+		for _, video := range doom.Videos {
+			chosen[video.ItemID] = true
+		}
+		return chosen, nil
+	})
+	w.must(err)
+
+	var found Lookup
+	b.want(http.StatusOK, "POST", "/lookup", LookupRequest{URL: w.fake.Video("example.test", "one", nil)}, &found)
+	if found.Existing == nil || !found.Existing.IsDoomed {
+		t.Fatalf("found %+v", found.Existing)
+	}
+	var item Item
+	b.want(http.StatusOK, "POST", "/items", AddRequest{LookupID: found.ID, Again: true}, &item)
+	if item.IsDoomed || item.State != model.ItemHave {
+		t.Errorf("kept: %+v", item)
+	}
+	var status Status
+	b.want(http.StatusOK, "POST", "/deletions/stop", nil, &status)
+	if now := status.Deleting; now == nil || now.Total != 2 || now.Stopped != 2 || now.Waiting != 0 || len(now.Unsubscribed) != 1 {
+		t.Errorf("report: %+v", now)
+	}
+	b.want(http.StatusOK, "DELETE", "/deletions", nil, &status)
+	var items []Item
+	b.want(http.StatusOK, "GET", "/items?state=have", nil, &items)
+	if len(items) != 3 {
+		t.Errorf("left: %+v", items)
 	}
 }

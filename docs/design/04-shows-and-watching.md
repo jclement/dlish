@@ -38,6 +38,7 @@ As in `01` sections 3 and 6 and `03` section 3, with the drawn screen:
 - **Delete a video** from its sheet: the files go, the row stays, it is not fetched again unless asked.
 - **Select several** videos, a season or shows, on Watch, a show's page, Subscriptions and the history, and
   delete them together after a question that names every one. They go in the background.
+  **Stop** keeps what has not gone yet. Whoever asks for a video again before its turn keeps it.
 - Pause, edit, and two ways to end: **unsubscribe, keep the videos**, or **delete the show and its files**. What
   another show also wants, or someone pasted by hand, goes only if ticked.
 - An unmounted library pauses everything about it. Nothing is marked missing or deleted.
