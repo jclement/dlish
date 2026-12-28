@@ -72,6 +72,7 @@ type Queue struct {
 	// control serialises claiming, pausing, retrying and cancelling, so that none of them sees a job
 	// that another is halfway through changing.
 	control    sync.Mutex
+	refusals   map[string]int // how often in a row each site wanted a signed-in account; needs control
 	wake       chan struct{}
 	wakeChecks chan struct{}
 	workers    sync.WaitGroup
@@ -99,7 +100,7 @@ func New(ctx context.Context, cfg Config) (*Queue, error) {
 	}
 	q := &Queue{
 		Config: cfg, Changes: newChanges(), wake: make(chan struct{}, 1), wakeChecks: make(chan struct{}, 1),
-		runs: map[int64]*run{}, siteFree: map[string]time.Time{},
+		refusals: map[string]int{}, runs: map[int64]*run{}, siteFree: map[string]time.Time{},
 		crashAt: func(string) {}, schedule: defaultSchedule,
 	}
 	feeds, err := feed.New(cfg.Runner.ProxyURL)
@@ -177,7 +178,7 @@ func (q *Queue) fill(ctx context.Context) time.Duration {
 	q.control.Lock()
 	defer q.control.Unlock()
 	for ctx.Err() == nil {
-		if q.isHeld(ctx) {
+		if !q.knowsLibraries() || q.isHeld(ctx) {
 			return q.schedule.poll
 		}
 		limit := q.maxDownloads(ctx)
@@ -185,7 +186,8 @@ func (q *Queue) fill(ctx context.Context) time.Duration {
 		if running >= limit {
 			return next
 		}
-		job, err := q.Store.ClaimJob(ctx, lease, q.Versions.Status().Current, busy...)
+		job, err := q.Store.ClaimJob(ctx, lease, q.Versions.Status().Current,
+			store.Skip{Sites: busy, Libraries: q.troubledLibraries()})
 		if errors.Is(err, store.ErrNoJob) {
 			return next
 		}
@@ -308,11 +310,14 @@ func (q *Queue) interrupt(why error) {
 }
 
 // Retry runs a waiting or stuck job as soon as possible. Asking for one also lifts whatever held it
-// back: its site's pause, or a full disk.
+// back: its site's pause, its show waiting for someone to sign in, or a full disk.
 func (q *Queue) Retry(ctx context.Context, jobID int64) error {
 	q.control.Lock()
 	defer q.control.Unlock()
 	if err := q.Store.RetryJob(ctx, jobID); err != nil {
+		return err
+	}
+	if err := q.release(ctx, jobID); err != nil {
 		return err
 	}
 	q.liftHold()
@@ -321,21 +326,31 @@ func (q *Queue) Retry(ctx context.Context, jobID int64) error {
 	return nil
 }
 
-// RetrySignIn retries every job that stopped because site wants a signed-in account. Call it when
-// cookies for the site were added.
-func (q *Queue) RetrySignIn(ctx context.Context, site string) error {
+// RetrySignIn retries every job that stopped because site wants a signed-in account, and lets the
+// shows go on that wait for one. hasCookies says that cookies for the site were added, which may help
+// with videos for paying members too.
+func (q *Queue) RetrySignIn(ctx context.Context, site string, hasCookies bool) error {
+	site = siteKey(site)
 	stuck, err := q.Store.ListJobs(ctx, -1, model.JobNeedsUser)
 	if err != nil {
 		return err
 	}
 	for _, job := range stuck {
-		signIn := job.ErrorClass == model.ErrNeedsLogin || job.ErrorClass == model.ErrMembersOnly
-		if signIn && job.Site == siteKey(site) {
+		signIn := job.ErrorClass == model.ErrNeedsLogin || hasCookies && job.ErrorClass == model.ErrMembersOnly
+		if signIn && job.Site == site {
 			if err := q.Retry(ctx, job.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
 				return err
 			}
 		}
 	}
+	q.control.Lock()
+	defer q.control.Unlock()
+	delete(q.refusals, site)
+	if err := q.Store.ReleaseShows(ctx, 0, site); err != nil {
+		return err
+	}
+	q.Changes.Shows()
+	q.Wake()
 	return nil
 }
 

@@ -27,11 +27,12 @@ same-origin and carry `Content-Type: application/json`, also when they have no b
 | `GET`, `PUT /subscriptions/{id}` | `SubscriptionChange` → `Subscription` | With its 20 latest videos |
 | `DELETE /subscriptions/{id}` | | Unsubscribes. Videos and downloads stay |
 | `POST /subscriptions/{id}/check` | → `Subscription` | `CONFLICT` while it is paused, its site wants calm or its library has a problem |
-| `GET /home` | → `Home` | Of a long queue only the start; `queued_count` counts all |
+| `GET /home` | → `Home` | Of a long queue only the start; `queued_count` counts all. `holds` says what keeps downloads from starting: a library whose disk is away, or a site that wants someone signed in |
 | `GET /items?q=&state=&library=&page=` | → `[Item]` with `meta`: `Meta` | Search. `page` counts from 1; `state` may be a comma-separated list |
-| `POST /items` | `AddRequest` → `Item` | `CONFLICT` if it is queued, if dlish still has the file, or if it was removed and `again` is false |
+| `POST /items` | `AddRequest` → `Item` | One that waits with a show moves to the front and stays in its library. `CONFLICT` if it is among the pasted ones already, if dlish still has the file, or if it was removed and `again` is false |
 | `GET /items/{id}` | → `Item` | |
 | `POST /jobs/{id}/retry`, `POST /jobs/{id}/cancel` | → `Item` | |
+| `POST /sites/{site}/retry` | | Tries again what stopped because the site wants someone signed in, and lets the shows go on that wait for it |
 | `POST /queue/pause`, `POST /queue/resume` | → `Status` | Running downloads stop and resume |
 | `GET /thumbnails/{id}` | image | Lookup or item; fetched through the egress proxy |
 | `GET`, `POST /libraries`; `PUT`, `DELETE /libraries/{id}` | `Library` | |
@@ -40,7 +41,7 @@ same-origin and carry `Content-Type: application/json`, also when they have no b
 | `PUT /rules/order` | `RuleOrder` → `[Rule]` | `CONFLICT` if the list changed |
 | `GET`, `POST /profiles`; `PUT`, `DELETE /profiles/{id}` | `Profile` | |
 | `GET`, `PUT /settings` | `Settings` | |
-| `GET /cookies`; `PUT`, `DELETE /cookies/{site}` | cookie file text → `Cookies` | Sent as `text/plain`. Content is never returned. Jobs that wait for sign-in on that site run again |
+| `GET /cookies`; `PUT`, `DELETE /cookies/{site}` | cookie file text → `Cookies` | Sent as `text/plain`. Content is never returned. Jobs and shows that wait for sign-in on that site go on |
 | `POST /ytdlp/update`, `POST /ytdlp/rollback` | → `Status` | |
 
 Deleting and re-filing files belong to later steps and have no routes yet.

@@ -68,6 +68,56 @@ func TestSubscribe(t *testing.T) {
 	}
 }
 
+// What waits for one thing is one notice on Home, and a person can settle it.
+func TestHolds(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	b := w.signedIn()
+	var entries []any
+	for _, name := range []string{"a", "b", "c", "d", "e"} {
+		entries = append(entries, w.fake.Video("example.test", name, nil))
+		w.fake.OnDownload(name, `[ -f "$D/open" ] || fail "Sign in to confirm your age"`)
+	}
+	var found Lookup
+	b.want(http.StatusOK, "POST", "/lookup", LookupRequest{URL: w.fake.List("example.test", "list", entries, nil)}, &found)
+	var added AddedShow
+	b.want(http.StatusOK, "POST", "/shows", AddShowRequest{LookupID: found.ID, Subscribe: true, Pick: Pick{What: "all"}}, &added)
+	var home Home
+	untilHome := func(what string, met func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(15 * time.Second); !met(); time.Sleep(20 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("waited too long for %s: %+v", what, home)
+			}
+			b.want(http.StatusOK, "GET", "/home", nil, &home)
+		}
+	}
+	untilHome("the hold", func() bool { return len(home.Holds) == 1 })
+	if home.Holds[0] != (Hold{Count: 2, Site: "example.test"}) || len(home.NeedsYou) != 3 || home.Waiting[0].Job.Held == "" {
+		t.Errorf("home: %+v", home)
+	}
+	var subscription Subscription
+	b.want(http.StatusOK, "GET", fmt.Sprintf("/subscriptions/%d", added.SubscriptionID), nil, &subscription)
+	if subscription.LoginSite != "example.test" {
+		t.Errorf("subscription: %+v", subscription)
+	}
+
+	// Pasting one that waits says that it moved, not that it is there already.
+	var moved Item
+	b.want(http.StatusOK, "POST", "/lookup", LookupRequest{URL: entries[4].(string)}, &found)
+	if found.Existing == nil || !found.Existing.Job.Behind {
+		t.Fatalf("lookup: %+v", found.Existing)
+	}
+	w.fake.Touch("open")
+	b.want(http.StatusOK, "POST", "/items", AddRequest{LookupID: found.ID}, &moved)
+	if moved.ID != found.Existing.ID || moved.Job == nil || moved.Job.Behind || moved.Job.Held != "" {
+		t.Errorf("moved: %+v", moved.Job)
+	}
+	b.untilHave(moved.ID)
+	b.want(http.StatusOK, "POST", "/sites/example.test/retry", nil, nil)
+	untilHome("the rest", func() bool { return len(home.Arrived) == 5 && len(home.Holds) == 0 })
+}
+
 func TestLongListing(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)

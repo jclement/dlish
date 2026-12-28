@@ -146,6 +146,7 @@ func (i info) media(asked *url.URL) model.Media {
 		TrackNumber: int(min(i.number("track_number"), math.MaxInt32)),
 		Season:      i.episodeNumber("season_number"),
 		Episode:     i.episodeNumber("episode_number"),
+		IsSpecial:   i.isSpecial(),
 		Tags:        i.list("tags"),
 		Duration:    i.seconds("duration"),
 		PublishedAt: i.timeOf("timestamp", "upload_date", "release_timestamp", "release_date"),
@@ -177,6 +178,12 @@ func (i info) episodeNumber(key string) int {
 		return 0
 	}
 	return int(number)
+}
+
+// isSpecial reports whether the site says season 0, which number cannot tell from none.
+func (i info) isSpecial() bool {
+	season, err := strconv.ParseFloat(i.text("season_number"), 64)
+	return err == nil && season == 0
 }
 
 func (i info) liveStatus() model.LiveStatus {
@@ -312,18 +319,35 @@ func (i info) listing(asked *url.URL) model.Listing {
 		listing.ID = i.text("channel_id", "id")
 		listing.Title = i.text("channel", "title", "id")
 	}
-	seen := map[string]bool{}
-	for _, entry := range i.leaves() {
-		mapped := entry.listingEntry()
-		mapped.Extractor = cmp.Or(mapped.Extractor, listing.Extractor)
-		key := mapped.Extractor + " " + mapped.ID
-		if mapped.URL == "" || seen[key] {
-			continue
-		}
-		seen[key] = true
-		listing.Entries = append(listing.Entries, mapped)
+	if listing.ID != "" {
+		listing.ID = model.VideoID(listing.Extractor, listing.ID, listing.URL)
 	}
+	listing.Entries = i.listingEntries(listing.Extractor)
 	return listing
+}
+
+// listingEntries flattens nested lists, and leaves out what has no link or was listed before.
+func (i info) listingEntries(extractor string) []model.ListingEntry {
+	var entries []model.ListingEntry
+	seen := map[string]bool{}
+	for tab, top := range i.objects("entries") {
+		members := []info{top}
+		if top.isList() {
+			members = top.leaves()
+		} else {
+			tab = -1 // not in a list of its own
+		}
+		for _, member := range members {
+			entry := member.listingEntry()
+			entry.Extractor, entry.Tab = cmp.Or(entry.Extractor, extractor), tab+1
+			if entry.URL == "" || seen[entry.Key()] {
+				continue
+			}
+			seen[entry.Key()] = true
+			entries = append(entries, entry)
+		}
+	}
+	return entries
 }
 
 // isChannel recognises a list that is everything one account has published.
@@ -371,9 +395,10 @@ func (i info) listingEntry() model.ListingEntry {
 
 		PublishedAt: published,
 		// See approximate_date in probeArgs.
-		IsRough: !published.IsZero() && !i.resolved() && i.extractor() == "youtube",
-		Season:  i.episodeNumber("season_number"),
-		Episode: i.episodeNumber("episode_number"),
+		IsRough:   !published.IsZero() && !i.resolved() && i.extractor() == "youtube",
+		Season:    i.episodeNumber("season_number"),
+		Episode:   i.episodeNumber("episode_number"),
+		IsSpecial: i.isSpecial(),
 	}
 }
 

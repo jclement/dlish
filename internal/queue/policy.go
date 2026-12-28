@@ -25,6 +25,7 @@ type schedule struct {
 	notMounted,
 	notLive time.Duration
 	recheck time.Duration // for a video of a show that is private or gone
+	health  time.Duration // how often to look at the libraries' disks
 }
 
 var defaultSchedule = schedule{
@@ -37,6 +38,7 @@ var defaultSchedule = schedule{
 	notMounted: 5 * time.Minute,
 	notLive:    15 * time.Minute,
 	recheck:    7 * 24 * time.Hour,
+	health:     time.Minute,
 }
 
 // maxAttempts stops a job that keeps failing in changing ways, or that crashes dlish each time.
@@ -44,6 +46,10 @@ const maxAttempts = 6
 
 // rechecks is how often a video of a show that is private or gone gets another try.
 const rechecks = 2
+
+// refusalsToHold is how many downloads in a row a site refuses without a signed-in account before the
+// rest of the show waits for a person.
+const refusalsToHold = 3
 
 // failed is a failure with everything needed to decide on it.
 type failed struct {

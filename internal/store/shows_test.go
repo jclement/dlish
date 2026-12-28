@@ -24,6 +24,8 @@ func listed(ids ...string) []Entry {
 	return entries
 }
 
+const longest = 7 * time.Hour // between two checks
+
 func addShow(t *testing.T, s *Store, listing model.Listing, subscribe bool, entries []Entry) (Show, Tally) {
 	t.Helper()
 	show, tally, err := s.AddShow(t.Context(), NewShow{Listing: listing, Entries: entries, Route: Route{LibraryID: 2, Reason: "test"},
@@ -147,6 +149,60 @@ func TestVideoInTwoShows(t *testing.T) {
 	}
 }
 
+// Of two shows' limits on one video, the one that lets more in counts, whichever show came first.
+func TestDateLimitOfTwoShows(t *testing.T) {
+	early, late := boxingDay.AddDate(-1, 0, 0), boxingDay
+	for name, test := range map[string]struct{ first, second, want time.Time }{
+		"later first":     {late, early, early},
+		"earlier first":   {early, late, early},
+		"unlimited first": {time.Time{}, late, time.Time{}},
+		"unlimited last":  {late, time.Time{}, time.Time{}},
+	} {
+		s, _ := openTest(t)
+		entries := listed("a")
+		entries[0].NotBefore = test.first
+		_, tally := addShow(t, s, films, true, entries)
+		other := films
+		other.ID = "PL1"
+		entries[0].NotBefore = test.second
+		addShow(t, s, other, true, entries)
+		item, err := s.GetItem(t.Context(), tally.Added[0])
+		must(t, err)
+		if !item.NotBefore.Equal(test.want) {
+			t.Errorf("%s: not before %s, want %s", name, item.NotBefore, test.want)
+		}
+	}
+}
+
+func TestMoveUp(t *testing.T) {
+	s, _ := openTest(t)
+	ctx := t.Context()
+	entries := listed("a", "b")
+	entries[1].NotBefore = boxingDay
+	_, tally := addShow(t, s, films, true, entries)
+	must(t, s.MoveUp(ctx, tally.Added[1]))
+	wantErr(t, s.MoveUp(ctx, tally.Added[1]), ErrNotFound)
+	job := claim(t, s)
+	if job.ItemID != tally.Added[1] || job.Priority != PriorityPasted {
+		t.Errorf("claimed %+v", job)
+	}
+	wantErr(t, s.LeaveOut(ctx, job, 0), ErrNoLimit)
+	wantState(t, s, job.ID, model.JobRunning)
+
+	must(t, s.FailJob(ctx, job, Failure{Class: model.ErrUnknown}))
+	stuck := claim(t, s)
+	must(t, s.FailJob(ctx, stuck, Failure{Class: model.ErrMembersOnly}))
+	shown, err := s.NextJobs(ctx, 9, model.JobNeedsUser)
+	must(t, err)
+	if len(shown) != 1 || shown[0].ID != job.ID {
+		t.Errorf("a members-only video of a show asks for someone: %+v", shown)
+	}
+	must(t, s.MoveUp(ctx, tally.Added[0]))
+	if again := claim(t, s); again.ID != stuck.ID || again.ErrorClass != "" {
+		t.Errorf("claimed %+v", again)
+	}
+}
+
 func TestLongShow(t *testing.T) {
 	s, _ := openTest(t)
 	ids := make([]string, 2000)
@@ -175,9 +231,11 @@ func TestLeaveOut(t *testing.T) {
 	s, _ := openTest(t)
 	ctx := t.Context()
 	known := addItem(t, s, "real", boxingDay)
-	show, tally := addShow(t, s, films, true, listed("old", "alias", "fine"))
+	entries := listed("old", "alias", "fine")
+	entries[0].NotBefore, entries[2].NotBefore = boxingDay, boxingDay
+	show, tally := addShow(t, s, films, true, entries)
 	for _, instead := range []int64{0, known.ID} {
-		job, err := s.ClaimJob(ctx, time.Minute, "")
+		job, err := s.ClaimJob(ctx, time.Minute, "", Skip{})
 		must(t, err)
 		must(t, s.LeaveOut(ctx, job, instead))
 		_, err = s.GetItem(ctx, job.ItemID)
@@ -199,7 +257,7 @@ func TestLeaveOut(t *testing.T) {
 	must(t, s.UpdateItemMedia(ctx, fine.ID, fine.Media))
 	fine.Media.ID = "another"
 	wantErr(t, s.UpdateItemMedia(ctx, fine.ID, fine.Media), ErrNotFound)
-	job, err := s.ClaimJob(ctx, time.Minute, "")
+	job, err := s.ClaimJob(ctx, time.Minute, "", Skip{})
 	must(t, err)
 	if err := s.LeaveOut(ctx, job, 0); err == nil {
 		t.Error("left out a video whose page was read")
@@ -213,7 +271,7 @@ func TestRecordCheck(t *testing.T) {
 	route := func(show Show) Route { return Route{LibraryID: show.LibraryID, Reason: "subscribed"} }
 	due := func() int {
 		t.Helper()
-		shows, err := s.DueShows(ctx)
+		shows, err := s.DueShows(ctx, longest)
 		must(t, err)
 		return len(shows)
 	}
@@ -224,9 +282,17 @@ func TestRecordCheck(t *testing.T) {
 	if due() != 1 {
 		t.Error("not due after two hours")
 	}
+	clock.advance(-10 * 24 * time.Hour) // the clock was wrong when the show was added
+	if due() != 1 {
+		t.Error("a check planned by a wrong clock is waited for")
+	}
+	clock.advance(10 * 24 * time.Hour)
 	later := clock.read().Add(time.Hour)
-	_, err := s.RecordCheck(ctx, show.ID, Check{Problem: "The site is down.", Next: later}, route)
+	found, err := s.RecordCheck(ctx, show.ID, Check{Problem: "The site is down.", Entries: listed("in the feed"), Next: later}, route)
 	must(t, err)
+	if len(found.Added) != 1 {
+		t.Errorf("what was found before the failure is lost: %+v", found)
+	}
 	got, err := s.GetShow(ctx, show.ID)
 	must(t, err)
 	if got.Problem == "" || !got.CheckedAt.Equal(show.CheckedAt) || due() != 0 {
@@ -268,6 +334,13 @@ func TestSiteNumbers(t *testing.T) {
 		must(t, err)
 		return item.ID
 	}
+	special := func(id string, episode int) int64 {
+		t.Helper()
+		item, _, err := s.AddItem(t.Context(), model.Media{Extractor: "x", ID: id, Title: id, IsSpecial: true, Episode: episode,
+			PublishedAt: boxingDay}, Route{LibraryID: 1})
+		must(t, err)
+		return item.ID
+	}
 	numbers := func(key string, ids ...int64) (got []string) {
 		t.Helper()
 		items, err := s.AllocateEpisodes(t.Context(), key, true, ids)
@@ -277,10 +350,17 @@ func TestSiteNumbers(t *testing.T) {
 		}
 		return got
 	}
-	// Taken, missing and partly missing numbers continue a season. They never become dates.
-	got := numbers("series", add("a", 1, 4), add("b", 1, 4), add("c", 2, 1), add("d", 0, 0), add("e", 1, 0), add("f", 1, 2))
-	if want := []string{"S1E4", "S1E5", "S2E1", "S2E2", "S1E6", "S1E2"}; !slices.Equal(got, want) {
+	// Taken, missing and partly missing numbers continue a season. They never become dates. Season 0 is
+	// specials, which take no episode's number, and an episode number without a season means nothing.
+	got := numbers("series", add("a", 1, 4), add("b", 1, 4), add("c", 2, 1), add("d", 0, 0), add("e", 1, 0), add("f", 1, 2),
+		special("s1", 3), special("s2", 3), add("i", 0, 9), special("s3", 0))
+	if want := []string{"S1E4", "S1E5", "S2E1", "S2E2", "S1E6", "S1E2", "S0E3", "S0E4", "S2E3", "S0E5"}; !slices.Equal(got, want) {
 		t.Errorf("by the site: %v, want %v", got, want)
+	}
+	// One that begins with specials is numbered by the site too, and its episodes start in season 1.
+	got = numbers("specials", special("s4", 1), add("j", 0, 0), add("k", 1, 2))
+	if want := []string{"S0E1", "S1E1", "S1E2"}; !slices.Equal(got, want) {
+		t.Errorf("specials first: %v, want %v", got, want)
 	}
 	// A series that began with dates stays with them.
 	got = numbers("dated", add("g", 0, 0), add("h", 1, 1))

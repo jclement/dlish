@@ -16,14 +16,14 @@ const lease = time.Minute
 
 func claim(t *testing.T, s *Store) Job {
 	t.Helper()
-	job, err := s.ClaimJob(t.Context(), lease, "2026.12.26")
+	job, err := s.ClaimJob(t.Context(), lease, "2026.12.26", Skip{})
 	must(t, err)
 	return job
 }
 
 func wantNoJob(t *testing.T, s *Store) {
 	t.Helper()
-	_, err := s.ClaimJob(t.Context(), lease, "")
+	_, err := s.ClaimJob(t.Context(), lease, "", Skip{})
 	wantErr(t, err, ErrNoJob)
 }
 
@@ -211,7 +211,7 @@ func TestConcurrentWorkers(t *testing.T) {
 	running, done := map[string]int{}, map[int64]int{}
 	work := func() error {
 		for {
-			job, err := s.ClaimJob(context.Background(), lease, "")
+			job, err := s.ClaimJob(context.Background(), lease, "", Skip{})
 			if errors.Is(err, ErrNoJob) {
 				mu.Lock()
 				finished := len(done) == sites*perSite
@@ -278,11 +278,11 @@ func TestSitesCanBePausedOrLeftOut(t *testing.T) {
 	if len(pauses) != 1 || !pauses["a.test"].Equal(clock.read().Add(time.Hour)) {
 		t.Errorf("pauses = %v", pauses)
 	}
-	_, err = s.ClaimJob(ctx, time.Minute, "", "b.test", "c.test")
+	_, err = s.ClaimJob(ctx, time.Minute, "", Skip{Sites: []string{"b.test", "c.test"}})
 	wantErr(t, err, ErrNoJob)
 
 	must(t, s.RetryJob(ctx, first.ID)) // a person asked, so the pause ends
-	job, err := s.ClaimJob(ctx, time.Minute, "", "b.test")
+	job, err := s.ClaimJob(ctx, time.Minute, "", Skip{Sites: []string{"b.test"}})
 	must(t, err)
 	if job.ID != first.ID {
 		t.Errorf("claimed job %d", job.ID)

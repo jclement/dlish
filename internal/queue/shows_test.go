@@ -3,6 +3,7 @@ package queue
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -134,7 +135,7 @@ func TestDownloadOnce(t *testing.T) {
 			t.Errorf("details are missing: %+v", item)
 		}
 	}
-	if due, err := w.store.DueShows(t.Context()); err != nil || len(due) != 0 || show.Subscribed {
+	if due, err := w.store.DueShows(t.Context(), longestWait); err != nil || len(due) != 0 || show.Subscribed {
 		t.Errorf("a single download is checked again: %+v, %v", due, err)
 	}
 }
@@ -172,7 +173,7 @@ func TestSubscriptionFindsNewVideos(t *testing.T) {
 	// "older" was cut off the first listing. That does not make it new.
 	w.films(fresh, old, map[string]any{"_type": "url", "ie_key": "Fake", "id": "older", "url": "https://www.youtube.com/older",
 		"timestamp": now.AddDate(0, -4, 0).Unix()})
-	w.until("the library to be known", func() bool { _, isKnown := w.queue.Health()[w.library.ID]; return isKnown })
+	w.untilHealthy()
 	w.must(w.queue.CheckNow(t.Context(), show.ID))
 	w.untilHave(show, "fresh")
 	if got := w.show(show.ID); got.Problem != "" || got.ListedAt.IsZero() || !got.NextCheckAt.After(now) {
@@ -276,6 +277,178 @@ func TestFeed(t *testing.T) {
 	}
 }
 
+// A quiet tab says nothing about a busy one, and a tab that is new to the channel is not news.
+func TestBusyTabBesideAQuietOne(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.noFeed()
+	now := time.Now()
+	entries := func(name string, count int, published time.Time) []any {
+		list := make([]any, count)
+		for i := range list {
+			id := fmt.Sprintf("%s%02d", name, i)
+			list[i] = map[string]any{"_type": "url", "ie_key": "Fake", "id": id, "url": "https://www.youtube.com/" + id, "timestamp": published.Unix()}
+		}
+		return list
+	}
+	tabs := func(lists ...[]any) []any {
+		nested := make([]any, len(lists))
+		for i, list := range lists {
+			nested[i] = map[string]any{"_type": "playlist", "id": filmsID, "entries": list}
+		}
+		return nested
+	}
+	streams, videos := entries("stream", 3, now.AddDate(0, -1, 0)), entries("video", 80, now)
+	shorts := entries("short", 60, now.AddDate(-2, 0, 0))
+	show, _ := w.addShow(w.films(tabs(streams)...), Pick{What: PickNone}, true)
+
+	w.films(tabs(videos, streams, shorts, nil)...)
+	w.fake.List("www.youtube.com", "newest", tabs(videos[:newestListed], streams, shorts[:newestListed], nil), map[string]any{
+		"id": filmsID, "channel_id": filmsID, "channel": "Films"})
+	w.fake.OnProbe(filmsID, `case "$*" in *--playlist-end*) name=newest ;; esac`)
+	show.ListedAt = time.Time{} // so that the listing is due
+	result, err := w.queue.look(t.Context(), show)
+	w.must(err)
+	wanted := map[string]bool{}
+	for _, entry := range result.Entries {
+		if entry.Wanted {
+			wanted[entry.ID] = true
+		}
+	}
+	if len(result.Entries) != 140 || len(wanted) != 80 || !wanted["video79"] {
+		t.Errorf("found %d, wants %d; yt-dlp ran %q", len(result.Entries), len(wanted), w.fake.Log())
+	}
+	_, err = w.store.RecordCheck(t.Context(), show.ID, result, subscriptionRoute)
+	w.must(err)
+	if lists := w.fake.Count("probe"); lists != 3 {
+		t.Errorf("read %d listings", lists)
+	}
+	if result, err = w.queue.look(t.Context(), show); err != nil || len(result.Entries) != 0 || w.fake.Count("probe") != 4 {
+		t.Errorf("found again: %d, %v; yt-dlp ran %q", len(result.Entries), err, w.fake.Log())
+	}
+}
+
+// What the feed found counts, although the listing that was due as well failed.
+func TestFeedCountsWhenTheListingFails(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	show, _ := w.addShow(w.films(w.filmsVideo("old", time.Now())), Pick{What: PickNone}, true)
+	fresh := model.ListingEntry{Extractor: "fake", ID: "fresh", URL: w.filmsVideo("fresh", time.Now()), PublishedAt: time.Now()}
+	w.queue.readFeed = func(context.Context, string) ([]model.ListingEntry, error) { return []model.ListingEntry{fresh}, nil }
+	w.fake.OnProbe(filmsID, "fail 'HTTP Error 503: Service Unavailable'")
+	show.ListedAt = time.Now().Add(-2 * safetyEvery)
+	w.queue.checkShow(t.Context(), show)
+	if got := w.show(show.ID); got.Problem == "" || !slices.Equal(w.ids(show, model.ItemWanted), []string{"fresh"}) {
+		t.Errorf("problem %q, wanted %v", got.Problem, w.ids(show, model.ItemWanted))
+	}
+}
+
+// An empty answer when subscribing must not make a whole playlist look new later.
+func TestFirstListingAfterAnEmptyOne(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	a, b, c := w.fake.Video("example.test", "a", nil), w.fake.Video("example.test", "b", nil), w.fake.Video("example.test", "c", nil)
+	show, _ := w.addShow(w.fake.List("example.test", "list", []any{}, nil), Pick{What: PickNone}, true)
+	check := func() { w.queue.checkShow(t.Context(), w.show(show.ID)) }
+	check() // still empty
+	w.fake.List("example.test", "list", []any{a, b}, nil)
+	check()
+	if got := w.ids(show, model.ItemWanted); len(got) != 0 {
+		t.Errorf("old videos count as new: %v", got)
+	}
+	w.fake.List("example.test", "list", []any{a, b, c}, nil)
+	check()
+	if got := w.ids(show, model.ItemWanted); !slices.Equal(got, []string{"c"}) {
+		t.Errorf("wanted %v", got)
+	}
+}
+
+// Someone who pastes a video's link wants that one, now, however old it is.
+func TestPastedVideoOfAShowMovesUp(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	now := time.Now()
+	old := w.filmsVideo("old", now.AddDate(-1, 0, 0))
+	show, tally := w.addShow(w.films(w.filmsVideo("a", now), old), Pick{What: PickSince, Since: now.AddDate(0, 0, -7)}, false)
+	item := w.add(old)
+	if item.ID != tally.Added[1] || !item.NotBefore.IsZero() || w.job(item).Priority != store.PriorityPasted {
+		t.Errorf("after pasting: %+v, %+v", item, w.job(item))
+	}
+	w.start()
+	w.untilHave(show, "a", "old")
+	log := w.fake.Log()
+	at := func(prefix string) int {
+		return slices.IndexFunc(log, func(line string) bool { return strings.HasPrefix(line, prefix) })
+	}
+	if at("download old") > at("download a") {
+		t.Errorf("the pasted one was not first; yt-dlp ran %q", log)
+	}
+}
+
+// A site that wants a signed-in account is asked three times, not once for each video.
+func TestSignInHoldsTheRestOfAShow(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	var links []any
+	for _, name := range []string{"a", "b", "c", "d", "e", "f"} {
+		links = append(links, w.filmsVideo(name, time.Now()))
+		w.fake.OnDownload(name, `[ -f "$D/open" ] || fail "Sign in to confirm your age"`)
+	}
+	show, _ := w.addShow(w.films(links...), Pick{What: PickAll}, false)
+	w.start()
+	w.until("the show to be held", func() bool { return w.show(show.ID).LoginSite == "youtube.com" })
+	pasted := w.add(w.filmsVideo("pasted", time.Now())) // not held, and says nothing about the others
+	w.untilJob(pasted, model.JobDone)
+	stuck, err := w.store.ListJobs(t.Context(), -1, model.JobNeedsUser)
+	w.must(err)
+	waiting, err := w.store.CountWaiting(t.Context())
+	w.must(err)
+	if len(stuck) != refusalsToHold || len(waiting) != 1 || !waiting[0].IsHeld || waiting[0].Count != 3 {
+		t.Errorf("%d stuck, waiting %+v; yt-dlp ran %q", len(stuck), waiting, w.fake.Log())
+	}
+	w.fake.Touch("open")
+	w.must(w.queue.RetrySignIn(t.Context(), "www.youtube.com", false))
+	w.untilHave(show, "a", "b", "c", "d", "e", "f")
+}
+
+func TestSuccessBetweenRefusals(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	var links []any
+	for _, name := range []string{"a", "b", "c", "d", "e"} {
+		links = append(links, w.filmsVideo(name, time.Now()))
+		if name != "c" {
+			w.fake.OnDownload(name, `fail "Sign in to confirm your age"`)
+		}
+	}
+	show, _ := w.addShow(w.films(links...), Pick{What: PickAll}, false)
+	w.start()
+	w.until("all to be tried", func() bool {
+		stuck, err := w.store.ListJobs(t.Context(), -1, model.JobNeedsUser)
+		return err == nil && len(stuck) == 4
+	})
+	if held := w.show(show.ID).LoginSite; held != "" {
+		t.Errorf("held for %s, although not three in a row were refused", held)
+	}
+}
+
+func TestMembersOnlyVideoIsNotedInItsShow(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.fake.OnDownload("a", `fail "Join this channel to get access"`)
+	show, tally := w.addShow(w.films(w.filmsVideo("a", time.Now()), w.filmsVideo("b", time.Now())), Pick{What: PickAll}, true)
+	w.start()
+	w.untilHave(show, "b")
+	w.untilJob(store.Item{ID: tally.Added[0]}, model.JobNeedsUser)
+	asks, err := w.store.NextJobs(t.Context(), 9, model.JobNeedsUser)
+	w.must(err)
+	totals, err := w.store.TotalsByShow(t.Context())
+	w.must(err)
+	if len(asks) != 0 || totals[show.ID].MembersOnly != 1 || totals[show.ID].Waiting != 0 {
+		t.Errorf("asks for %d, totals %+v", len(asks), totals[show.ID])
+	}
+}
+
 func TestRestartDuringACheck(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
@@ -284,7 +457,7 @@ func TestRestartDuringACheck(t *testing.T) {
 	w.films(w.filmsVideo("b", time.Now()), "https://www.youtube.com/a")
 	w.fake.OnProbe(filmsID, waitFor("go"))
 	w.start()
-	w.until("the library to be known", func() bool { _, isKnown := w.queue.Health()[w.library.ID]; return isKnown })
+	w.untilHealthy()
 	w.must(w.queue.CheckNow(t.Context(), show.ID))
 	w.until("the check to begin", func() bool { return w.queue.IsChecking(show.ID) && w.fake.Count("probe") == 2 })
 	w.must(w.stop())

@@ -29,11 +29,17 @@ type Show struct {
 	CheckedAt   time.Time // the last check that worked
 	ListedAt    time.Time // the last check that read a listing, not only a feed
 	Problem     string    // why the last check failed; empty if it worked
-	CreatedAt   time.Time
+	// Unlisted is set while only new videos are wanted and the site has not listed any yet. The first
+	// ones it lists are then not new.
+	Unlisted bool
+	// LoginSite is a site that wants a signed-in account. The show's downloads from it are held until
+	// someone does something about that. Empty if none are.
+	LoginSite string
+	CreatedAt time.Time
 }
 
 const showColumns = `id, extractor, source_id, source, url, site, title, channel, channel_id, thumbnail, library_id, profile_id,
-	subscribed, paused, since, next_check_at, checked_at, listed_at, problem, created_at`
+	subscribed, paused, since, next_check_at, checked_at, listed_at, problem, unlisted, login_site, created_at`
 
 func scanShow(row scanner) (Show, error) {
 	var show Show
@@ -41,7 +47,7 @@ func scanShow(row scanner) (Show, error) {
 	about := &show.Listing
 	err := row.Scan(&show.ID, &about.Extractor, &about.ID, &about.Source, &about.URL, &about.Site, &about.Title, &about.Channel,
 		&about.ChannelID, &about.Thumbnail, &library, &profile, &show.Subscribed, &show.Paused, &since, &next, &checked, &listed,
-		&show.Problem, &created)
+		&show.Problem, &show.Unlisted, &show.LoginSite, &created)
 	show.LibraryID, show.ProfileID = library.Int64, profile.Int64
 	show.Since, show.NextCheckAt, show.CheckedAt = fromMillis(since), fromMillis(next), fromMillis(checked)
 	show.ListedAt, show.CreatedAt = fromMillis(listed), fromMillis(created)
@@ -128,6 +134,7 @@ type NewShow struct {
 	ProfileID int64
 	Subscribe bool
 	Since     time.Time // see Show; for subscriptions
+	Unlisted  bool      // see Show
 	NextCheck time.Time
 }
 
@@ -142,17 +149,18 @@ func (s *Store) AddShow(ctx context.Context, request NewShow) (show Show, tally 
 		}
 		show, err = scanShow(tx.QueryRowContext(ctx, `INSERT INTO show
 			(extractor, source_id, source, url, site, title, channel, channel_id, thumbnail, library_id, profile_id, subscribed, paused,
-				since, next_check_at, checked_at, listed_at, problem, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, '', ?)
+				since, next_check_at, checked_at, listed_at, problem, unlisted, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, '', ?, ?)
 			ON CONFLICT (extractor, source_id) DO UPDATE SET url = excluded.url, title = excluded.title, channel = excluded.channel,
 				thumbnail = excluded.thumbnail, library_id = excluded.library_id, profile_id = excluded.profile_id,
 				subscribed = excluded.subscribed, paused = 0, since = excluded.since, next_check_at = excluded.next_check_at,
-				checked_at = excluded.checked_at, listed_at = excluded.listed_at, problem = ''
+				checked_at = excluded.checked_at, listed_at = excluded.listed_at, problem = '',
+				unlisted = excluded.unlisted
 				WHERE excluded.subscribed = 1 OR show.subscribed = 0
 			RETURNING `+showColumns,
 			about.Extractor, about.SourceID(), about.Source, about.URL, about.Site, about.Title, about.Channel, about.ChannelID, about.Thumbnail,
 			nullID(request.Route.LibraryID), nullID(request.ProfileID), request.Subscribe, millis(request.Since), next, checked, checked,
-			now.UnixMilli()))
+			request.Unlisted, now.UnixMilli()))
 		if errors.Is(err, ErrNotFound) { // subscribed, and left as it is
 			show, err = scanShow(tx.QueryRowContext(ctx, "SELECT "+showColumns+" FROM show WHERE extractor = ? AND source_id = ?",
 				about.Extractor, about.SourceID()))
@@ -193,11 +201,10 @@ func (s *Store) addEntries(ctx context.Context, tx *sql.Tx, show Show, entries [
 			tally.Have++
 		case found.Open:
 			tally.Queued++
-			// Wanted twice, so the wish without a limit counts.
-			if entry.NotBefore.IsZero() {
-				if _, err := tx.ExecContext(ctx, "UPDATE item SET not_before = NULL WHERE id = ?", found.ItemID); err != nil {
-					return tally, err
-				}
+			// Wanted twice, so the wish that lets more in counts. With a NULL, which is no limit, MIN is NULL.
+			if _, err := tx.ExecContext(ctx, "UPDATE item SET not_before = MIN(not_before, ?) WHERE id = ?",
+				millis(entry.NotBefore), found.ItemID); err != nil {
+				return tally, err
 			}
 		default:
 			tally.Removed++
@@ -215,7 +222,7 @@ func (s *Store) addEntries(ctx context.Context, tx *sql.Tx, show Show, entries [
 func (s *Store) addListed(ctx context.Context, tx *sql.Tx, show Show, entry Entry, route Route, profileID int64, priority int) (int64, error) {
 	media := model.Media{Extractor: entry.Extractor, ID: entry.ID, URL: entry.URL, Site: show.Listing.Site, Title: entry.Title,
 		Channel: show.Listing.Channel, ChannelID: show.Listing.ChannelID, Duration: entry.Duration, Kind: model.KindVideo,
-		LiveStatus: model.LiveNone, Thumbnail: entry.Thumbnail, Season: entry.Season, Episode: entry.Episode}
+		LiveStatus: model.LiveNone, Thumbnail: entry.Thumbnail, Season: entry.Season, Episode: entry.Episode, IsSpecial: entry.IsSpecial}
 	if !entry.IsRough {
 		media.PublishedAt = entry.PublishedAt
 	}
@@ -237,13 +244,22 @@ func (s *Store) addListed(ctx context.Context, tx *sql.Tx, show Show, entry Entr
 	return id, err
 }
 
+// ErrNoLimit means that an item's date limit was lifted, so its age is no reason to leave it out.
+var ErrNoLimit = errors.New("this video is wanted however old it is")
+
 // LeaveOut ends a running job whose video turned out to be one dlish knows under another identity
 // (instead), or older than wanted (instead is zero). The item goes, because it never was anything but
-// a line in a listing. Listings that named it point to the other one, or note it as not chosen.
+// a line in a listing. Listings that named it point to the other one, or note it as not chosen. One
+// that someone asked for by itself meanwhile is not too old: that is ErrNoLimit, and changes nothing.
 func (s *Store) LeaveOut(ctx context.Context, job Job, instead int64) error {
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		if err := s.changeLeased(ctx, tx, job, "state = 'cancelled', lease_token = NULL, lease_until = NULL"); err != nil {
 			return err
+		}
+		if item, err := getItem(ctx, tx, job.ItemID); err != nil {
+			return err
+		} else if instead == 0 && item.NotBefore.IsZero() {
+			return ErrNoLimit
 		}
 		if _, err := tx.ExecContext(ctx, "UPDATE show_entry SET item_id = ? WHERE item_id = ?", nullID(instead), job.ItemID); err != nil {
 			return err
@@ -262,9 +278,12 @@ func (s *Store) LeaveOut(ctx context.Context, job Job, instead int64) error {
 // ---- Checking ----
 
 // DueShows returns the subscriptions whose time to look for new videos has come, longest waiting first.
-func (s *Store) DueShows(ctx context.Context) ([]Show, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT "+showColumns+` FROM show WHERE subscribed = 1 AND paused = 0 AND next_check_at <= ?
-		ORDER BY next_check_at`, s.now().UnixMilli())
+// Nothing is ever planned further ahead than longest, so a later time was set by a wrong clock, and the
+// subscription is due.
+func (s *Store) DueShows(ctx context.Context, longest time.Duration) ([]Show, error) {
+	now := s.now()
+	rows, err := s.db.QueryContext(ctx, "SELECT "+showColumns+` FROM show WHERE subscribed = 1 AND paused = 0
+		AND (next_check_at <= ? OR next_check_at > ?) ORDER BY next_check_at`, now.UnixMilli(), now.Add(longest).UnixMilli())
 	shows, err := collect(rows, err, scanShow)
 	if err != nil {
 		return nil, fmt.Errorf("looking for subscriptions to check: %w", err)
@@ -287,7 +306,7 @@ func (s *Store) SeenEntries(ctx context.Context, showID int64) (map[string]bool,
 	return seen, nil
 }
 
-// Check is the result of looking for new videos.
+// Check is the result of looking for new videos. One can fail and still have found some.
 type Check struct {
 	Entries []Entry // those not seen before
 	Listed  bool    // it read a listing, not only a feed
@@ -308,15 +327,15 @@ func (s *Store) RecordCheck(ctx context.Context, showID int64, check Check, rout
 		if err != nil {
 			return err
 		}
-		if check.Problem != "" {
-			return execOne(ctx, tx, "UPDATE show SET problem = ?, next_check_at = ? WHERE id = ?", check.Problem, millis(check.Next), showID)
-		}
 		if tally, err = s.addEntries(ctx, tx, show, check.Entries, route(show), show.ProfileID, PriorityNew); err != nil {
 			return err
 		}
+		if check.Problem != "" {
+			return execOne(ctx, tx, "UPDATE show SET problem = ?, next_check_at = ? WHERE id = ?", check.Problem, millis(check.Next), showID)
+		}
 		now := s.now().UnixMilli()
-		return execOne(ctx, tx, `UPDATE show SET problem = '', next_check_at = ?, checked_at = ?, listed_at = CASE WHEN ? THEN ? ELSE listed_at END
-			WHERE id = ?`, millis(check.Next), now, check.Listed, now, showID)
+		return execOne(ctx, tx, `UPDATE show SET problem = '', next_check_at = ?, checked_at = ?, listed_at = CASE WHEN ? THEN ? ELSE listed_at END,
+			unlisted = CASE WHEN ? THEN 0 ELSE unlisted END WHERE id = ?`, millis(check.Next), now, check.Listed, now, check.Listed, showID)
 	})
 	if err != nil {
 		return tally, fmt.Errorf("recording a check of show %d: %w", showID, err)
@@ -324,11 +343,47 @@ func (s *Store) RecordCheck(ctx context.Context, showID int64, check Check, rout
 	return tally, nil
 }
 
+// ---- Sites that want a signed-in account ----
+
+// HoldShow keeps a show's downloads from site waiting, except pasted ones.
+func (s *Store) HoldShow(ctx context.Context, showID int64, site string) error {
+	if err := execOne(ctx, s.db, "UPDATE show SET login_site = ? WHERE id = ?", site, showID); err != nil {
+		return fmt.Errorf("holding the downloads of show %d: %w", showID, err)
+	}
+	return nil
+}
+
+// ReleaseShows ends HoldShow for one show, or for every show if showID is zero.
+func (s *Store) ReleaseShows(ctx context.Context, showID int64, site string) error {
+	if _, err := s.db.ExecContext(ctx, "UPDATE show SET login_site = '' WHERE login_site = ? AND (? = 0 OR id = ?)",
+		site, showID, showID); err != nil {
+		return fmt.Errorf("releasing downloads from %s: %w", site, err)
+	}
+	return nil
+}
+
+// HeldShows returns the site each held show waits for, by show.
+func (s *Store) HeldShows(ctx context.Context) (map[int64]string, error) {
+	held := map[int64]string{}
+	rows, err := s.db.QueryContext(ctx, "SELECT id, login_site FROM show WHERE login_site <> ''")
+	_, err = collect(rows, err, func(row scanner) (id int64, err error) {
+		var site string
+		err = row.Scan(&id, &site)
+		held[id] = site
+		return id, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("looking for held downloads: %w", err)
+	}
+	return held, nil
+}
+
 // ---- What a person sees and changes ----
 
 // ShowTotals is what dlish has of a show and still has to fetch.
 type ShowTotals struct {
 	Items, Waiting, Recent int // Recent ones arrived in the last day
+	MembersOnly            int // see Job.IsNoted; not in Waiting
 	Bytes                  int64
 }
 
@@ -366,14 +421,15 @@ func (s *Store) TotalsByShow(ctx context.Context) (map[int64]ShowTotals, error) 
 	totals := map[int64]ShowTotals{}
 	rows, err := s.db.QueryContext(ctx, `SELECT show_entry.show_id, COUNT(CASE WHEN item.state = 'have' THEN 1 END),
 			COUNT(CASE WHEN item.state = 'wanted' AND EXISTS (SELECT 1 FROM job
-				WHERE job.item_id = item.id AND job.state IN ('queued', 'running', 'waiting', 'needs_user')) THEN 1 END),
+				WHERE job.item_id = item.id AND job.state IN ('queued', 'running', 'waiting', 'needs_user') AND NOT `+isNoted+`) THEN 1 END),
+			COUNT(CASE WHEN EXISTS (SELECT 1 FROM job WHERE job.item_id = item.id AND `+isNoted+`) THEN 1 END),
 			COUNT(CASE WHEN item.state = 'have' AND item.updated_at > ? THEN 1 END),
 			COALESCE(SUM((SELECT SUM(size) FROM file WHERE file.item_id = item.id)), 0)
 		FROM show_entry JOIN show ON show.id = show_entry.show_id AND show.subscribed = 1 JOIN item ON item.id = show_entry.item_id
 		GROUP BY show_entry.show_id`, s.now().Add(-24*time.Hour).UnixMilli())
 	_, err = collect(rows, err, func(row scanner) (id int64, err error) {
 		var total ShowTotals
-		err = row.Scan(&id, &total.Items, &total.Waiting, &total.Recent, &total.Bytes)
+		err = row.Scan(&id, &total.Items, &total.Waiting, &total.MembersOnly, &total.Recent, &total.Bytes)
 		totals[id] = total
 		return id, err
 	})

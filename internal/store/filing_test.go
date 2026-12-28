@@ -46,7 +46,7 @@ func TestFilingSurvivesALostWorker(t *testing.T) {
 	check(err)
 
 	const shortLease = 300 * time.Millisecond
-	lost, err := s.ClaimJob(ctx, shortLease, "")
+	lost, err := s.ClaimJob(ctx, shortLease, "", store.Skip{})
 	check(err)
 	staging, err := filing.PrepareStaging(shows, lost.ID, media)
 	check(err)
@@ -55,7 +55,7 @@ func TestFilingSurvivesALostWorker(t *testing.T) {
 	check(err)
 	time.Sleep(shortLease)
 
-	job, err := s.ClaimJob(ctx, time.Minute, "")
+	job, err := s.ClaimJob(ctx, time.Minute, "", store.Skip{})
 	check(err)
 	if _, err := filing.Apply(ctx, lost.ID, req, s.FilingJournal(lost)); !errors.Is(err, store.ErrLeaseLost) {
 		t.Errorf("the lost worker could still file: %v", err)

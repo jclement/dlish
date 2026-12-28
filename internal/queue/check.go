@@ -29,6 +29,7 @@ const (
 	// newestListed is how much of each tab of a channel that listing reads.
 	newestListed = 50
 	checkAgain   = time.Hour // after a failure
+	longestWait  = listingEvery + listingEvery/10
 	checkLimit   = 5 * time.Minute
 )
 
@@ -47,7 +48,7 @@ func (q *Queue) checkShows(ctx context.Context) {
 }
 
 func (q *Queue) checkDue(ctx context.Context) {
-	due, err := q.Store.DueShows(ctx)
+	due, err := q.Store.DueShows(ctx, longestWait)
 	if err != nil {
 		if ctx.Err() == nil {
 			slog.Error("looking for subscriptions to check", "error", err)
@@ -93,7 +94,7 @@ func (q *Queue) checkShow(ctx context.Context, show store.Show) {
 	}
 	if err != nil {
 		failure := explain(err)
-		result = store.Check{Problem: failure.text, Next: time.Now().Add(jitter(checkAgain))}
+		result.Problem, result.Next = failure.text, time.Now().Add(jitter(checkAgain))
 		if errors.Is(err, context.DeadlineExceeded) {
 			result.Problem = "The site took too long to answer."
 		}
@@ -116,7 +117,8 @@ func subscriptionRoute(show store.Show) store.Route {
 	return store.Route{LibraryID: show.LibraryID, Reason: "It comes from your subscription to " + show.Listing.Title + "."}
 }
 
-// look finds entries the show has not listed before, by feed if there is one and that is enough.
+// look finds entries the show has not listed before, by feed if there is one and that is enough. What a
+// feed found counts even if the listing then fails.
 func (q *Queue) look(ctx context.Context, show store.Show) (store.Check, error) {
 	now := time.Now()
 	result := store.Check{Next: q.nextCheck(show.Listing, now)}
@@ -124,24 +126,10 @@ func (q *Queue) look(ctx context.Context, show store.Show) (store.Check, error) 
 	if err != nil {
 		return result, err
 	}
-	if hasFeed(show.Listing) {
-		found, err := q.readFeed(ctx, show.Listing.ID)
-		if errors.Is(err, feed.ErrLimited) {
-			return result, &ytdlp.Error{Class: model.ErrRateLimited, Raw: err.Error(),
-				Message: "The site is limiting how much dlish may ask. Waiting helps."}
-		}
-		needsListing := now.Sub(show.ListedAt) >= safetyEvery
-		if err != nil {
-			slog.Warn("the feed of a channel does not work, so its listing is read less often instead", "show", show.ID, "error", err)
-			needsListing = now.Sub(show.ListedAt) >= listingEvery
-		}
-		fresh := unseen(found, show, seen)
-		if len(found) >= feed.Size && len(fresh) == len(found) {
-			needsListing = true // there may be more than the feed holds
-		}
-		if !needsListing {
-			result.Entries = fresh
-			return result, nil
+	if hasFeed(show.Listing) && !show.Unlisted {
+		isEnough := false
+		if result.Entries, isEnough, err = q.lookAtFeed(ctx, show, seen, now); err != nil || isEnough {
+			return result, err
 		}
 	}
 	only := 0
@@ -152,15 +140,47 @@ func (q *Queue) look(ctx context.Context, show store.Show) (store.Check, error) 
 	if err != nil {
 		return result, err
 	}
-	result.Entries, result.Listed = unseen(listing.Entries, show, seen), true
-	if only > 0 && len(listing.Entries) >= only && len(result.Entries) == len(listing.Entries) {
-		// Nothing is familiar, as after months without a check, so there may be more.
+	if only > 0 && hasGap(listing.Entries, seen) {
 		if listing, err = q.list(ctx, show.Listing, 0); err != nil {
 			return result, err
 		}
-		result.Entries = unseen(listing.Entries, show, seen)
 	}
+	result.Entries, result.Listed = unseen(listing.Entries, show, seen), true
 	return result, nil
+}
+
+// lookAtFeed returns what a channel's feed has that is new, and whether the listing can wait.
+func (q *Queue) lookAtFeed(ctx context.Context, show store.Show, seen map[string]bool, now time.Time) (fresh []store.Entry, isEnough bool, err error) {
+	found, err := q.readFeed(ctx, show.Listing.ID)
+	if errors.Is(err, feed.ErrLimited) {
+		return nil, false, &ytdlp.Error{Class: model.ErrRateLimited, Raw: err.Error(),
+			Message: "The site is limiting how much dlish may ask. Waiting helps."}
+	}
+	every := safetyEvery
+	if err != nil {
+		slog.Warn("the feed of a channel does not work, so its listing is read less often instead", "show", show.ID, "error", err)
+		every = listingEvery
+	}
+	fresh = unseen(found, show, seen)
+	mayHoldMore := len(found) >= feed.Size && len(fresh) == len(found)
+	age := now.Sub(show.ListedAt)
+	return fresh, !mayHoldMore && age >= 0 && age < every, nil // a time still to come was set by a wrong clock
+}
+
+// hasGap reports whether some tab may have more new videos than the part that was listed, as after
+// months without a check. The lists start with the newest, so a tab whose oldest listed video is
+// familiar has none. That it lists familiar ones at all is not enough: a feed may have found those.
+func hasGap(listed []model.ListingEntry, seen map[string]bool) bool {
+	isLastNew := map[int]bool{}
+	for _, entry := range listed {
+		isLastNew[entry.Tab] = !seen[entry.Key()]
+	}
+	for _, isNew := range isLastNew {
+		if isNew {
+			return true
+		}
+	}
+	return false
 }
 
 // list reads a show's listing again: all of it, or only the first entries of each of its lists.
@@ -190,7 +210,7 @@ func unseen(listed []model.ListingEntry, show store.Show, seen map[string]bool) 
 	for _, entry := range listed {
 		if !seen[entry.Key()] {
 			fresh = append(fresh, store.Entry{ListingEntry: entry, JobSite: jobSite(entry, show.Listing),
-				Wanted: !isBefore(entry, show.Since), NotBefore: show.Since})
+				Wanted: !show.Unlisted && !isBefore(entry, show.Since), NotBefore: show.Since})
 		}
 	}
 	return fresh

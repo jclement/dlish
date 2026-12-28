@@ -163,7 +163,7 @@ func (s *Server) showSubscriptions(ctx context.Context, shows []store.Show, late
 			ID: show.ID, Title: show.Listing.Title, Source: show.Listing.Source, Site: show.Listing.Site, URL: show.Listing.URL,
 			LibraryID: show.LibraryID, ProfileID: show.ProfileID, Paused: show.Paused, Checking: s.Queue.IsChecking(show.ID),
 			EveryHours: int(queue.CheckEvery(show.Listing).Hours()), Problem: show.Problem, ItemCount: total.Items,
-			WaitingCount: total.Waiting, NewCount: total.Recent, SizeBytes: total.Bytes,
+			MembersCount: total.MembersOnly, LoginSite: show.LoginSite, WaitingCount: total.Waiting, NewCount: total.Recent, SizeBytes: total.Bytes,
 		}
 		if !show.CheckedAt.IsZero() {
 			shown[i].CheckedAt = &show.CheckedAt

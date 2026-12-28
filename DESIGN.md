@@ -63,8 +63,14 @@ out, which is what makes taking over at once safe.
 - **Waiting is not failing.** A rate limit, a full disk, a disk that is not mounted and a stream that
   has not ended do not use up attempts. A rate limit pauses the site; a full disk pauses everything
   until 1 GB more is free or someone asks for a retry.
+- **A library whose disk is away holds up only itself.** Its jobs are not claimed until a check, once a
+  minute, finds it well again. No job is claimed before the first check after a start.
 - **Pause, stop and cancel** end yt-dlp but let filing finish, which takes moments. Cancelling a job
   whose filing failed takes back only what that job placed.
+- **A site that wants someone signed in** is asked three times, not once for each video. After three such
+  refusals in a row, with no success there in between, the show's other downloads from that site are held
+  (`show.login_site`, so a restart keeps it) until cookies are added or someone says try again. A pasted
+  link is never held.
 - **Cookies** are tried only after a site refused without them, because an account used by a
   downloader can be banned.
 - **Rolling yt-dlp back needs proof, not a count.** A site that changes breaks every version, and a
@@ -83,20 +89,31 @@ nobody wanted, because that is how a check knows what is new.
   alone, so a restart leaves all of them or none. Each video's own page is read when its turn comes.
   Only then are its date and true identity certain: one that is older than asked for, or that dlish
   already has under another ID, is dropped before anything downloads.
-- **A video exists once.** The first show that lists it files it. Others only point to it.
+- **A video exists once.** The first show that lists it files it. Others only point to it. If two shows
+  want it from different dates on, the earlier date counts.
+- **A generic list's identity** is hashed with its address like a plain link's, as yt-dlp's ID for it is
+  only the last part of the address.
 - **A check only adds.** An empty listing, another list behind the same link or an error is written
   down as a problem and changes nothing else. A shorter listing changes nothing. So nothing a site
-  answers can mark a video as removed, and no check touches a file.
+  answers can mark a video as removed, and no check touches a file. What a feed found counts even if the
+  listing after it fails.
+- **An empty first answer is not an empty list.** A subscription to new videos only that began with one
+  takes the first listing that has videos as already seen (`show.unlisted`).
 - **Old is not new.** A video that appears in a channel's listing for the first time but was published
   before the subscription began is noted and left alone. YouTube's lists give only rough dates, such
   as "2 months ago", so a doubtful one is decided by its own page.
 - **How often.** YouTube channels: their feed every hour, and the newest 50 of each tab every day or
-  when all 15 videos of the feed are new. Everything else: the whole listing every 6 hours. Times vary
-  by a tenth. A check waits while its site has asked for calm or its library is not there.
+  when all 15 videos of the feed are new, and everything if the 50th of any tab was not seen before.
+  Everything else: the whole listing every 6 hours. Times vary
+  by a tenth. A check waits while its site has asked for calm or its library is not there. A time further ahead than the longest wait
+  was set by a wrong clock, and counts as now.
 - **Order.** Pasted links, then new videos from checks, then the rest of a show that was added.
+  Pasting the link of a video that waits with a show moves it to the front, however old it is.
+- **Members-only videos** of a subscription are counted there and are not raised one by one.
 - **Numbers** are `S{year}E{MMDD}{NN}`, in the order videos are filed. A playlist whose first filed
   video has the site's own season and episode uses those. `series` keeps the choice for good, and a
-  taken or missing number gets the next free one of its season.
+  taken or missing number gets the next free one of its season. Season 0 is specials, filed in
+  `Season 00`. An episode number without a season means nothing.
 
 ## What the API protects
 

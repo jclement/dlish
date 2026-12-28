@@ -242,8 +242,12 @@ type Subscription struct {
 	Problem      string `json:"problem,omitempty"`
 	ItemCount    int    `json:"item_count"`
 	WaitingCount int    `json:"waiting_count"`
-	NewCount     int    `json:"new_count"` // arrived in the last day
-	SizeBytes    int64  `json:"size_bytes"`
+	// MembersCount is how many videos only paying members may watch. They are left alone.
+	MembersCount int `json:"members_count"`
+	// LoginSite is a site that wants a signed-in account before the rest is downloaded.
+	LoginSite string `json:"login_site,omitempty"`
+	NewCount  int    `json:"new_count"` // arrived in the last day
+	SizeBytes int64  `json:"size_bytes"`
 	// Latest are its videos with the latest news first: 2 in the list, more for one subscription.
 	Latest []Item `json:"latest"`
 }
@@ -287,6 +291,23 @@ type Job struct {
 	Error    string           `json:"error,omitempty"`  // a sentence for a person
 	Detail   string           `json:"detail,omitempty"` // yt-dlp's own text
 	Progress *Progress        `json:"progress,omitempty"`
+	// Site is what the limit of one download at a time applies to, such as youtube.com for its music too.
+	Site string `json:"site"`
+	// Held is a sentence saying why it does not start although its time has come: its library's disk is
+	// away, or its site wants someone signed in.
+	Held string `json:"held,omitempty"`
+	// Behind means it came with a show and waits behind pasted links. Adding it by its own link moves it up.
+	Behind bool `json:"behind"`
+	// Noted means it stopped at a members-only video of a show, which the show mentions and Home does not.
+	Noted bool `json:"noted"`
+}
+
+// Hold is downloads that wait for one thing a person can put right. They go on by themselves after it.
+type Hold struct {
+	Count     int    `json:"count"`
+	LibraryID int64  `json:"library_id,omitempty"` // whose disk has the problem
+	Problem   string `json:"problem,omitempty"`    // that problem, as a sentence
+	Site      string `json:"site,omitempty"`       // or the site that wants a signed-in account
 }
 
 // Progress is live. It is not stored.
@@ -305,7 +326,8 @@ type Home struct {
 	Downloading []Item `json:"downloading"`
 	Waiting     []Item `json:"waiting"`      // the next ones, in the order they run
 	QueuedCount int    `json:"queued_count"` // all that wait their turn, shown or not
-	Arrived     []Item `json:"arrived"`      // newest first
+	Holds       []Hold `json:"holds"`
+	Arrived     []Item `json:"arrived"` // newest first
 }
 
 // Event is one server-sent message. Only the field named by Type is set. After "resync" the app

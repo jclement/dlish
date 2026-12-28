@@ -369,7 +369,7 @@ func numberingOf(ctx context.Context, q querier, seriesKey string, siteNumbers b
 	if !errors.Is(err, sql.ErrNoRows) {
 		return numbering, err
 	}
-	if siteNumbers && media.Season > 0 && media.Episode > 0 {
+	if siteNumbers && (media.Season > 0 || media.IsSpecial) && media.Episode > 0 {
 		return numberedBySite, nil
 	}
 	return numberedByDate, nil
@@ -382,20 +382,22 @@ func nextNumber(ctx context.Context, q querier, seriesKey, numbering string, med
 	return nextEpisode(ctx, q, seriesKey, date)
 }
 
-// nextSiteEpisode returns the site's number if it is free. Otherwise it continues the season, which is
-// the series' latest when the site names none.
+// nextSiteEpisode returns the site's number if it names a season too and the number is free. Otherwise
+// it continues the season, which is the series' latest when the site names none. Specials are season 0.
 func nextSiteEpisode(ctx context.Context, q querier, seriesKey string, media model.Media) (season, episode int, err error) {
-	if season = media.Season; season == 0 {
-		if err := q.QueryRowContext(ctx, "SELECT COALESCE(MAX(season), 1) FROM item WHERE series_key = ?", seriesKey).Scan(&season); err != nil {
+	wanted := media.Episode
+	if season = media.Season; season == 0 && !media.IsSpecial {
+		wanted = 0
+		if err := q.QueryRowContext(ctx, "SELECT MAX(COALESCE(MAX(season), 1), 1) FROM item WHERE series_key = ?", seriesKey).Scan(&season); err != nil {
 			return 0, 0, err
 		}
 	}
 	var taken bool
 	var last int
 	err = q.QueryRowContext(ctx, "SELECT COALESCE(MAX(episode = ?), 0), COALESCE(MAX(episode), 0) FROM item WHERE series_key = ? AND season = ?",
-		media.Episode, seriesKey, season).Scan(&taken, &last)
-	if media.Episode > 0 && !taken {
-		return season, media.Episode, err
+		wanted, seriesKey, season).Scan(&taken, &last)
+	if wanted > 0 && !taken {
+		return season, wanted, err
 	}
 	return season, last + 1, err
 }

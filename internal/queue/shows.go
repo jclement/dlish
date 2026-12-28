@@ -199,7 +199,9 @@ func (q *Queue) AddShow(ctx context.Context, wanted NewShow) (store.Show, store.
 		return store.Show{}, store.Tally{}, err
 	}
 	request := store.NewShow{Listing: wanted.Listing, Entries: wanted.Pick.apply(wanted.Listing), Route: wanted.Route,
-		ProfileID: wanted.ProfileID, Subscribe: wanted.Subscribe, Since: wanted.Pick.checksSince(wanted.Listing, time.Now())}
+		ProfileID: wanted.ProfileID, Subscribe: wanted.Subscribe, Since: wanted.Pick.checksSince(wanted.Listing, time.Now()),
+		// An empty answer can be a passing fault. What the site lists after it is not new.
+		Unlisted: len(wanted.Listing.Entries) == 0 && (wanted.Pick.What == PickNone || wanted.Pick.What == PickNewest)}
 	if wanted.Subscribe {
 		request.NextCheck = q.nextCheck(wanted.Listing, time.Now())
 	}
@@ -245,7 +247,7 @@ func (q *Queue) Example(ctx context.Context, listing model.Listing, library mode
 		}
 		media.Extractor, media.ID, media.Title = first.Extractor, first.ID, first.Title
 		media.PublishedAt = cmp.Or(first.PublishedAt, media.PublishedAt)
-		media.Season, media.Episode = first.Season, first.Episode
+		media.Season, media.Episode, media.IsSpecial = first.Season, first.Episode, first.IsSpecial
 	}
 	listing.Entries = nil
 	return q.preview(ctx, media, &listing, nil, library, profileID)
@@ -278,9 +280,14 @@ func (q *Queue) readDetails(r *run, runner ytdlp.Runner) error {
 	if r.item.Detailed {
 		fresh.Extractor = media.Extractor // the item's identity cannot change any more
 	} else {
-		fresh.Season, fresh.Episode = cmp.Or(fresh.Season, media.Season), cmp.Or(fresh.Episode, media.Episode)
+		if fresh.Season == 0 && !fresh.IsSpecial {
+			fresh.Season, fresh.IsSpecial = media.Season, media.IsSpecial
+		}
+		fresh.Episode = cmp.Or(fresh.Episode, media.Episode)
 		if !fresh.PublishedAt.IsZero() && fresh.PublishedAt.Before(r.item.NotBefore) {
-			return q.leaveOut(r, 0)
+			if err := q.leaveOut(r, 0); !errors.Is(err, store.ErrNoLimit) {
+				return err
+			} // else someone pasted its link since this run began
 		}
 	}
 	err = q.Store.UpdateItemMedia(r.ctx, r.item.ID, fresh)

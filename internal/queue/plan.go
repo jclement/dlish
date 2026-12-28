@@ -107,8 +107,9 @@ func usesSiteNumbers(listing *model.Listing) bool {
 // ---- Adding ----
 
 // Add queues a download. again confirms fetching a video that was deleted, ignored or went missing;
-// one that is still in its library is refused all the same, because dlish never replaces a file.
-// A *Refusal explains why not.
+// one that is still in its library is refused all the same, because dlish never replaces a file. One
+// that waits behind others, because it came with a show, moves to the front and keeps its place in the
+// show. A *Refusal explains why not.
 func (q *Queue) Add(ctx context.Context, media model.Media, route store.Route, profileID int64, again bool) (store.Item, error) {
 	if unfinished(media.LiveStatus) {
 		return store.Item{}, &Refusal{Text: "This is a live stream that has not ended. Recording live streams comes in a later version. Add it again once the replay is up."}
@@ -122,6 +123,11 @@ func (q *Queue) Add(ctx context.Context, media model.Media, route store.Route, p
 		return item, err
 	}
 	if !created {
+		if isMoved, err := q.moveUp(ctx, item.ID); err != nil {
+			return item, err
+		} else if isMoved {
+			return q.Store.GetItem(ctx, item.ID)
+		}
 		if item, err = q.wantAgain(ctx, item, media, route, again); err != nil {
 			return item, err
 		}
@@ -135,6 +141,22 @@ func (q *Queue) Add(ctx context.Context, media model.Media, route store.Route, p
 	q.Changes.Item(item.ID)
 	q.Wake()
 	return q.Store.GetItem(ctx, item.ID)
+}
+
+// moveUp puts an item's download before those of shows, and reports whether it waited behind them.
+func (q *Queue) moveUp(ctx context.Context, itemID int64) (bool, error) {
+	q.control.Lock()
+	defer q.control.Unlock()
+	err := q.Store.MoveUp(ctx, itemID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	q.Changes.Item(itemID)
+	q.Wake()
+	return true, nil
 }
 
 // wantAgain decides whether a known video may be queued, and routes it afresh.

@@ -29,6 +29,8 @@ type view struct {
 	server    *Server
 	libraries map[int64]model.Library
 	pauses    map[string]time.Time
+	health    map[int64]queue.LibraryHealth
+	held      map[int64]string // the site each held show waits for
 }
 
 func (s *Server) newView(ctx context.Context) (*view, error) {
@@ -40,7 +42,11 @@ func (s *Server) newView(ctx context.Context) (*view, error) {
 	if err != nil {
 		return nil, err
 	}
-	v := &view{server: s, libraries: map[int64]model.Library{}, pauses: pauses}
+	held, err := s.Store.HeldShows(ctx)
+	if err != nil {
+		return nil, err
+	}
+	v := &view{server: s, libraries: map[int64]model.Library{}, pauses: pauses, health: s.Queue.Health(), held: held}
 	for _, library := range libraries {
 		v.libraries[library.ID] = library
 	}
@@ -64,14 +70,18 @@ func (v *view) item(ctx context.Context, item store.Item) (Item, error) {
 	if errors.Is(err, store.ErrNotFound) {
 		return shown, nil
 	}
-	shown.Job = v.job(job)
+	shown.Job = v.job(job, item)
 	return shown, err
 }
 
-func (v *view) job(job store.Job) *Job {
+func (v *view) job(job store.Job, item store.Item) *Job {
 	shown := &Job{ID: job.ID, ItemID: job.ItemID, State: job.State, Attempt: job.Attempt,
-		Class: job.ErrorClass, Error: job.ErrorText, Detail: job.ErrorDetail}
+		Class: job.ErrorClass, Error: job.ErrorText, Detail: job.ErrorDetail,
+		Site: job.Site, Behind: job.Priority < store.PriorityPasted, Noted: job.IsNoted}
 	if job.State == model.JobQueued || job.State == model.JobWaiting {
+		if shown.Held = v.health[item.Route.LibraryID].Problem; shown.Held == "" && shown.Behind && v.held[item.ShowID] == job.Site {
+			shown.Held = job.Site + " shows the videos of this list only to people who are signed in."
+		}
 		next := job.RunAfter
 		if pause := v.pauses[job.Site]; pause.After(next) {
 			next = pause
@@ -147,6 +157,9 @@ func (s *Server) getHome(_ http.ResponseWriter, r *http.Request) (any, error) {
 	if home.QueuedCount, err = s.Store.CountJobs(ctx, model.JobQueued); err != nil {
 		return nil, err
 	}
+	if home.Holds, err = v.holds(ctx); err != nil {
+		return nil, err
+	}
 	arrived, err := s.Store.ListItems(ctx, store.ItemQuery{
 		States: []model.ItemState{model.ItemHave}, LastChanged: true, Limit: homeArrived})
 	if err != nil {
@@ -154,6 +167,32 @@ func (s *Server) getHome(_ http.ResponseWriter, r *http.Request) (any, error) {
 	}
 	home.Arrived, err = v.items(ctx, arrived)
 	return home, err
+}
+
+// holds says what keeps downloads from starting, and how many. The queue is too long to show each.
+func (v *view) holds(ctx context.Context) ([]Hold, error) {
+	waiting, err := v.server.Store.CountWaiting(ctx)
+	if err != nil {
+		return nil, err
+	}
+	holds := []Hold{}
+	add := func(hold Hold) {
+		for i := range holds {
+			if holds[i].LibraryID == hold.LibraryID && holds[i].Site == hold.Site {
+				holds[i].Count += hold.Count
+				return
+			}
+		}
+		holds = append(holds, hold)
+	}
+	for _, some := range waiting {
+		if problem := v.health[some.LibraryID].Problem; problem != "" {
+			add(Hold{Count: some.Count, LibraryID: some.LibraryID, Problem: problem})
+		} else if some.IsHeld {
+			add(Hold{Count: some.Count, Site: some.Site})
+		}
+	}
+	return holds, nil
 }
 
 // jobs returns the items with a job in a state, in the order they run.
@@ -275,6 +314,15 @@ func (s *Server) checkProfile(ctx context.Context, id int64) error {
 
 func (s *Server) postRetry(_ http.ResponseWriter, r *http.Request) (any, error) {
 	return s.changeJob(r, s.Queue.Retry)
+}
+
+// postSignInRetry tries a site's downloads again that wait for someone to sign in there.
+func (s *Server) postSignInRetry(_ http.ResponseWriter, r *http.Request) (any, error) {
+	site, err := cookieSite(r)
+	if err != nil {
+		return nil, err
+	}
+	return nil, s.Queue.RetrySignIn(context.WithoutCancel(r.Context()), site, false)
 }
 
 func (s *Server) postCancel(_ http.ResponseWriter, r *http.Request) (any, error) {

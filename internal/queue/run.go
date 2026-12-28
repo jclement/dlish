@@ -311,6 +311,7 @@ func (q *Queue) record(ctx context.Context, r *run, err error) {
 
 func (q *Queue) succeeded(ctx context.Context, r *run) {
 	slog.Info("filed", "title", r.item.Media.Title, "site", r.job.Site)
+	delete(q.refusals, r.job.Site)
 	if r.version == "" {
 		return // filing only
 	}
@@ -349,7 +350,48 @@ func (q *Queue) fail(ctx context.Context, r *run, failure failed) {
 		slog.Error("recording a failed download", "error", err)
 		return
 	}
+	if failure.waitOnly {
+		q.noteTrouble(r.item.Route.LibraryID, failure.text)
+	}
+	if failure.class == model.ErrNeedsLogin {
+		q.countRefusal(ctx, r)
+	}
 	if verdict.freshen {
 		q.startUpdate() // when it ends, the jobs waiting for it are hurried
 	}
+}
+
+// ---- Sites that want a signed-in account ----
+
+// countRefusal holds a show's other downloads once its site has refused several in a row. Asking on
+// would fail thousands of times, and may get this address blocked. The caller holds control.
+func (q *Queue) countRefusal(ctx context.Context, r *run) {
+	q.refusals[r.job.Site]++
+	if q.refusals[r.job.Site] < refusalsToHold || r.item.ShowID == 0 {
+		return
+	}
+	if err := q.Store.HoldShow(ctx, r.item.ShowID, r.job.Site); err != nil {
+		slog.Error("holding a show", "error", err)
+		return
+	}
+	slog.Warn("the rest of a show waits until someone signs in", "show", r.item.ShowID, "site", r.job.Site)
+	q.Changes.Shows()
+}
+
+// release ends what countRefusal did for a job's show. The caller holds control.
+func (q *Queue) release(ctx context.Context, jobID int64) error {
+	job, err := q.Store.GetJob(ctx, jobID)
+	if err != nil {
+		return err
+	}
+	item, err := q.Store.GetItem(ctx, job.ItemID)
+	if err != nil {
+		return err
+	}
+	delete(q.refusals, job.Site)
+	if item.ShowID == 0 {
+		return nil
+	}
+	q.Changes.Shows()
+	return q.Store.ReleaseShows(ctx, item.ShowID, job.Site)
 }

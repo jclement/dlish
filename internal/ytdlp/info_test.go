@@ -169,8 +169,8 @@ func TestChannelListing(t *testing.T) {
 		Title: "Copper Kettle", Channel: "Copper Kettle", ChannelID: "UCxxxx", Source: model.SourceChannel,
 		Thumbnail: "https://i.test/l",
 		Entries: []model.ListingEntry{
-			{Extractor: "youtube", ID: "a", URL: "https://www.youtube.com/watch?v=a", Title: "A", Duration: time.Minute},
-			{Extractor: "youtube", ID: "b", URL: "https://www.youtube.com/watch?v=b", Title: "b"},
+			{Extractor: "youtube", ID: "a", URL: "https://www.youtube.com/watch?v=a", Title: "A", Duration: time.Minute, Tab: 1},
+			{Extractor: "youtube", ID: "b", URL: "https://www.youtube.com/watch?v=b", Title: "b", Tab: 1},
 		},
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -179,6 +179,43 @@ func TestChannelListing(t *testing.T) {
 	playlist := mustParse(t, `{"_type": "playlist", "extractor_key": "YoutubeTab", "id": "PL1", "channel_id": "UCxxxx", "title": "Tea"}`)
 	if got := playlist.listing(asked); got.Source != model.SourcePlaylist || got.ID != "PL1" || got.Title != "Tea" {
 		t.Errorf("playlist: %+v", got)
+	}
+}
+
+// Two sites' "videos" must not be one show, while the lasting IDs of real extractors stay as they are.
+func TestPlainListsHaveTheirOwnIDs(t *testing.T) {
+	id := func(extractor, page string) string {
+		asked, err := ParseURL(page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info{"_type": "playlist", "id": "videos", "extractor_key": extractor, "webpage_url": page}.listing(asked).ID
+	}
+	one := id("Generic", "https://one.test/videos")
+	if one == id("Generic", "https://two.test/videos") || one != id("Generic", "https://one.test/videos") {
+		t.Errorf("the ID %q is shared or changes", one)
+	}
+	if got := id("Example", "https://one.test/videos"); got != "videos" {
+		t.Errorf("a site with its own extractor got %q", got)
+	}
+}
+
+func TestSeasonZeroIsSpecials(t *testing.T) {
+	for _, test := range []struct {
+		found     string
+		season    int
+		isSpecial bool
+	}{
+		{`{"season_number": 0, "episode_number": 2}`, 0, true},
+		{`{"season_number": 3, "episode_number": 2}`, 3, false},
+		{`{"season_number": null, "episode_number": 2}`, 0, false},
+	} {
+		asked, _ := ParseURL("https://one.test/a")
+		found := mustParse(t, test.found)
+		media, entry := found.media(asked), found.listingEntry()
+		if media.Season != test.season || media.IsSpecial != test.isSpecial || entry.IsSpecial != test.isSpecial || media.Episode != 2 {
+			t.Errorf("%v: %+v, %+v", test.found, media, entry)
+		}
 	}
 }
 

@@ -20,6 +20,10 @@ CREATE TABLE show (
   checked_at    INTEGER,                 -- the last check that worked
   listed_at     INTEGER,                 -- the last one that read a listing, not only a feed
   problem       TEXT NOT NULL,           -- why the last check failed; a sentence for a person
+  -- 1 if only new videos were wanted while the site listed none: the first ones it lists are not new
+  unlisted      INTEGER NOT NULL DEFAULT 0,
+  -- a site that wants a signed-in account: the show's downloads from it wait for a person
+  login_site    TEXT NOT NULL DEFAULT '',
   created_at    INTEGER NOT NULL,
   UNIQUE (extractor, source_id)
 ) STRICT;

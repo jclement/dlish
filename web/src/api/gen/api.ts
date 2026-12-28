@@ -290,6 +290,14 @@ export interface Subscription {
   problem?: string;
   item_count: number /* int */;
   waiting_count: number /* int */;
+  /**
+   * MembersCount is how many videos only paying members may watch. They are left alone.
+   */
+  members_count: number /* int */;
+  /**
+   * LoginSite is a site that wants a signed-in account before the rest is downloaded.
+   */
+  login_site?: string;
   new_count: number /* int */; // arrived in the last day
   size_bytes: number /* int64 */;
   /**
@@ -339,6 +347,32 @@ export interface Job {
   error?: string; // a sentence for a person
   detail?: string; // yt-dlp's own text
   progress?: Progress;
+  /**
+   * Site is what the limit of one download at a time applies to, such as youtube.com for its music too.
+   */
+  site: string;
+  /**
+   * Held is a sentence saying why it does not start although its time has come: its library's disk is
+   * away, or its site wants someone signed in.
+   */
+  held?: string;
+  /**
+   * Behind means it came with a show and waits behind pasted links. Adding it by its own link moves it up.
+   */
+  behind: boolean;
+  /**
+   * Noted means it stopped at a members-only video of a show, which the show mentions and Home does not.
+   */
+  noted: boolean;
+}
+/**
+ * Hold is downloads that wait for one thing a person can put right. They go on by themselves after it.
+ */
+export interface Hold {
+  count: number /* int */;
+  library_id?: number /* int64 */; // whose disk has the problem
+  problem?: string; // that problem, as a sentence
+  site?: string; // or the site that wants a signed-in account
 }
 /**
  * Progress is live. It is not stored.
@@ -359,6 +393,7 @@ export interface Home {
   downloading: Item[];
   waiting: Item[]; // the next ones, in the order they run
   queued_count: number /* int */; // all that wait their turn, shown or not
+  holds: Hold[];
   arrived: Item[]; // newest first
 }
 /**

@@ -146,7 +146,7 @@ func (req Request) validate() error {
 		return errors.New("cannot name a video that has no ID")
 	case req.Media.PublishedAt.IsZero() && req.AddedAt.IsZero():
 		return errors.New("cannot name a video without a publication date or the date it was added")
-	case req.Library.Layout == model.LayoutShow && (req.Season <= 0 || req.Episode <= 0):
+	case req.Library.Layout == model.LayoutShow && (req.Season < 0 || req.Episode <= 0):
 		return errors.New("a video in a show needs its season and episode number")
 	case req.ShowFolder != "" && (finishSegment(clean(req.ShowFolder)) != req.ShowFolder || len(req.ShowFolder) > 255):
 		return fmt.Errorf("%q is not a safe folder name", req.ShowFolder)
