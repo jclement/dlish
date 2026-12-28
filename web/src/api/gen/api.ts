@@ -30,6 +30,10 @@ export interface Error {
    * Keep is set if a change was refused because it would delete videos nobody agreed to: what it comes to now.
    */
   keep?: KeepPreview;
+  /**
+   * Delete is set if a deletion was refused because it would not do what the person was shown: what it comes to now.
+   */
+  delete?: DeletePlan;
 }
 /**
  * Meta comes beside "data" in answers that have pages: {"data": [...], "meta": {...}}.
@@ -69,6 +73,23 @@ export interface Status {
   paused: boolean;
   ytdlp: YtdlpStatus;
   libraries: LibraryHealth[];
+  /**
+   * Deleting is set while videos are being deleted, and after that until someone has read what did not go.
+   */
+  deleting?: Deleting;
+}
+/**
+ * Deleting is how far deleting many videos is.
+ */
+export interface Deleting {
+  total: number /* int */;
+  waiting: number /* int */; // still to go
+  kept: number /* int */; // stayed after all, as their file was changed or moved meanwhile
+  stuck: number /* int */; // files that could not be deleted yet; dlish tries again by itself
+  /**
+   * Problem is a sentence if it cannot go on now, as when a disk is away.
+   */
+  problem?: string;
 }
 /**
  * YtdlpStatus describes the downloader dlish keeps up to date.
@@ -141,6 +162,10 @@ export interface Pick {
   newest?: number /* int */;
   since?: string; // a day, such as 2026-12-27
   entries?: number /* int */[]; // for "chosen": ListingEntry.Index
+  /**
+   * Again also takes those that were deleted or skipped before.
+   */
+  again?: boolean;
 }
 /**
  * PickCount is what a choice comes to, so that a button can say it.
@@ -409,6 +434,79 @@ export interface DoomedVideo {
   item_id: number /* int64 */;
   title: string;
   published_at?: string;
+}
+/**
+ * DeleteScope names what to delete. A show goes as a whole: its subscription, its waiting videos and its files.
+ */
+export interface DeleteScope {
+  item_ids?: number /* int64 */[];
+  subscription_ids?: number /* int64 */[];
+  /**
+   * Shows are shows on disk, with or without a subscription.
+   */
+  shows?: ShowPlace[];
+}
+/**
+ * DeletePlan is what deleting comes to. Every video that it touches is in exactly one of the three lists.
+ */
+export interface DeletePlan {
+  size_bytes: number /* int64 */; // what Goes frees
+  goes: PlannedVideo[];
+  /**
+   * Choose are videos that go only if the person ticks them, because someone else may want them.
+   */
+  choose: PlannedVideo[];
+  stays: PlannedVideo[];
+  /**
+   * LeftFiles stay although their video goes or may go: dlish did not write them, or they have changed since.
+   */
+  left_files: string[];
+  show_files: ShowFile[];
+  subscriptions: string[]; // the titles of those that end
+  /**
+   * IsUnsure is set if nobody noted whether dlish wrote some of the files that go, as for videos from before it did.
+   */
+  is_unsure: boolean;
+}
+/**
+ * PlannedVideo is one video of a DeletePlan.
+ */
+export interface PlannedVideo {
+  item_id: number /* int64 */;
+  title: string;
+  published_at?: string;
+  size_bytes: number /* int64 */;
+  is_waiting: boolean; // not downloaded yet: it leaves the queue
+  wanted_by: string[]; // the titles of other shows that want it
+  is_asked: boolean; // someone added it by its own link
+  /**
+   * Why is why it stays: "changed" (its file is not as dlish left it), "missing" (its file is not where dlish put
+   * it) or "filing" (it is being filed). Empty for one that goes.
+   */
+  why?: string;
+}
+/**
+ * ShowFile is a file of a show itself, such as its poster. It goes only once the show has no video left.
+ */
+export interface ShowFile {
+  path: string;
+  goes: boolean; // false if dlish did not write it, does not know who did, or it has changed since
+}
+/**
+ * DeleteRequest is a yes to a DeletePlan.
+ */
+export interface DeleteRequest {
+  scope: DeleteScope;
+  agreed: DeleteAgreement;
+}
+/**
+ * DeleteAgreement holds every video of the DeletePlan. If deleting would do anything else by now, nothing changes, and the
+ * answer is an error with a fresh plan.
+ */
+export interface DeleteAgreement {
+  goes: number /* int64 */[];
+  ticked: number /* int64 */[]; // of Choose
+  stays: number /* int64 */[]; // Stays, and those of Choose without a tick
 }
 /**
  * Item is a video dlish knows, with its unfinished job if there is one.
@@ -688,6 +786,10 @@ export interface WatchShow {
   poster?: string;
   episodes: WatchCard[]; // in order
   next_id: number /* int64 */; // what Play plays
+  /**
+   * SubscriptionID is a subscription that files here, or zero.
+   */
+  subscription_id?: number /* int64 */;
 }
 /**
  * Playback is everything the player needs. A failure to read the file is an error with a sentence.

@@ -1,0 +1,179 @@
+// Selecting and deleting as a person does it, against the mock world.
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import type { UserEvent } from "@testing-library/user-event";
+import { beforeEach, expect, it } from "vitest";
+import { openApp } from "./test-app";
+
+beforeEach(() => localStorage.clear());
+
+type User = UserEvent;
+const button = (name: string | RegExp) => screen.findByRole("button", { name });
+const press = async (user: User, name: string | RegExp) => user.click(await button(name));
+
+/** Presses the dangerous button once it has rested. */
+async function yes(user: User, name: RegExp) {
+  const sheet = await screen.findByRole("dialog");
+  const go = await within(sheet).findByRole("button", { name });
+  await waitFor(() => expect((go as HTMLButtonElement).disabled).toBe(false), { timeout: 2000 });
+  await user.click(go);
+}
+
+const titlesIn = (name: string) =>
+  within(screen.getByRole("region", { name }))
+    .getAllByRole("listitem")
+    .map((row) => row.firstChild?.textContent ?? "");
+
+it("deletes a show with its files after naming every video, and says how far it is", async () => {
+  const { user, world, router, requests } = openApp("/subscriptions?show=117");
+  expect(await button("Unsubscribe, keep the videos")).toBeDefined();
+  await press(user, "Delete the show and its files");
+  const sheet = await screen.findByRole("dialog", { name: "Delete Otter & Bean?" });
+  const safe = await within(sheet).findByRole("button", { name: "Keep everything" });
+  expect(document.activeElement).toBe(safe);
+  const go = within(sheet).getByRole("button", { name: /^Delete \d+ videos$/ });
+  expect((go as HTMLButtonElement).disabled).toBe(true); // for a moment
+  expect(within(sheet).getByText(/This cannot be undone/)).toBeDefined();
+  expect(within(sheet).getByText(/ends your subscription to Otter & Bean/)).toBeDefined();
+  const titles = titlesIn("Videos that go");
+  expect(go.textContent).toBe(`Delete ${titles.length} videos`);
+  await yes(user, /^Delete \d+ videos$/);
+  await waitFor(() => expect(router.state.location.search).toEqual({}));
+  expect(requests).toContain("POST /api/v1/deletions");
+  expect(await screen.findByText(/^Deleting \d+ videos$/)).toBeDefined();
+  for (let i = 0; i < titles.length; i++) act(() => world.tick());
+  await waitFor(() => expect(screen.queryByText(/^Deleting \d+ videos$/)).toBeNull());
+  await waitFor(() => expect(screen.queryByRole("link", { name: /Otter & Bean/ })).toBeNull());
+});
+
+it("deletes nothing when the person thinks again", async () => {
+  const { user, requests } = openApp("/subscriptions?show=117");
+  await press(user, "Delete the show and its files");
+  await press(user, "Keep everything");
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(requests.some((line) => line.includes("/deletions"))).toBe(false);
+});
+
+it("lets the person choose what someone else may want, and names what stays", async () => {
+  const { user, world } = openApp("/subscriptions?show=117");
+  const [first, second] = (await world
+    .handle(new Request("http://mock/api/v1/items?state=have&q=otter"))
+    .then((answer) => answer.json())
+    .then(({ data }) => data)) as { id: number; media: { title: string }; files: { path: string }[] }[];
+  if (!first || !second) throw new Error("the mock has too few videos");
+  world.pasted.add(first.id);
+  world.changed.add(second.files[0]?.path ?? "");
+  await press(user, "Delete the show and its files");
+  await screen.findByRole("region", { name: "Videos to choose" });
+  expect(titlesIn("Videos that stay")).toEqual([second.media.title]);
+  const tick = screen.getByRole("checkbox", { name: new RegExp(first.media.title) });
+  expect((tick as HTMLInputElement).checked).toBe(false);
+  const number = async () => {
+    const go = await button(/^(Delete \d+ videos?|Unsubscribe)$/);
+    return Number(go.textContent?.match(/\d+/)?.[0] ?? 0);
+  };
+  const before = await number();
+  await user.click(tick);
+  expect(await number()).toBe(before + 1);
+  await press(user, "Tick none");
+  expect(await number()).toBe(before);
+});
+
+it("shows the new list when something changed since the question, and asks again", async () => {
+  const { user, world } = openApp("/videos?state=have");
+  await press(user, "Select");
+  const [first] = await screen.findAllByRole("checkbox");
+  await user.click(first as HTMLElement);
+  await press(user, "Delete");
+  await button("Delete 1 video");
+  const items = await world.handle(new Request("http://mock/api/v1/items?state=have"));
+  const { data } = (await items.json()) as { data: { files: { path: string }[] }[] };
+  world.changed.add(data[0]?.files[0]?.path ?? "");
+  await yes(user, /^Delete 1 video$/);
+  expect(await screen.findByText(/^Something has changed since you were asked/)).toBeDefined();
+  expect(titlesIn("Videos that stay")).toHaveLength(1);
+  expect(screen.queryByRole("button", { name: "Delete 1 video" })).toBeNull();
+});
+
+it("selects a range with Shift and everything with one press, and Escape leaves", async () => {
+  const { user } = openApp("/videos?state=have");
+  await press(user, "Select");
+  const boxes = await screen.findAllByRole("checkbox");
+  await user.click(boxes[1] as HTMLElement);
+  fireEvent.click(boxes[4] as HTMLElement, { shiftKey: true });
+  expect(screen.getByText("4 selected")).toBeDefined();
+  await press(user, `All ${boxes.length}`);
+  expect(screen.getByText(`${boxes.length} selected`)).toBeDefined();
+  await press(user, "Delete");
+  await button("Keep everything");
+  await user.keyboard("{Escape}"); // is for the question alone
+  expect(screen.getByText(`${boxes.length} selected`)).toBeDefined();
+  await press(user, "Keep everything");
+  await press(user, "None");
+  expect(((await button("Delete")) as HTMLButtonElement).disabled).toBe(true);
+  await user.keyboard("{Escape}");
+  expect(screen.queryAllByRole("checkbox")).toEqual([]);
+  expect(document.activeElement).toBe(await button("Select"));
+});
+
+it("lets go of what a filter takes off the screen", async () => {
+  const { user } = openApp("/videos?state=have");
+  await press(user, "Select");
+  await press(user, /^All \d+$/);
+  await user.type(screen.getByRole("searchbox"), "soup");
+  expect(await screen.findByText("1 selected")).toBeDefined();
+});
+
+it("deletes shows and single videos together from Watch, and a whole season", async () => {
+  const { user, router } = openApp("/watch");
+  const everything = await screen.findByRole("region", { name: "Everything" });
+  await user.click(await within(everything).findByRole("button", { name: "Select" }));
+  await user.click(await screen.findByRole("checkbox", { name: "Otter & Bean" }));
+  await user.click(screen.getByRole("checkbox", { name: "Tuning a flea-market plane" }));
+  await press(user, "Delete");
+  expect(await screen.findByRole("dialog", { name: "Delete 1 show and 1 video?" })).toBeDefined();
+  await press(user, "Keep everything");
+  await user.keyboard("{Escape}");
+  await user.click(await within(everything).findByRole("link", { name: /Otter & Bean/ }));
+  await screen.findByRole("heading", { name: "Otter & Bean", level: 1 });
+  expect(await button("Unsubscribe, keep the videos")).toBeDefined();
+  await press(user, "Select");
+  await press(user, "All 2");
+  await press(user, "Delete");
+  await yes(user, /^Delete 2 videos$/);
+  expect(router.state.location.pathname).toBe("/watch/show");
+});
+
+it("reports what was kept until someone has read it", async () => {
+  const { world, user } = openApp("/settings");
+  await screen.findByRole("heading", { name: "Settings" });
+  world.reportDeletion({ total: 5, waiting: 0, kept: 1, stuck: 0 });
+  expect(await screen.findByText(/1 video stayed, because someone changed or moved its file/)).toBeDefined();
+  await press(user, "All right");
+  await waitFor(() => expect(screen.queryByText(/1 video stayed/)).toBeNull());
+});
+
+it("leaves deleted videos out of a show that is added again, unless ticked", async () => {
+  const { user, world } = openApp("/settings");
+  await screen.findByRole("heading", { name: "Settings" });
+  const post = (path: string, body: unknown, method = "POST") =>
+    world.handle(new Request(`http://mock/api/v1${path}`, { method, body: JSON.stringify(body) }));
+  const plan = (await (await post("/delete-preview", { subscription_ids: [117] })).json()).data;
+  const ids = (videos: { item_id: number }[]) => videos.map((video) => video.item_id);
+  await post("/deletions", {
+    scope: { subscription_ids: [117] },
+    agreed: { goes: ids(plan.goes), ticked: ids(plan.choose), stays: ids(plan.stays) },
+  });
+  for (let i = 0; i < 10; i++) act(() => world.tick());
+  await user.click(screen.getByRole("link", { name: "Home" }));
+  await user.type(
+    await screen.findByLabelText("Link to a video, playlist or channel"),
+    "https://www.youtube.com/@otter{Enter}",
+  );
+  await user.click(await screen.findByRole("radio", { name: /^Everything there is/ }));
+  expect(await screen.findByText(/you deleted or skipped before are left out/)).toBeDefined();
+  const count = async () =>
+    Number((await button(/^Subscribe and download \d+$/)).textContent?.match(/\d+/)?.[0]);
+  const before = await count();
+  await user.click(screen.getByRole("checkbox", { name: /^Also download the videos I deleted/ }));
+  await waitFor(async () => expect(await count()).toBeGreaterThan(before));
+});

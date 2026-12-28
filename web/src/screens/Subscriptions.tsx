@@ -11,13 +11,17 @@ import { siteName } from "../lib/link";
 import { useSiteRetry } from "../ui/jobs";
 import { toast, toastError } from "../ui/messages";
 import { LoadError, Loading, Tape, Thumb, useTitle } from "../ui/parts";
+import { Selectable, SelectButton, useSelection } from "../ui/selecting";
 import { VideoRow } from "../ui/video";
 import { QualityOptions } from "./addParts";
+import { DeleteSelected } from "./DeleteQuestion";
+import { EndShow } from "./EndShow";
 import { Keeping } from "./Keeping";
 import { KeepQuestion, unclearText } from "./KeepQuestion";
 
 export function Subscriptions({ show }: { show: number | undefined }) {
   const list = useSubscriptions();
+  const selection = useSelection(list.data ?? [], ({ id }) => id);
   useTitle("Subscriptions");
   if (list.isPending || list.isError || !list.data.length) {
     return (
@@ -40,11 +44,23 @@ export function Subscriptions({ show }: { show: number | undefined }) {
       {/* On a phone the open one takes the list's place, and this still names the page. */}
       <h1 className={`mb-4 md:col-span-2 ${show ? "sr-only md:not-sr-only md:mb-4" : ""}`}>Subscriptions</h1>
       <div className={show ? "hidden md:block" : ""}>
+        <p className="mb-3">
+          <SelectButton selection={selection} />
+        </p>
         <ul className="border-b border-line">
-          {list.data.map((subscription) => (
-            <Row key={subscription.id} subscription={subscription} isOpen={subscription.id === open} />
+          {list.data.map((one) => (
+            <li key={one.id} className="border-t border-line">
+              <Selectable selection={selection} one={one} name={one.title}>
+                <Row subscription={one} isOpen={one.id === open} />
+              </Selectable>
+            </li>
           ))}
         </ul>
+        <DeleteSelected
+          selection={selection}
+          scopeOf={(picked) => ({ subscription_ids: picked.map(({ id }) => id) })}
+          nameOf={(picked) => (picked.length === 1 ? (picked[0]?.title ?? "") : count(picked.length, "show"))}
+        />
         <p className="mt-4 text-mute">
           To add one, paste the link of a channel or playlist on <Link to="/">Home</Link>.
         </p>
@@ -85,24 +101,22 @@ function State({ subscription }: { subscription: Subscription }) {
 
 function Row({ subscription, isOpen }: { subscription: Subscription; isOpen: boolean }) {
   return (
-    <li className="border-t border-line">
-      <Link
-        to="/subscriptions"
-        search={{ show: subscription.id }}
-        resetScroll={false}
-        aria-current={isOpen ? "true" : undefined}
-        className={`grid grid-cols-[96px_1fr] items-center gap-3.5 py-3 no-underline hover:underline ${isOpen ? "md:bg-panel" : ""}`}
-      >
-        <Thumb src={subscription.latest[0]?.media.thumbnail} isGrey={subscription.paused} />
-        <span>
-          <span className="block font-[650]">{subscription.title}</span>
-          <span className="mt-1 flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[13px]">
-            <State subscription={subscription} />
-            <Tape id={subscription.library_id} plain />
-          </span>
+    <Link
+      to="/subscriptions"
+      search={{ show: subscription.id }}
+      resetScroll={false}
+      aria-current={isOpen ? "true" : undefined}
+      className={`grid grid-cols-[96px_1fr] items-center gap-3.5 py-3 no-underline hover:underline ${isOpen ? "md:bg-panel" : ""}`}
+    >
+      <Thumb src={subscription.latest[0]?.media.thumbnail} isGrey={subscription.paused} />
+      <span>
+        <span className="block font-[650]">{subscription.title}</span>
+        <span className="mt-1 flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[13px]">
+          <State subscription={subscription} />
+          <Tape id={subscription.library_id} plain />
         </span>
-      </Link>
-    </li>
+      </span>
+    </Link>
   );
 }
 
@@ -110,6 +124,7 @@ function Row({ subscription, isOpen }: { subscription: Subscription; isOpen: boo
 
 function Details({ id }: { id: number }) {
   const { data: subscription, error, isPending, refetch } = useSubscription(id);
+  const navigate = useNavigate();
   if (isPending) return <Loading />;
   if (error) return <LoadError error={error} retry={refetch} />;
   const { latest, item_count: items, waiting_count: waiting, checked_at: checked } = subscription;
@@ -163,6 +178,13 @@ function Details({ id }: { id: number }) {
       ) : (
         <p className="text-mute">Nothing yet. New videos appear here once they are published.</p>
       )}
+      <EndShow
+        title={subscription.title}
+        subscription={id}
+        scope={{ subscription_ids: [id] }}
+        ended={() => navigate({ to: "/subscriptions" })}
+        deleted={() => navigate({ to: "/subscriptions" })}
+      />
     </article>
   );
 }
@@ -274,23 +296,12 @@ function Settings({ subscription }: { subscription: Subscription }) {
 function Actions({ subscription }: { subscription: Subscription }) {
   const { id, title, paused, checking, watch } = subscription;
   const client = useQueryClient();
-  const navigate = useNavigate();
   const save = useSave(subscription);
   const check = useMutation({
     mutationFn: () => request<Subscription>("POST", `/subscriptions/${id}/check`),
     onSuccess: () => toast(`Checking ${title} for new videos.`),
     onError: toastError,
     onSettled: () => client.invalidateQueries({ queryKey: keys.subscriptions }),
-  });
-  const end = useMutation({
-    mutationFn: () => request("DELETE", `/subscriptions/${id}`),
-    onSuccess: async () => {
-      toast(`Unsubscribed from ${title}. Its videos stay.`);
-      await navigate({ to: "/subscriptions" });
-      client.removeQueries({ queryKey: keys.subscription(id) });
-      client.invalidateQueries({ queryKey: keys.subscriptions });
-    },
-    onError: toastError,
   });
   const resume = useRef<HTMLButtonElement>(null);
   // Going on can delete at once what became too much meanwhile. The server asks first.
@@ -343,9 +354,6 @@ function Actions({ subscription }: { subscription: Subscription }) {
         onClick={() => save.mutate({ paused: !paused })}
       >
         {paused ? "Resume" : "Pause"}
-      </button>
-      <button type="button" className="btn btn-text" disabled={end.isPending} onClick={() => end.mutate()}>
-        Unsubscribe (keeps the files)
       </button>
     </div>
   );

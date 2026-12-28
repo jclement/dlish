@@ -6,7 +6,9 @@ import { type ItemSearch, useItems, useLibraries } from "../api/queries";
 import { bytes, count } from "../lib/format";
 import { explainItem } from "../ui/jobs";
 import { Field, LoadError, Loading, useTitle } from "../ui/parts";
+import { Selectable, SelectButton, useSelection } from "../ui/selecting";
 import { percentOf, VideoRow } from "../ui/video";
+import { DeleteSelected } from "./DeleteQuestion";
 
 const STATES: [string, string][] = [
   ["", "Everything"],
@@ -42,6 +44,7 @@ export function Videos({ search }: { search: ItemSearch }) {
   });
 
   const { total = 0, page = 1, per_page: perPage = 1 } = found.data?.meta ?? {};
+  const selection = useSelection(found.data?.data.filter(canGo) ?? [], ({ id }) => id);
   const pages = Math.max(1, Math.ceil(total / perPage));
   return (
     <div className="wrap pt-7">
@@ -99,22 +102,36 @@ export function Videos({ search }: { search: ItemSearch }) {
       ) : (
         <>
           <h2 className="sr-only">Videos</h2>
-          <p role="status" className="border-t border-line py-3 text-mute">
-            {total ? count(total, "video") : "Nothing matches. Try fewer words, or show everything."}
-          </p>
+          <div className="flex items-center justify-between gap-4 border-t border-line py-3">
+            <p role="status" className="text-mute">
+              {total ? count(total, "video") : "Nothing matches. Try fewer words, or show everything."}
+            </p>
+            <SelectButton selection={selection} />
+          </div>
           <ul className="grid gap-x-7 gap-y-4 md:grid-cols-2">
             {found.data.data.map((item) => (
               <li key={item.id}>
-                <VideoRow
-                  item={item}
-                  isGrey={isProblem(item)}
-                  percent={item.job ? percentOf(item) : undefined}
+                <Selectable
+                  selection={selection}
+                  one={canGo(item) ? item : undefined}
+                  name={item.media.title}
                 >
-                  <StateLine item={item} />
-                </VideoRow>
+                  <VideoRow
+                    item={item}
+                    isGrey={isProblem(item)}
+                    percent={item.job ? percentOf(item) : undefined}
+                  >
+                    <StateLine item={item} />
+                  </VideoRow>
+                </Selectable>
               </li>
             ))}
           </ul>
+          <DeleteSelected
+            selection={selection}
+            scopeOf={(picked) => ({ item_ids: picked.map(({ id }) => id) })}
+            nameOf={(picked) => count(picked.length, "video")}
+          />
           {pages > 1 && (
             <nav aria-label="Pages" className="mt-6 flex items-center gap-4 border-t border-line pt-4">
               <button
@@ -143,6 +160,9 @@ export function Videos({ search }: { search: ItemSearch }) {
     </div>
   );
 }
+
+/** Whether there is anything to delete: files, a note of files that are gone, or a place in the queue. */
+const canGo = ({ state, job }: Item) => state === "have" || state === "missing" || Boolean(job);
 
 const isProblem = ({ state, job }: Item) =>
   job?.state === "needs_user" || state === "missing" || state === "deleted" || state === "ignored";

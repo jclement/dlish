@@ -51,6 +51,11 @@ export class Watching {
     this.marks.delete(item.id);
   }
 
+  /** Every video on disk of a show. */
+  ofShow({ library_id: library, key }: ShowPlace): Item[] {
+    return this.items().filter((item) => showKey(item) === key && item.library_id === library);
+  }
+
   private episodesOf(item: Item): Item[] {
     return this.items()
       .filter((other) => showKey(other) === showKey(item) && other.library_id === item.library_id)

@@ -1,14 +1,18 @@
 // One show: its artwork, what to play next, and every episode on disk.
-import { Link } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
 import type { WatchCard, WatchShow } from "../../api/gen/api";
 import { useShow, useWatchedMark } from "../../api/watch";
 import { count, published } from "../../lib/format";
 import { CardLink, CardPicture, episodeName } from "../../ui/cards";
 import { Icon, LoadError, Loading, Tape, useTitle } from "../../ui/parts";
+import { Selectable, SelectButton, useSelection } from "../../ui/selecting";
+import { DeleteSelected } from "../DeleteQuestion";
+import { EndShow } from "../EndShow";
 
 export function ShowPage({ library, showKey }: { library: number; showKey: string }) {
   const show = useShow(library, showKey);
+  const navigate = useNavigate();
   useTitle(show.data?.title ?? "Show");
   if (show.isPending)
     return (
@@ -26,6 +30,12 @@ export function ShowPage({ library, showKey }: { library: number; showKey: strin
     <div className="wrap">
       <Head show={show.data} />
       <Episodes show={show.data} />
+      <EndShow
+        title={show.data.title}
+        subscription={show.data.subscription_id}
+        scope={{ shows: [{ library_id: library, key: showKey }] }}
+        deleted={() => navigate({ to: "/watch" })}
+      />
     </div>
   );
 }
@@ -91,6 +101,7 @@ function Episodes({ show }: { show: WatchShow }) {
   const season = seasons.includes(chosen ?? -1) ? chosen : seasons[0];
   const episodes = show.episodes.filter((episode) => (episode.season ?? 0) === season);
   const mark = useWatchedMark();
+  const selection = useSelection(episodes, ({ item_id: id }) => id);
   const isAllWatched = episodes.every((episode) => episode.watched);
   return (
     <section aria-labelledby="episodes">
@@ -122,19 +133,29 @@ function Episodes({ show }: { show: WatchShow }) {
         >
           {isAllWatched ? "Mark all as not watched" : "Mark all as watched"}
         </button>
+        <SelectButton selection={selection} />
       </div>
       <ul>
         {episodes.map((episode) => (
-          <Episode key={episode.item_id} episode={episode} />
+          <li key={episode.item_id} className="border-t border-line">
+            <Selectable selection={selection} one={episode} name={episode.title}>
+              <Episode episode={episode} />
+            </Selectable>
+          </li>
         ))}
       </ul>
+      <DeleteSelected
+        selection={selection}
+        scopeOf={(picked) => ({ item_ids: picked.map(({ item_id: id }) => id) })}
+        nameOf={(picked) => count(picked.length, "video")}
+      />
     </section>
   );
 }
 
 function Episode({ episode }: { episode: WatchCard }) {
   return (
-    <li className="card grid grid-cols-[1fr_44px] items-center gap-2 border-t border-line py-3 [contain-intrinsic-size:auto_106px]">
+    <div className="card grid grid-cols-[1fr_44px] items-center gap-2 py-3 [contain-intrinsic-size:auto_106px]">
       <CardLink
         card={episode}
         className="grid grid-cols-[132px_1fr] items-center gap-3 md:grid-cols-[176px_1fr] md:gap-5"
@@ -148,7 +169,7 @@ function Episode({ episode }: { episode: WatchCard }) {
         </div>
       </CardLink>
       <WatchedButton card={episode} />
-    </li>
+    </div>
   );
 }
 

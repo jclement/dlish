@@ -1,12 +1,14 @@
 // What has arrived, to choose from: what was begun, what is new, and everything.
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useRef } from "react";
-import type { WatchCard } from "../../api/gen/api";
+import type { DeleteScope, WatchCard } from "../../api/gen/api";
 import { useLibraries } from "../../api/queries";
 import { type CardSearch, useWatchCards, useWatchFront } from "../../api/watch";
 import { count } from "../../lib/format";
-import { Card, CardLink, CardPicture } from "../../ui/cards";
+import { Card, CardLink, CardPicture, isShow } from "../../ui/cards";
 import { Field, LoadError, Loading, Tick, useTitle } from "../../ui/parts";
+import { Selectable, SelectButton, useSelection } from "../../ui/selecting";
+import { DeleteSelected } from "../DeleteQuestion";
 import { Results, SearchBox } from "./Search";
 
 export const SORTS: [string, string][] = [
@@ -99,10 +101,29 @@ function Strip({ title, cards }: { title: string; cards: WatchCard[] }) {
   );
 }
 
+const cardKey = (card: WatchCard) =>
+  isShow(card) ? `${card.library_id} ${card.show_key}` : String(card.item_id);
+
+const scopeOf = (cards: WatchCard[]): DeleteScope => ({
+  item_ids: cards.filter((card) => !isShow(card)).map((card) => card.item_id),
+  shows: cards.filter(isShow).map((card) => ({ library_id: card.library_id, key: card.show_key ?? "" })),
+});
+
+/** "2 shows and 1 video", or the title of a single show. */
+function nameOf(cards: WatchCard[]): string {
+  const shows = cards.filter(isShow);
+  if (shows.length === 1 && cards.length === 1) return shows[0]?.title ?? "";
+  const videos = cards.length - shows.length;
+  return [shows.length && count(shows.length, "show"), videos && count(videos, "video")]
+    .filter(Boolean)
+    .join(" and ");
+}
+
 function Everything({ search }: { search: CardSearch }) {
   const found = useWatchCards(search);
   const cards = found.data?.pages.flatMap((page) => page.data) ?? [];
   const total = found.data?.pages[0]?.meta.total ?? 0;
+  const selection = useSelection(cards, cardKey);
   return (
     <section aria-labelledby="everything">
       <div className="mb-4 flex flex-wrap items-end gap-x-5 gap-y-3 border-t-2 border-ink pt-4">
@@ -113,6 +134,7 @@ function Everything({ search }: { search: CardSearch }) {
           </p>
         </div>
         <Filters search={search} />
+        <SelectButton selection={selection} />
       </div>
       {found.isPending ? (
         <Loading />
@@ -126,12 +148,15 @@ function Everything({ search }: { search: CardSearch }) {
         <ul className="grid grid-cols-2 gap-x-3 gap-y-5 md:grid-cols-3 md:gap-x-5 md:gap-y-7 lg:grid-cols-4">
           {cards.map((card) => (
             <li key={card.item_id}>
-              <Card card={card} sizes={GRID_SIZES} />
+              <Selectable selection={selection} one={card} name={card.title}>
+                <Card card={card} sizes={GRID_SIZES} />
+              </Selectable>
             </li>
           ))}
         </ul>
       )}
       {found.hasNextPage && <More isLoading={found.isFetchingNextPage} load={found.fetchNextPage} />}
+      <DeleteSelected selection={selection} scopeOf={scopeOf} nameOf={nameOf} />
     </section>
   );
 }

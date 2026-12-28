@@ -32,6 +32,9 @@ func covered(t *testing.T, s *Store, scope Scope) (got []string) {
 	must(t, err)
 	for _, video := range doom.Videos {
 		name := video.Title[len("Video "):]
+		if video.NeedsChoice() != (len(video.WantedBy) > 0 || video.IsAsked) {
+			t.Errorf("%s: needs a choice: %v", video.Title, video.NeedsChoice())
+		}
 		if len(video.WantedBy) > 0 {
 			name += "?" + video.WantedBy[0]
 		}
@@ -154,6 +157,11 @@ func TestBeginDeletionLeavesFilingAlone(t *testing.T) {
 	if len(doom.Videos) != 2 || !doom.Videos[0].IsFiling || doom.Videos[1].IsFiling {
 		t.Errorf("covers %+v", doom.Videos)
 	}
+	_, err = s.BeginDeletion(t.Context(), Scope{Shows: []int64{show.ID}}, agreeToAll)
+	wantErr(t, err, ErrFiling)
+	// Some of its files may be in the library already, so one that stopped half way stays as well.
+	_, err = s.db.ExecContext(t.Context(), "UPDATE job SET state = 'needs_user', lease_token = NULL, lease_until = NULL WHERE id = ?", job.ID)
+	must(t, err)
 	_, err = s.BeginDeletion(t.Context(), Scope{Shows: []int64{show.ID}}, agreeToAll)
 	wantErr(t, err, ErrFiling)
 	if now, err := s.GetShow(t.Context(), show.ID); err != nil || !now.Subscribed {

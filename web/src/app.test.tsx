@@ -383,7 +383,7 @@ describe("subscriptions", () => {
     await waitFor(() => expect(screen.queryByText("The last check failed.")).toBeNull());
     await user.click(screen.getByRole("button", { name: "Pause" }));
     expect(await screen.findByRole("button", { name: "Resume" })).toBeDefined();
-    await user.click(screen.getByRole("button", { name: "Unsubscribe (keeps the files)" }));
+    await user.click(screen.getByRole("button", { name: "Unsubscribe, keep the videos" }));
     await waitFor(() => expect(screen.queryByRole("link", { name: /Kettle Physics/ })).toBeNull());
     expect(screen.getByRole("link", { name: /Otter & Bean/ })).toBeDefined();
   });
