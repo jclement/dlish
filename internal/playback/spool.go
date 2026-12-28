@@ -3,7 +3,6 @@ package playback
 
 import (
 	"context"
-	"errors"
 	"io"
 	"os"
 	"sync"
@@ -16,7 +15,8 @@ type spool struct {
 
 	mu      sync.Mutex
 	written int64
-	err     error         // io.EOF once all is written
+	isDone  bool          // nothing more will be written
+	err     error         // why, if that was not all
 	changed chan struct{} // closed when more is written, or nothing more will be
 }
 
@@ -34,23 +34,18 @@ func newSpool(dir string) (*spool, error) {
 
 func (s *spool) Write(content []byte) (int, error) {
 	n, err := s.file.Write(content)
-	s.announce(int64(n), nil)
+	s.announce(int64(n), false, nil)
 	return n, err
 }
 
 // finish says that no more comes, because of err or because that was all.
-func (s *spool) finish(err error) {
-	if err == nil {
-		err = io.EOF
-	}
-	s.announce(0, err)
-}
+func (s *spool) finish(err error) { s.announce(0, true, err) }
 
-func (s *spool) announce(more int64, err error) {
+func (s *spool) announce(more int64, isDone bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.written += more
-	s.err = err
+	s.isDone, s.err = isDone, err
 	close(s.changed)
 	s.changed = make(chan struct{})
 }
@@ -59,7 +54,7 @@ func (s *spool) announce(more int64, err error) {
 func (s *spool) copyTo(ctx context.Context, to io.Writer) error {
 	for sent := int64(0); ; {
 		s.mu.Lock()
-		written, err, changed := s.written, s.err, s.changed
+		written, isDone, err, changed := s.written, s.isDone, s.err, s.changed
 		s.mu.Unlock()
 		if sent < written {
 			n, err := io.Copy(to, io.NewSectionReader(s.file, sent, written-sent))
@@ -69,10 +64,7 @@ func (s *spool) copyTo(ctx context.Context, to io.Writer) error {
 			sent += n
 			continue
 		}
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if err != nil {
+		if isDone {
 			return err
 		}
 		select {

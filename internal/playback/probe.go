@@ -34,6 +34,8 @@ type Video struct {
 	Width, Height int
 	Rate          float64 // pictures a second
 	IsReordered   bool    // it has B-frames, so pictures are stored in another order than shown
+	// Duration is how long there are pictures, which may be less than the file goes on. Zero if it does not say.
+	Duration time.Duration
 }
 
 // Audio is a file's sound.
@@ -89,6 +91,8 @@ type probed struct {
 		Width       int
 		Height      int
 		FrameRate   string `json:"avg_frame_rate"`
+		Duration    string
+		Tags        struct{ Duration string } // where Matroska has it, as 01:02:03.456
 		Disposition struct {
 			AttachedPicture int `json:"attached_pic"`
 		}
@@ -118,7 +122,7 @@ func (t Tools) Probe(ctx context.Context, file *os.File) (Info, error) {
 	}
 	info := found.info()
 	if info.Video == nil && info.Audio == nil {
-		return Info{}, fmt.Errorf("%w: it holds neither picture nor sound", ErrUnplayable)
+		return Info{}, fmt.Errorf("%w: %w: it holds neither picture nor sound", ErrUnplayable, ErrDamaged)
 	}
 	if info.Video != nil && info.container == "video/x-matroska" && fitsMP4[info.Video.Codec] &&
 		(info.Audio == nil || fitsMP4[info.Audio.Codec]) {
@@ -135,13 +139,25 @@ func (t Tools) Probe(ctx context.Context, file *os.File) (Info, error) {
 	return info, nil
 }
 
+// clockTime reads hours, minutes and seconds. It is zero for anything else.
+func clockTime(text string) time.Duration {
+	hours, rest, _ := strings.Cut(text, ":")
+	minutes, rest, _ := strings.Cut(rest, ":")
+	h, err1 := strconv.Atoi(hours)
+	m, err2 := strconv.Atoi(minutes)
+	if err1 != nil || err2 != nil || h < 0 || h > 1000 || m < 0 || m > 59 {
+		return 0
+	}
+	return time.Duration(h)*time.Hour + time.Duration(m)*time.Minute + seconds(rest)
+}
+
 func (p probed) info() Info {
 	info := Info{Duration: seconds(p.Format.Duration)}
 	for _, stream := range p.Streams {
 		switch {
 		case stream.Type == "video" && info.Video == nil && stream.Disposition.AttachedPicture == 0:
 			info.Video = &Video{Codec: stream.Codec, Width: stream.Width, Height: stream.Height, Rate: rate(stream.FrameRate),
-				IsReordered: stream.Reordered > 0,
+				IsReordered: stream.Reordered > 0, Duration: cmp.Or(seconds(stream.Duration), clockTime(stream.Tags.Duration)),
 				Tag: videoTag(stream.Codec, stream.Profile, stream.Level, depth(stream.PixelFormat),
 					float64(stream.Width*stream.Height), rate(stream.FrameRate))}
 		case stream.Type == "audio" && info.Audio == nil:

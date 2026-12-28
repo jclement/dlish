@@ -6,9 +6,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -186,6 +188,48 @@ func TestSlowViewersHoldNobodyUp(t *testing.T) {
 	}
 }
 
+// Past that many slow viewers, a piece is sent without a file to wait in.
+func TestSpoolsAreLimited(t *testing.T) {
+	t.Parallel()
+	tools := realTools(t)
+	source := openSource(t, tools, makeVideo(t, tools, "a.mkv", "10", h264...))
+	remuxer := NewRemuxer(tools, t.TempDir())
+	for range cap(remuxer.spools) {
+		remuxer.spools <- struct{}{}
+	}
+	var place int
+	if err := remuxer.Piece(t.Context(), source, 0, writerFunc(func(content []byte) (int, error) {
+		place = len(remuxer.places) // held while sending, as nothing keeps the rest
+		return len(content), nil
+	})); err != nil || place != 1 {
+		t.Errorf("a piece without a spool: %v, holding %d places", err, place)
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(content []byte) (int, error) { return f(content) }
+
+// A piece that ffmpeg did not make must not pass for an empty one, or the page never tries another way.
+func TestNothingMadeIsAnError(t *testing.T) {
+	t.Parallel()
+	tools := realTools(t)
+	source := openSource(t, tools, makeVideo(t, tools, "a.mkv", "10", h264...))
+	for name, script := range map[string]string{"failed": "echo broken >&2; exit 1", "killed": "kill -9 $$", "silent": "exit 0"} {
+		t.Run(name, func(t *testing.T) {
+			broken := tools
+			broken.FFmpeg = filepath.Join(t.TempDir(), "ffmpeg")
+			if err := os.WriteFile(broken.FFmpeg, []byte("#!/bin/sh\n"+script+"\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			var sent bytes.Buffer
+			if err := NewRemuxer(broken, t.TempDir()).Piece(t.Context(), source, 0, &sent); err == nil || sent.Len() > 0 {
+				t.Errorf("sent %d bytes and said %v", sent.Len(), err)
+			}
+		})
+	}
+}
+
 func newTestConverter(t *testing.T, tools Tools) *Converter {
 	t.Helper()
 	converter, err := NewConverter(tools, filepath.Join(t.TempDir(), "play"))
@@ -254,6 +298,54 @@ func TestConvertMusicToItsEnd(t *testing.T) {
 			for n := range strings.Count(source.Info.ConvertPlaylist(0), "#EXTINF") {
 				if converter.pieces[pieceID{source.Key, n}] == nil {
 					t.Errorf("piece %d of %v never came", n, source.Info.Duration)
+				}
+			}
+		})
+	}
+}
+
+// The last picture stands still for as long as the sound goes on, in every piece to the end.
+func TestConvertSoundLongerThanPicture(t *testing.T) {
+	t.Parallel()
+	tools := realTools(t)
+	for _, seconds := range []string{"13", "18", "30"} {
+		t.Run(seconds, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "a.mkv")
+			if said, err := exec.Command(tools.FFmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=25:duration=12",
+				"-f", "lavfi", "-i", "sine=duration="+seconds, "-c:v", "libx264", "-c:a", "aac",
+				"-max_interleave_delta", "0", path).CombinedOutput(); err != nil { // else sound comes far before its picture, and seeking misses it
+				t.Fatalf("making a video: %v: %s", err, said)
+			}
+			source := openSource(t, tools, path)
+			count := strings.Count(source.Info.ConvertPlaylist(0), "#EXTINF")
+			for from := range count { // as after a seek
+				converter := newTestConverter(t, tools)
+				file, err := converter.Header(t.Context(), source, first, from)
+				header := readAll(t, file, err)
+				for n := from; n < count; n++ {
+					file, err := converter.Piece(t.Context(), source, first, n)
+					if err != nil {
+						t.Errorf("from piece %d, piece %d of %d: %v", from, n, count, err)
+						break
+					}
+					piece := filepath.Join(t.TempDir(), "piece.mp4")
+					if err := os.WriteFile(piece, append(slices.Clone(header), readAll(t, file, nil)...), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					length := pieceLength
+					if n == count-1 {
+						length = source.Info.Duration - time.Duration(n)*pieceLength
+					}
+					for kind, rate := range map[string]float64{"v": 25, "a": 44100. / 1024} {
+						said, err := exec.Command(tools.FFprobe, "-v", "error", "-select_streams", kind, "-show_entries", "packet=pts_time", "-of", "csv=p=0", piece).Output()
+						if err != nil {
+							t.Fatal(err)
+						}
+						if got, want := float64(len(strings.Fields(string(said)))), rate*length.Seconds(); math.Abs(got-want) > 12 {
+							t.Errorf("from piece %d, piece %d: %v packets of %s, want about %.0f", from, n, got, kind, want)
+						}
+					}
 				}
 			}
 		})
