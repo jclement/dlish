@@ -3,11 +3,14 @@ package queue
 import (
 	"cmp"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jclement/dlish/internal/filing"
 	"github.com/jclement/dlish/internal/model"
 	"github.com/jclement/dlish/internal/store"
 )
@@ -54,7 +57,16 @@ func TestLimitGoesByAge(t *testing.T) {
 						t.Parallel()
 						w := newWorld(t)
 						w.noFeed()
-						w.checkLimits(w.episodeList(from.host, from.channel, isRising, spacing[dates], isDated), block)
+						show, _ := w.addShow(w.episodeList(from.host, from.channel, isRising, spacing[dates], isDated), Pick{What: PickAll}, true)
+						// Real downloads take most of the time, and a few show that they note the dates like this.
+						if isRising && dates == "two a day" && !isDated {
+							w.start()
+							w.untilHave(show, allEpisodes()...)
+							w.must(w.stop())
+						} else {
+							w.arrive(spacing[dates])
+						}
+						w.checkLimits(show, block)
 					})
 				}
 			}
@@ -89,17 +101,47 @@ func (w *world) episodeList(host string, isChannel, isRising bool, dates func(in
 	return w.fake.List(host, "list", entries, extra)
 }
 
-// checkLimits tries every limit on a list of episodes whose age is known only in blocks of so many.
-func (w *world) checkLimits(link string, block int) {
-	w.t.Helper()
-	show, _ := w.addShow(link, Pick{What: PickAll}, true)
-	w.start()
-	var all []string
+// allEpisodes names them from the oldest.
+func allEpisodes() (names []string) {
 	for n := range episodes {
-		all = append(all, fmt.Sprintf("ep%d", n+1))
+		names = append(names, fmt.Sprintf("ep%d", n+1))
 	}
-	w.untilHave(show, all...)
-	w.must(w.stop())
+	return names
+}
+
+// arrive notes every episode as downloaded, as its page would date it, with a file on the disk.
+func (w *world) arrive(dates func(int) map[string]any) {
+	w.t.Helper()
+	ctx := w.t.Context()
+	for range episodes {
+		job, err := w.store.ClaimJob(ctx, time.Minute, "", store.Skip{})
+		w.must(err)
+		item, err := w.store.GetItem(ctx, job.ItemID)
+		w.must(err)
+		var n int
+		_, err = fmt.Sscanf(item.Media.ID, "ep%d", &n)
+		w.must(err)
+		item.Media.PublishedAt = time.Time{}
+		if day, isDay := dates(n)["upload_date"].(string); isDay {
+			item.Media.PublishedAt, err = time.Parse("20060102", day)
+			w.must(err)
+		} else if at, isExact := dates(n)["timestamp"].(int64); isExact {
+			item.Media.PublishedAt = time.Unix(at, 0)
+		}
+		w.must(w.store.UpdateItemMedia(ctx, item.ID, item.Media))
+		path := filepath.Join(w.library.Path, item.Media.ID+".mkv")
+		w.must(os.WriteFile(path, []byte(item.Media.ID), 0o644))
+		info, err := os.Stat(path)
+		w.must(err)
+		w.must(w.store.CompleteJob(ctx, job, w.library.ID, []store.File{{LibraryID: w.library.ID, Path: filepath.Base(path),
+			Kind: string(filing.FileMedia), Size: info.Size(), ModifiedAt: info.ModTime()}}))
+	}
+}
+
+// checkLimits tries every limit on a show whose episodes' age is known only in blocks of so many.
+func (w *world) checkLimits(show store.Show, block int) {
+	w.t.Helper()
+	all := allEpisodes()
 	wanted := func(keep int) []string { return all[:(episodes-keep)/block*block] } // the oldest
 	for keep := 1; keep <= episodes; keep++ {
 		show = w.show(show.ID)
@@ -126,5 +168,8 @@ func (w *world) checkLimits(link string, block int) {
 	w.queue.tidy(w.t.Context(), true)
 	if got := w.ids(show, model.ItemDeleted); !slices.Equal(got, wanted(keep)) {
 		w.t.Errorf("deleted %v, want %v", got, wanted(keep))
+	}
+	if left := w.tree(); slices.ContainsFunc(wanted(keep), func(name string) bool { return strings.Contains(strings.Join(left, " "), name) }) {
+		w.t.Errorf("on disk: %q", left)
 	}
 }
