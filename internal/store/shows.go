@@ -610,10 +610,11 @@ func seenEntries(ctx context.Context, q querier, showID int64) (map[string]bool,
 
 // Check is the result of looking for new videos. One can fail and still have found some.
 type Check struct {
-	Entries []Entry  // those not seen before
-	Order   []string // of all that was listed; see placeEntries
-	Listed  bool     // it read a listing, not only a feed
-	Problem string   // why it failed; empty if it worked
+	Entries   []Entry  // those not seen before
+	Order     []string // of all that was listed; see placeEntries
+	Listed    bool     // it read a listing, not only a feed
+	Problem   string   // why it failed; empty if it worked
+	NeedsUser bool     // notify on the first failure
 	// Poster and Fanart are a channel's pictures now, if the listing named any.
 	Poster, Fanart string
 	Next           time.Time
@@ -652,7 +653,8 @@ func (s *Store) RecordCheck(ctx context.Context, showID int64, check Check, rout
 			return err
 		}
 		if check.Problem != "" {
-			return execOne(ctx, tx, "UPDATE show SET problem = ?, next_check_at = ? WHERE id = ?", check.Problem, millis(check.Next), showID)
+			return execOne(ctx, tx, `UPDATE show SET check_alert = (problem<>'' OR ?), problem = ?, next_check_at = ? WHERE id = ?`,
+				check.NeedsUser, check.Problem, millis(check.Next), showID)
 		}
 		now := s.now().UnixMilli()
 		return execOne(ctx, tx, `UPDATE show SET problem = '', next_check_at = ?, checked_at = ?, listed_at = CASE WHEN ? THEN ? ELSE listed_at END,

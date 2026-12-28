@@ -42,7 +42,9 @@ func TestWebhookBatch(t *testing.T) {
 	for i := range 80 {
 		fail(fmt.Sprint(i))
 	}
-	early, err := s.NextNotice(ctx, h, time.Now().Add(-time.Minute))
+	var first int64
+	must(t, s.db.QueryRow("SELECT min(created) FROM notice").Scan(&first))
+	early, err := s.NextNotice(ctx, h, time.Unix(first+29, 0))
 	must(t, err)
 	if early.Count != 0 {
 		t.Fatal("sent before gathering", early)
@@ -74,8 +76,16 @@ func TestWebhookBatch(t *testing.T) {
 	next(0)
 	h, err = s.Webhook(ctx)
 	must(t, err)
-	if h.Failure == "" {
-		t.Fatal("lost the last failure")
+	if !strings.Contains(h.Failure, "hour") {
+		t.Error("missing hourly retry warning", h.Failure)
+	}
+	for range 2 {
+		now = now.Add(time.Hour - time.Second)
+		next(0)
+		now = now.Add(time.Second)
+		last = next(1)
+		must(t, s.FinishNotice(ctx, h, last, "HTTP 503", now))
+		restart()
 	}
 }
 
@@ -104,7 +114,10 @@ func TestWebhookTransitions(t *testing.T) {
 		must(t, s.NoticeDisks(ctx, h, ids))
 	}
 	problem := func(text string) {
-		change(t, s, "UPDATE show SET problem=? WHERE id=?", text, show.ID)
+		for range 2 {
+			_, err := s.RecordCheck(ctx, show.ID, Check{Problem: text}, func(Show) Route { return Route{LibraryID: 2} })
+			must(t, err)
+		}
 		must(t, s.SetSetting(ctx, "ytdlp_problem", text))
 	}
 	change(t, s, "INSERT INTO refile(item_id,title,plan) VALUES(1,'Film',x'00')")
@@ -168,11 +181,18 @@ func TestWebhookUpgrade(t *testing.T) {
 		[2]string{"0004_search.sql", step4}, [2]string{"0005_keeping.sql"}, [2]string{"0006_deleting.sql", step6},
 		[2]string{"0007_subtitles.sql"}, [2]string{"0008_refile.sql", `
 			UPDATE job SET state='needs_user' WHERE id=1;
+			INSERT INTO job(item_id,kind,state,priority,site,attempt,run_after,error_class,error_text,error_detail,ytdlp_version,created_at,updated_at)
+				VALUES(4,'download','needs_user',-1,'example.test',0,0,'members_only','','','',1,1);
 			UPDATE show SET problem='offline';
 			INSERT INTO setting VALUES('ytdlp_problem','failed');
 			INSERT INTO refile(item_id,title,plan,retry_at) VALUES(1,'Film',x'00',1);
 			PRAGMA user_version=8;`})
 	ctx := t.Context()
+	var seeded int
+	must(t, s.db.QueryRow("SELECT count(*) FROM notified_job").Scan(&seeded))
+	if seeded != 1 {
+		t.Fatal("expected only the actionable job", seeded)
+	}
 	must(t, s.SaveWebhook(ctx, Webhook{Address: "https://example.test", Format: "json", Problems: true, Videos: true}))
 	change(t, s, "UPDATE job SET state='queued' WHERE id=1; UPDATE job SET state='needs_user' WHERE id=1; UPDATE show SET problem='still offline'")
 	must(t, s.SetSetting(ctx, "ytdlp_problem", "still failed"))
@@ -220,7 +240,7 @@ func TestWebhookTrickle(t *testing.T) {
 		if sec != 30+900*messages {
 			t.Errorf("send %d at %ds", messages+1, sec)
 		}
-		if n.Count > 5 && (!strings.Contains(n.Message, fmt.Sprintf("clip-%02d", total+4)) || strings.Contains(n.Message, fmt.Sprintf("clip-%02d", total+5))) {
+		if n.Count > 5 && (!strings.Contains(strings.Join(n.Messages, " "), fmt.Sprintf("clip-%02d", total+4)) || strings.Contains(strings.Join(n.Messages, " "), fmt.Sprintf("clip-%02d", total+5))) {
 			t.Fatal(n)
 		}
 		messages++
@@ -244,7 +264,8 @@ func TestWebhookSolved(t *testing.T) {
 		must(t, s.FailJob(ctx, claim(t, s), Failure{Text: "Failed."}))
 		change(t, s, "UPDATE job SET state=? WHERE id=?", state, job.ID)
 	}
-	change(t, s, "UPDATE show SET problem='offline' WHERE id=?", show.ID)
+	_, err = s.RecordCheck(ctx, show.ID, Check{Problem: "offline", NeedsUser: true}, func(Show) Route { return Route{LibraryID: 2} })
+	must(t, err)
 	change(t, s, "UPDATE show SET problem='' WHERE id=?", show.ID)
 	change(t, s, "INSERT INTO refile(item_id,title,plan) VALUES(1,'Film',x'00')")
 	must(t, s.DeferMove(ctx, 1, "paused"))
@@ -301,4 +322,73 @@ func TestWebhookSeparateWaits(t *testing.T) {
 	add("video")
 	send("video", 1)
 	send("", 0)
+}
+
+func TestWebhookNoted(t *testing.T) {
+	s, _ := openTest(t)
+	ctx := t.Context()
+	must(t, s.SaveWebhook(ctx, Webhook{Address: "https://example.test", Problems: true}))
+	addShow(t, s, films, true, listed("members", "pasted", "login", "subtitles", "other"))
+	change(t, s, "UPDATE job SET priority=-1")
+	change(t, s, "UPDATE job SET priority=0 WHERE item_id=(SELECT id FROM item WHERE video_id='pasted')")
+	change(t, s, "UPDATE job SET kind='subtitles' WHERE item_id=(SELECT id FROM item WHERE video_id='subtitles')")
+	change(t, s, "UPDATE item SET show_id=NULL WHERE video_id='other'")
+	change(t, s, "UPDATE job SET state='needs_user',error_class=CASE WHEN item_id=(SELECT id FROM item WHERE video_id='login') THEN 'needs_login' ELSE 'members_only' END")
+	var noted, wrong, notices int
+	must(t, s.db.QueryRow(`SELECT count(*) FILTER(WHERE `+isNoted+`),
+ count(*) FILTER(WHERE (`+isNoted+`)=(id IN (SELECT id FROM notified_job))),
+ (SELECT count(*) FROM notice) FROM job`).Scan(&noted, &wrong, &notices))
+	if noted != 1 || wrong != 0 || notices != 4 {
+		t.Fatal(noted, wrong, notices)
+	}
+}
+
+func TestWebhookClock(t *testing.T) {
+	s, _ := openTest(t)
+	h, err := s.Webhook(t.Context())
+	must(t, err)
+	now := time.Now()
+	future := now.AddDate(5, 0, 0).Unix()
+	for _, field := range []string{"sent", "created", "retry"} {
+		change(t, s, "DELETE FROM notice; DELETE FROM notice_sent")
+		change(t, s, "INSERT INTO notice(event,message,created) VALUES('problem','a',?)", now.Unix()-60)
+		if field == "sent" {
+			change(t, s, "INSERT INTO notice_sent VALUES('problem',?)", future)
+		} else {
+			change(t, s, "UPDATE notice SET "+field+"=?", future)
+		}
+		n, err := s.NextNotice(t.Context(), h, now)
+		must(t, err)
+		if n.Count != 1 || n.Created > now.Unix() {
+			t.Error(field, n)
+		}
+	}
+}
+
+func TestWebhookVideoFailure(t *testing.T) {
+	s, _ := openTest(t)
+	ctx := t.Context()
+	h, err := s.Webhook(ctx)
+	must(t, err)
+	now := time.Now().Add(time.Hour)
+	change(t, s, "INSERT INTO notice(event,message,attempts) VALUES('video','one',3)")
+	n, err := s.NextNotice(ctx, h, now)
+	must(t, err)
+	must(t, s.FinishNotice(ctx, h, n, "HTTP 503", now))
+	n, err = s.NextNotice(ctx, h, now.Add(2*time.Hour))
+	must(t, err)
+	h, err = s.Webhook(ctx)
+	must(t, err)
+	if n.Count != 0 || !strings.Contains(h.Failure, "Gave up") {
+		t.Fatal(n, h.Failure)
+	}
+	change(t, s, "INSERT INTO notice(event,message) VALUES('video','two')")
+	n, err = s.NextNotice(ctx, h, now)
+	must(t, err)
+	must(t, s.FinishNotice(ctx, h, n, "", now))
+	h, err = s.Webhook(ctx)
+	must(t, err)
+	if h.Failure != "" {
+		t.Fatal(h.Failure)
+	}
 }

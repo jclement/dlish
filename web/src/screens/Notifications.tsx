@@ -25,7 +25,10 @@ function Webhook({ saved }: { saved: Saved }) {
   const [videos, setVideos] = useState(saved.videos);
   const changed =
     address !== "" || format !== saved.format || problems !== saved.problems || videos !== saved.videos;
-  const test = useMutation({ mutationFn: () => request<string>("POST", "/notifications/test") });
+  const test = useMutation({
+    mutationFn: () => request<string>("POST", "/notifications/test"),
+    onSuccess: () => client.invalidateQueries({ queryKey: key }),
+  });
   const save = useMutation({
     mutationFn: (remove: boolean) =>
       remove

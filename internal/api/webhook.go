@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf16"
 
 	"github.com/jclement/dlish/internal/store"
@@ -75,7 +76,10 @@ func (s *Server) testNotification(_ http.ResponseWriter, r *http.Request) (any, 
 	if h.Address == "" {
 		return nil, invalid("Save a webhook address first.")
 	}
-	_, result := deliver(r.Context(), h, store.Notice{Event: "test", Message: "This is a test from dlish.", Created: time.Now().Unix()})
+	ok, result := deliver(r.Context(), h, store.Notice{Event: "test", Messages: []string{"This is a test from dlish."}, Created: time.Now().Unix()})
+	if ok && h.Failure != "" {
+		return result, s.Store.ClearWebhookFailure(r.Context(), h)
+	}
 	return result, nil
 }
 
@@ -139,7 +143,17 @@ type notification struct {
 }
 
 func deliver(ctx context.Context, h store.Webhook, n store.Notice) (bool, string) {
-	msg := notification{Event: n.Event, Title: "dlish needs attention", Message: n.Message, Link: h.Origin, Time: time.Unix(n.Created, 0).UTC()}
+	// Only the sender can start a new line in a batch.
+	lines := make([]string, len(n.Messages))
+	for i, name := range n.Messages {
+		lines[i] = strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
+				return ' '
+			}
+			return r
+		}, name)
+	}
+	msg := notification{Event: n.Event, Title: "dlish needs attention", Message: strings.Join(lines, "\n"), Link: h.Origin, Time: time.Unix(n.Created, 0).UTC()}
 	switch n.Event {
 	case "test":
 		msg.Title = "dlish test"
@@ -147,14 +161,27 @@ func deliver(ctx context.Context, h store.Webhook, n store.Notice) (bool, string
 		msg.Title = "New video in dlish"
 		if n.Count > 1 {
 			msg.Title = "New videos in dlish"
-			msg.Message = fmt.Sprintf("%d videos downloaded.\n%s", n.Count, n.Message)
+			msg.Message = fmt.Sprintf("%d videos downloaded.\n%s", n.Count, msg.Message)
 		}
 	default:
 		if n.Count > 1 {
-			msg.Message = fmt.Sprintf("%d problems.\n%s", n.Count, n.Message)
+			msg.Message = fmt.Sprintf("%d problems.\n%s", n.Count, msg.Message)
 		}
 	}
 	text := msg.Title + "\n" + msg.Message
+	switch h.Format {
+	case "slack":
+		text = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(text)
+	case "discord":
+		var escaped strings.Builder
+		for _, r := range text {
+			if strings.ContainsRune("\\`*_~|[]()<>#+-!:./", r) {
+				escaped.WriteByte('\\')
+			}
+			escaped.WriteRune(r)
+		}
+		text = escaped.String()
+	}
 	if msg.Link != "" {
 		text += "\n" + msg.Link
 	}
@@ -199,7 +226,7 @@ func deliver(ctx context.Context, h store.Webhook, n store.Notice) (bool, string
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return false, "Could not reach the webhook within five seconds. Check the address and connection."
+		return false, "Could not reach the webhook. Check the address and connection."
 	}
 	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))

@@ -85,14 +85,16 @@ func TestWebhookDelivery(t *testing.T) {
 			t.Error(err)
 		}
 		sent <- msg
-		out.WriteHeader(http.StatusServiceUnavailable)
+		if msg.Event != "test" {
+			out.WriteHeader(http.StatusServiceUnavailable)
+		}
 	}))
 	defer receiver.Close()
 	b := w.signedIn()
 	b.want(200, "PUT", "/notifications", map[string]any{"address": receiver.URL, "format": "json", "problems": true}, nil)
 	w.must(w.store.SetSetting(ctx, "ytdlp_problem", "failed"))
 	now := time.Now().Add(time.Hour)
-	for range 5 {
+	for range 4 {
 		w.server.sendNext(ctx, now)
 		now = now.Add(time.Hour)
 	}
@@ -107,6 +109,16 @@ func TestWebhookDelivery(t *testing.T) {
 	if !strings.Contains(settings.Failure, "503") {
 		t.Fatal(settings)
 	}
+	b.want(200, "POST", "/notifications/test", nil, nil)
+	settings = Notifications{}
+	b.want(200, "GET", "/notifications", nil, &settings)
+	if settings.Failure != "" {
+		t.Fatal(settings.Failure)
+	}
+	w.server.sendNext(ctx, now)
+	if len(sent) != 5 {
+		t.Fatal("test lost the scheduled problem", len(sent))
+	}
 }
 
 func TestWebhookDiscordLimit(t *testing.T) {
@@ -119,7 +131,7 @@ func TestWebhookDiscordLimit(t *testing.T) {
 		got <- payload.Content
 	}))
 	defer receiver.Close()
-	ok, result := deliver(t.Context(), store.Webhook{Address: receiver.URL, Format: "discord", Origin: "https://example.test"}, store.Notice{Event: "video", Count: 80, Message: strings.Repeat("🎬", 1100)})
+	ok, result := deliver(t.Context(), store.Webhook{Address: receiver.URL, Format: "discord", Origin: "https://example.test"}, store.Notice{Event: "video", Count: 80, Messages: []string{strings.Repeat("🎬", 1100)}})
 	if !ok {
 		t.Fatal(result)
 	}
@@ -156,5 +168,44 @@ func TestWebhookTestBypassesWait(t *testing.T) {
 	w.server.sendNext(ctx, now.Add(15*time.Minute))
 	if len(sent) != 1 || <-sent != "problem" {
 		t.Fatal("test changed the wait")
+	}
+}
+
+func TestWebhookSiteText(t *testing.T) {
+	got := make(chan string, 1)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		var decoded struct{ Text, Content, Message string }
+		if r.Header.Get("Content-Type") == "application/json" {
+			if err := json.Unmarshal(data, &decoded); err != nil {
+				t.Error(err)
+			}
+			got <- decoded.Text + decoded.Content + decoded.Message
+		} else {
+			got <- string(data)
+		}
+	}))
+	defer receiver.Close()
+	for _, format := range []string{"json", "ntfy", "slack", "discord"} {
+		h := store.Webhook{Address: receiver.URL, Origin: "https://example.test", Format: format}
+		n := store.Notice{Event: "video", Count: 2, Messages: []string{"# Film\r\nforged\x1b\u202e\u2028<!channel> & [open](https://example.test)", "Second"}}
+		ok, why := deliver(t.Context(), h, n)
+		if !ok {
+			t.Fatal(why)
+		}
+		body := <-got
+		if !strings.Contains(body, "Film  forged   ") || !strings.Contains(body, "\nSecond") {
+			t.Errorf("%s kept control characters: %q", format, body)
+		}
+		if format == "slack" && (!strings.Contains(body, "&lt;!channel&gt; &amp;") || !strings.HasSuffix(body, h.Origin)) {
+			t.Error(body)
+		}
+		if format == "discord" && (!strings.Contains(body, `\# Film`) || !strings.Contains(body, `\[open`) || strings.Contains(body, "(https://") || !strings.HasSuffix(body, h.Origin)) {
+			t.Error(body)
+		}
+	}
+	receiver.Close()
+	if ok, why := deliver(t.Context(), store.Webhook{Address: receiver.URL}, store.Notice{}); ok || why != "Could not reach the webhook. Check the address and connection." {
+		t.Error(why)
 	}
 }

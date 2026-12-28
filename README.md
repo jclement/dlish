@@ -73,7 +73,7 @@ to hear about completed downloads too. Imports and old videos stay quiet.
 
 Use a receiver you trust. Messages can include titles, library names and the address
 you used to open dlish. The webhook address stays in the private database and its
-backups. Keep both private. See [delivery and retry details](docs/api.md#outgoing-webhook).
+backups. Older backups retain a removed address. Keep both private. See [delivery and retry details](docs/api.md#outgoing-webhook).
 
 ### Going back after an update
 

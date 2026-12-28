@@ -42,9 +42,16 @@ END;
 -- A retry is not a recovery. Remember the first failure until completion
 -- or cancellation, even after its notification has gone.
 CREATE TABLE notified_job (id INTEGER PRIMARY KEY REFERENCES job(id) ON DELETE CASCADE) STRICT;
-INSERT INTO notified_job SELECT id FROM job WHERE state='needs_user';
+-- Keep this exclusion in step with isNoted in jobs.go.
+CREATE VIEW attention_job AS
+  SELECT id FROM job WHERE state='needs_user' AND NOT (
+    kind='download' AND error_class='members_only' AND priority<0
+    AND EXISTS (SELECT 1 FROM item JOIN show ON show.id=item.show_id
+                WHERE item.id=job.item_id AND show.subscribed=1));
+INSERT INTO notified_job SELECT id FROM attention_job;
 CREATE TRIGGER notice_job AFTER UPDATE OF state ON job
-WHEN new.state='needs_user' AND NOT EXISTS(SELECT 1 FROM notified_job WHERE id=new.id)
+WHEN new.state='needs_user' AND EXISTS(SELECT 1 FROM attention_job WHERE id=new.id)
+ AND NOT EXISTS(SELECT 1 FROM notified_job WHERE id=new.id)
 BEGIN
   INSERT INTO notified_job VALUES(new.id);
   INSERT INTO notice(event,source,message)
@@ -61,8 +68,12 @@ BEGIN
   DELETE FROM notice WHERE source='job:'||old.id;
 END;
 
+-- Existing failures stay quiet until a successful check.
+ALTER TABLE show ADD COLUMN check_alert INTEGER NOT NULL DEFAULT 0;
+UPDATE show SET check_alert=1 WHERE problem<>'';
 CREATE TRIGGER notice_show AFTER UPDATE OF problem ON show
-WHEN new.subscribed AND old.problem='' AND new.problem<>'' AND (SELECT address<>'' AND problems FROM webhook)
+WHEN new.subscribed AND new.problem<>'' AND new.check_alert AND (old.problem='' OR NOT old.check_alert)
+ AND (SELECT address<>'' AND problems FROM webhook)
 BEGIN
   INSERT INTO notice(event,source,message) VALUES('problem','show:'||new.id,'Cannot check subscription: '||substr(new.title,1,200));
 END;

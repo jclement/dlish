@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"time"
 )
@@ -71,7 +72,8 @@ func (s *Store) NoticeDisks(ctx context.Context, h Webhook, disks string) error 
 }
 
 type Notice struct {
-	Event, Message  string
+	Event           string
+	Messages        []string
 	Count, Attempts int
 	Last, Created   int64
 }
@@ -80,23 +82,37 @@ type Notice struct {
 // fifteen-minute wait. The two kinds of message never hold each other up.
 func (s *Store) NextNotice(ctx context.Context, h Webhook, now time.Time) (Notice, error) {
 	var n Notice
+	var messages string
+	// A clock correction can put any recorded action in the future.
+	// Ignore a wait that exceeds the longest possible delay.
 	err := s.db.QueryRowContext(ctx, `WITH ranked AS (
 		SELECT *,row_number() OVER (PARTITION BY event ORDER BY id) AS position FROM notice
 		WHERE (SELECT generation FROM webhook)=?
 	)
-	SELECT event,group_concat(substr(message,1,170),char(10) ORDER BY id) FILTER (WHERE position<=5),
-		count(*),max(attempts),max(id),min(created)
+	SELECT event,json_group_array(substr(message,1,170) ORDER BY id) FILTER (WHERE position<=5),
+		count(*),max(attempts),max(id),min(min(created),?2)
 	FROM ranked LEFT JOIN notice_sent USING(event)
-	GROUP BY event HAVING max(max(retry),min(created)+30,coalesce(max(sent)+900,0))<=?
-	ORDER BY min(id) LIMIT 1`, h.Generation, now.Unix()).Scan(&n.Event, &n.Message, &n.Count, &n.Attempts, &n.Last, &n.Created)
+	GROUP BY event HAVING (min(created)>?2 OR min(created)+30<=?2)
+		AND coalesce(max(sent+900) FILTER (WHERE sent<=?2),0)<=?2
+		AND coalesce(max(retry) FILTER (WHERE retry<=?2+3600),0)<=?2
+	ORDER BY min(id) LIMIT 1`, h.Generation, now.Unix()).Scan(&n.Event, &messages, &n.Count, &n.Attempts, &n.Last, &n.Created)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Notice{}, nil
+	}
+	if err == nil {
+		err = json.Unmarshal([]byte(messages), &n.Messages)
 	}
 	return n, err
 }
 
+// A successful test also clears the warning, without acknowledging pending notices.
+func (s *Store) ClearWebhookFailure(ctx context.Context, h Webhook) error {
+	_, err := s.db.ExecContext(ctx, "UPDATE webhook SET failure='' WHERE generation=?", h.Generation)
+	return err
+}
+
 // Leave arrivals during the POST for the next batch. Each row keeps its
-// own four tries even when it joins an older batch on a retry.
+// own attempt count even when it joins an older batch on a retry.
 func (s *Store) FinishNotice(ctx context.Context, h Webhook, n Notice, failure string, now time.Time) error {
 	return s.inTx(ctx, func(tx *sql.Tx) error {
 		var current int64
@@ -107,19 +123,26 @@ func (s *Store) FinishNotice(ctx context.Context, h Webhook, n Notice, failure s
 			if _, err := tx.ExecContext(ctx, "DELETE FROM notice WHERE event=? AND id<=?", n.Event, n.Last); err != nil {
 				return err
 			}
+			if _, err := tx.ExecContext(ctx, "UPDATE webhook SET failure=''"); err != nil {
+				return err
+			}
 			_, err := tx.ExecContext(ctx, "INSERT OR REPLACE INTO notice_sent(event,sent) VALUES(?,?)", n.Event, now.Unix())
 			return err
 		}
 		if n.Attempts >= 3 {
-			if _, err := tx.ExecContext(ctx, "DELETE FROM notice WHERE event=? AND id<=? AND attempts>=3", n.Event, n.Last); err != nil {
-				return err
+			warning := "Could not deliver a problem notification. dlish retries unresolved problems every hour. "
+			if n.Event == "video" {
+				warning = "Gave up after four tries. "
+				if _, err := tx.ExecContext(ctx, "DELETE FROM notice WHERE event=? AND id<=? AND attempts>=3", n.Event, n.Last); err != nil {
+					return err
+				}
 			}
-			if _, err := tx.ExecContext(ctx, "UPDATE webhook SET failure=?", "Gave up after four tries. "+failure); err != nil {
+			if _, err := tx.ExecContext(ctx, "UPDATE webhook SET failure=?", warning+failure); err != nil {
 				return err
 			}
 		}
 		_, err := tx.ExecContext(ctx, `UPDATE notice SET attempts=attempts+1,
-			retry=?+CASE attempts WHEN 0 THEN 60 WHEN 1 THEN 300 ELSE 1800 END
+			retry=?+CASE attempts WHEN 0 THEN 60 WHEN 1 THEN 300 WHEN 2 THEN 1800 ELSE 3600 END
 			WHERE event=? AND id<=?`, now.Unix(), n.Event, n.Last)
 		return err
 	})

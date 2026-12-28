@@ -18,3 +18,19 @@ it("keeps the saved address private and tests the saved webhook", async () => {
   await user.click(screen.getByRole("button", { name: "Remove address" }));
   await screen.findByText("No address saved.");
 });
+
+it("clears a delivery warning as soon as Test succeeds", async () => {
+  const { user, client } = openApp("/settings");
+  await screen.findByLabelText("Webhook address");
+  client.setQueryData(["notifications"], {
+    saved: true,
+    format: "json",
+    videos: false,
+    problems: true,
+    failure: "Could not deliver a problem notification.",
+  });
+  await screen.findByText("Could not deliver a problem notification.");
+  await user.click(screen.getByRole("button", { name: "Test" }));
+  await screen.findByText(/HTTP 204/);
+  expect(screen.queryByText("Could not deliver a problem notification.")).toBeNull();
+});

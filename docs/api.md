@@ -74,7 +74,7 @@ same-origin and carry `Content-Type: application/json`, also when they have no b
 | `GET`, `POST /rules`; `PUT`, `DELETE /rules/{id}` | `Rule` | In order |
 | `PUT /rules/order` | `RuleOrder` → `[Rule]` | `CONFLICT` if the list changed |
 | `GET`, `POST /profiles`; `PUT`, `DELETE /profiles/{id}` | `Profile` | |
-| `GET /notifications` | → `Notifications` | Returns `saved`, `format`, `problems`, `videos` and any final delivery `failure`. Never returns the address |
+| `GET /notifications` | → `Notifications` | Returns `saved`, `format`, `problems`, `videos` and any current delivery `failure`. Never returns the address |
 | `PUT /notifications` | `NotificationChange` → `Notifications` | Set `address` or leave it empty to keep the current one. Send `format`, `problems`, `videos` and optionally `origin` for links |
 | `DELETE /notifications` | → `Notifications` | Forget the address and pending deliveries and restore defaults |
 | `POST /notifications/test` | → string | Send one test to the saved address. Returns a sentence with the HTTP status or a connection problem |
@@ -107,11 +107,21 @@ For `ntfy`, enter the topic URL. The body is plain text with a `Title` header an
 `Click` header when the link is known. For `discord` or `slack`, enter the incoming
 webhook URL. The JSON uses `content` or `text` respectively.
 
+Each name occupies one line. Control and formatting characters become spaces.
+Slack receives escaped text and Discord receives escaped Markdown. The dlish link
+is appended separately.
+
+Members-only videos that a subscription merely notes stay quiet. Two consecutive
+failed subscription checks trigger a problem. A check that needs action, such as
+signing in, triggers a problem on the first failure.
+
 The first message of each kind waits 30 seconds. After a successful delivery (HTTP 2xx),
 the next message of that kind waits at least 15 minutes and includes the events
 that accumulated. Problems resolved before sending drop out. These waits survive a
 restart. A new address starts fresh. Tests send immediately and leave the waits alone.
 Other statuses, including redirects, and connection failures get three more tries
-after 1, 5 and 30 minutes. Settings shows the final failure. Replacing the address
+after 1, 5 and 30 minutes. After four failures, dlish drops new video notices and
+retries problems every hour until delivered or resolved. Settings shows a warning
+until a delivery or Test succeeds or the settings are saved. Replacing the address
 drops its backlog. Turning off an event drops pending deliveries of that kind.
 A receiver may see a retry if it accepted a message but the acknowledgement was lost.
