@@ -204,13 +204,19 @@ func TestLimitsAndSubtitles(t *testing.T) {
 	wantNoJob(t, s)
 }
 
+// step6 is someone's yes to deleting a video whose turn had not come by then.
+const step6 = `
+	INSERT INTO deletion_item (item_id, with_files, arrived_at) SELECT id, 1, arrived_at FROM item WHERE id = 4;
+	PRAGMA user_version = 6;`
+
 func TestMigrationKeepsJobs(t *testing.T) {
 	s := openOld(t, [2]string{"0001_init.sql", step1}, [2]string{"0002_shows.sql"}, [2]string{"0003_watching.sql", step3},
-		[2]string{"0004_search.sql", step4}, [2]string{"0005_keeping.sql", "PRAGMA user_version = 5;"})
+		[2]string{"0004_search.sql", step4}, [2]string{"0005_keeping.sql"}, [2]string{"0006_deleting.sql", step6})
 	job := wantState(t, s, 1, model.JobQueued)
 	if job.Kind != JobDownload || len(job.Subtitles.Langs) != 0 {
 		t.Errorf("job %+v", job)
 	}
+	wantDoomed(t, s, 4)
 }
 
 // What was read from subtitles before misses lines, so it is read again.
@@ -222,7 +228,8 @@ func TestMigrationReadsSubtitlesAgain(t *testing.T) {
 		want  error
 	}{"with subtitles": {withSubtitles, nil}, "without": {"", ErrNotFound}} {
 		s := openOld(t, [2]string{"0001_init.sql", step1}, [2]string{"0002_shows.sql"}, [2]string{"0003_watching.sql", step3},
-			[2]string{"0004_search.sql", step4}, [2]string{"0005_keeping.sql", test.extra + "INSERT OR IGNORE INTO passages_read SELECT id, 0, NULL FROM item; PRAGMA user_version = 5;"})
+			[2]string{"0004_search.sql", step4}, [2]string{"0005_keeping.sql"},
+			[2]string{"0006_deleting.sql", test.extra + "INSERT OR IGNORE INTO passages_read SELECT id, 0, NULL FROM item;" + step6})
 		if id, err := s.NextUnread(t.Context(), nil); !errors.Is(err, test.want) || err == nil && id != 4 {
 			t.Errorf("%s: next to read is %d, %v", name, id, err)
 		}

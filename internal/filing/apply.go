@@ -486,7 +486,11 @@ func (f *filer) place(staging string, move *Move, mayHaveBegun bool) error {
 // confirmPlaced handles a staged file that is gone: right if the interrupted step had moved it.
 func (f *filer) confirmPlaced(move *Move, mayHaveBegun bool) error {
 	info, err := f.root.Lstat(move.To)
-	if err == nil && (move.KeepExisting || mayHaveBegun && info.Mode().IsRegular() && info.Size() == move.Size) {
+	if err == nil && mayHaveBegun && info.Mode().IsRegular() && info.Size() == move.Size {
+		return nil
+	}
+	if err == nil && move.KeepExisting {
+		move.Found = true
 		return nil
 	}
 	return errors.New("the staged file disappeared before it was filed")

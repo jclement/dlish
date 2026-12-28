@@ -101,7 +101,7 @@ func (s *Server) getEntries(_ http.ResponseWriter, r *http.Request) (any, error)
 }
 
 func readPick(asked Pick) (queue.Pick, error) {
-	pick := queue.Pick{What: queue.What(asked.What), Newest: asked.Newest, Chosen: asked.Entries}
+	pick := queue.Pick{What: queue.What(asked.What), Newest: asked.Newest, Chosen: asked.Entries, Again: asked.Again}
 	if asked.Since != "" {
 		since, err := time.Parse(time.DateOnly, asked.Since)
 		if err != nil {

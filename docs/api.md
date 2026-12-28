@@ -23,11 +23,15 @@ same-origin and carry `Content-Type: application/json`, also when they have no b
 | `POST /lookup` | `LookupRequest` → `Lookup` | Failure is `LOOKUP_FAILED` with a class |
 | `POST /lookup/{id}/preview` | `PreviewRequest` → `Lookup` | No second probe. With `pick`, `picked` says what that choice of a listing's videos comes to, without those that `skip` leaves out |
 | `GET /lookup/{id}/entries?page=` | → `[ListingEntry]` with `meta`: `Meta` | A long listing, 100 at a time |
-| `POST /shows` | `AddShowRequest` → `AddedShow` | Downloads videos of a listing, and may subscribe to it |
+| `POST /shows` | `AddShowRequest` → `AddedShow` | Downloads videos of a listing, and may subscribe to it. Those deleted or skipped before are left out unless `pick.again` |
 | `GET /subscriptions` | → `[Subscription]` | By title, each with its 2 latest videos |
 | `GET`, `PUT /subscriptions/{id}` | `SubscriptionChange` → `Subscription` | With its 20 latest videos. `watch` is what `GET /shows` needs to show its episodes. `left_out` counts the videos its settings leave out. `PUT` changes only what it names. Videos beyond the limits in `keep` are deleted soon after, unwatched ones only with `delete_unwatched`. If new limits, or `paused: false`, would delete one that is not in `agreed`, the answer is `CONFLICT` with a fresh preview in `error.keep`, and nothing changes. `unclear_count` videos stay because nothing tells whether they are among the newest; `GET /subscriptions` leaves it out |
 | `POST /subscriptions/{id}/keep-preview` | `KeepRequest` → `KeepPreview` | What a limit would delete, the newest first. Changes nothing. The `item_id`s of its `videos` are what `agreed` wants after a yes |
 | `DELETE /subscriptions/{id}` | | Unsubscribes. Videos and downloads stay |
+| `POST /delete-preview` | `DeleteScope` → `DeletePlan` | What deleting videos, subscriptions and shows on disk would do: which videos go, which need a choice, and which stay and why. `has_files` says whether files of a video go. Looks at every file and changes nothing. `CONFLICT` if a library is away or nothing is left to delete |
+| `POST /deletions` | `DeleteRequest` → `Status` | Does it, for the videos in `agreed`. `agreed` names each video by `item_id`, `key` and `has_files` as the plan had them. Subscriptions end and downloads stop at once; the files go afterwards, and `Status.deleting` says how far that is. If it would not do exactly what `agreed` says, the answer is `CONFLICT` with a fresh plan in `error.delete`, and nothing changes |
+| `POST /deletions/stop` | → `Status` | Keeps every video that is still to be deleted. `Status.deleting` then says how many went, how many stayed (`stopped`) and which subscriptions ended all the same |
+| `DELETE /deletions` | → `Status` | Drops the report on what did not go. Deleting goes on |
 | `POST /subscriptions/{id}/check` | → `Subscription` | `CONFLICT` while it is paused, its site wants calm or its library has a problem |
 | `GET /home` | → `Home` | Of a long queue only the start; `queued_count` counts all. `holds` says what keeps downloads from starting: a library whose disk is away, or a site that wants someone signed in |
 | `GET /items?q=&state=&library=&page=` | → `[Item]` with `meta`: `Meta` | Search. `page` counts from 1; `state` may be a comma-separated list |

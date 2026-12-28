@@ -7,6 +7,7 @@ import type { Status } from "../api/gen/api";
 import { useStatus } from "../api/queries";
 import { bytes, count, versionAge } from "../lib/format";
 import { SEARCH_BOX, TYPING } from "../lib/keys";
+import { Deleting } from "./Deleting";
 
 /** dlish pauses downloads below this, so that no file is cut off half way. */
 export const LOW_SPACE_BYTES = 5e9;
@@ -182,6 +183,7 @@ export function Frame({ children }: { children: ReactNode }) {
           <SystemState />
         </div>
       </header>
+      <Deleting />
       <main id="main" ref={main} tabIndex={-1}>
         {children}
       </main>

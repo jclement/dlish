@@ -69,6 +69,8 @@ type WatchShow struct {
 	Poster      string      `json:"poster,omitempty"`
 	Episodes    []WatchCard `json:"episodes"` // in order
 	NextID      int64       `json:"next_id"`  // what Play plays
+	// SubscriptionID is a subscription that files here, or zero.
+	SubscriptionID int64 `json:"subscription_id,omitempty"`
 }
 
 // ---- Playing ----

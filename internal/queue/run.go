@@ -232,14 +232,17 @@ func (q *Queue) file(r *run, library model.Library) error {
 }
 
 func (q *Queue) complete(ctx context.Context, r *run, library model.Library, filed []filing.File) error {
-	var files []store.File
+	var files, ofShow []store.File
 	for _, file := range filed {
+		record := store.File{LibraryID: library.ID, Path: file.Path, Kind: string(file.Kind),
+			Size: file.Size, ProfileID: cmp.Or(r.job.ProfileID, library.ProfileID), Found: file.Found, ModifiedAt: file.ModifiedAt}
 		if !file.Shared {
-			files = append(files, store.File{LibraryID: library.ID, Path: file.Path, Kind: string(file.Kind),
-				Size: file.Size, ProfileID: cmp.Or(r.job.ProfileID, library.ProfileID), Found: file.Found, ModifiedAt: file.ModifiedAt})
+			files = append(files, record)
+		} else if !file.Found { // one that was there may be a person's own, and is on record if it is not
+			ofShow = append(ofShow, record)
 		}
 	}
-	return q.Store.CompleteJob(ctx, r.job, library.ID, files)
+	return q.Store.CompleteJob(ctx, r.job, library.ID, files, ofShow...)
 }
 
 // watchedJournal calls saved after each entry.

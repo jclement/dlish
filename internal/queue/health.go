@@ -32,7 +32,13 @@ type LibraryHealth struct {
 type health struct {
 	mu        sync.Mutex
 	libraries map[int64]LibraryHealth
-	checking  map[int64]bool // checks that have not come back
+	checking  map[int64]*libraryCheck
+}
+
+// libraryCheck is one that has not come back.
+type libraryCheck struct {
+	done   chan struct{}
+	isLate bool // it was given up on
 }
 
 // Health returns the last known state of each library, by ID. It never touches a disk.
@@ -136,18 +142,25 @@ func (q *Queue) noteTrouble(libraryID int64, problem string) {
 	q.Changes.Status()
 }
 
-// checkLibrary checks one library, and gives up on a disk that does not answer.
+// checkLibrary checks one library, and gives up on a disk that does not answer. Only one check of a library runs
+// at a time, so that a dead disk does not collect them. Others wait for their turn.
 func (q *Queue) checkLibrary(library model.Library, write bool) LibraryHealth {
 	silent := LibraryHealth{Problem: fmt.Sprintf("The disk of %s does not answer.", library.Name)}
-	q.health.mu.Lock()
-	if q.health.checking == nil {
-		q.health.checking = map[int64]bool{}
-	}
-	stuck := q.health.checking[library.ID]
-	q.health.checking[library.ID] = true
-	q.health.mu.Unlock()
-	if stuck {
-		return silent
+	limit := time.After(healthWait)
+	mine := &libraryCheck{done: make(chan struct{})}
+	for {
+		other, isLate := q.beginCheck(library.ID, mine)
+		if other == nil {
+			break
+		}
+		if isLate {
+			return silent
+		}
+		select {
+		case <-other:
+		case <-limit:
+			return silent
+		}
 	}
 	answer := make(chan LibraryHealth, 1)
 	go func() {
@@ -156,13 +169,32 @@ func (q *Queue) checkLibrary(library model.Library, write bool) LibraryHealth {
 		delete(q.health.checking, library.ID)
 		q.health.mu.Unlock()
 		answer <- state
+		close(mine.done)
 	}()
 	select {
 	case state := <-answer:
 		return state
-	case <-time.After(healthWait):
+	case <-limit:
+		q.health.mu.Lock()
+		mine.isLate = true
+		q.health.mu.Unlock()
 		return silent
 	}
+}
+
+// beginCheck notes a check as running. If one runs already, it returns what closes when that is done, and
+// whether it was given up on.
+func (q *Queue) beginCheck(libraryID int64, mine *libraryCheck) (other <-chan struct{}, isLate bool) {
+	q.health.mu.Lock()
+	defer q.health.mu.Unlock()
+	if running := q.health.checking[libraryID]; running != nil {
+		return running.done, running.isLate
+	}
+	if q.health.checking == nil {
+		q.health.checking = map[int64]*libraryCheck{}
+	}
+	q.health.checking[libraryID] = mine
+	return nil, false
 }
 
 func inspect(library model.Library, write bool) LibraryHealth {

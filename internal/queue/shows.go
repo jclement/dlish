@@ -40,6 +40,8 @@ type Pick struct {
 	Newest int       // for PickNewest
 	Since  time.Time // for PickSince
 	Chosen []int     // for PickChosen: positions in the listing, from 0
+	// Again also takes chosen videos that were deleted, skipped or cancelled before. Without it they stay out.
+	Again bool
 }
 
 // Check returns a *Refusal if the choice makes no sense for a listing of count videos.
@@ -84,7 +86,7 @@ func (p Pick) Check(count int, subscribe bool) error {
 func (p Pick) apply(listing model.Listing, skip model.Skip) []store.Entry {
 	entries := make([]store.Entry, len(listing.Entries))
 	for i, entry := range listing.Entries {
-		entries[i] = store.Entry{ListingEntry: entry, JobSite: jobSite(entry, listing)}
+		entries[i] = store.Entry{ListingEntry: entry, JobSite: jobSite(entry, listing), Again: p.Again}
 	}
 	want := func(at int) bool {
 		entries[at].LeftOut = leftOutBy(skip, listing.Entries[at])
@@ -262,6 +264,8 @@ func (q *Queue) CountPick(ctx context.Context, listing model.Listing, pick Pick,
 			count.Have++
 		case found.Open:
 			count.Queued++
+		case pick.Again:
+			count.New++
 		default:
 			count.Removed++
 		}
@@ -339,6 +343,7 @@ func (q *Queue) announce(tally store.Tally) {
 		q.Changes.Item(id)
 	}
 	q.Changes.Shows()
+	q.Changes.Status() // some may have been about to be deleted
 	q.Wake()
 }
 

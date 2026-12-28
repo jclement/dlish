@@ -46,7 +46,7 @@ someone changing the code. Keep it true: a change that moves a boundary edits th
    Sidecars move first and the video last.
 4. **Never overwrite, never delete without being asked.** A library whose `.dlish-library` marker is
    absent is treated as unmounted: change nothing. `filing.Remove` is the only thing that deletes a
-   filed video. See "How a video is deleted".
+   filed video or a file of its show. See "How a video is deleted" and "How a show is deleted".
 5. **Routing explains itself.** Evaluation returns a verdict for every rule, not only the winner.
 6. **Secrets** (cookies, API keys) never appear in logs, API responses, exports, `info.json` or media
    files.
@@ -160,7 +160,8 @@ nobody wanted, because that is how a check knows what is new.
   many. New filters
   apply to new and waiting videos, never to filed ones.
 - **A channel's pictures** (`queue/artwork.go`) come with the first video filed where the show's folder
-  has none. They belong to the folder, so deleting videos leaves them. A failure is only logged.
+  has none. They belong to the folder, so deleting videos leaves them; deleting the show takes those
+  that dlish wrote. A failure is only logged.
 - **Numbers** are `S{year}E{MMDD}{NN}`, in the order videos are filed. A playlist whose first filed
   video has the site's own season and episode uses those. `series` keeps the choice for good, and a
   taken or missing number gets the next free one of its season. Season 0 is specials, filed in
@@ -215,6 +216,46 @@ nobody wanted, because that is how a check knows what is new.
 - **No download for the bin.** A video that a limit would delete at once is dropped before it downloads, by
   the same rules, so not while unwatched ones stay. Its
   page is still read, because only that has the true date.
+
+## How a show is deleted
+
+Many videos at once, whole shows, or both. `store/deleting.go` decides, `queue/deleting.go` acts, and each
+video goes the way above.
+
+- **One function says what is covered** (`findDoom`), for the question and for the deletion. A show is named by
+  its subscription or by its place on disk, and each leads to the other. It covers what is filed with the show,
+  what it filed, and what waits for it. Its videos in another library are covered too, and named.
+- **Three lists.** What goes. What goes only if the person ticks it: videos another show also wants, and in a
+  whole show those somebody asked for one by one. What stays: a video whose own file was changed or is
+  missing, one that is being filed or stopped half way through that, and one with a file that cannot be looked
+  at. That last kind never holds up the others; only a library that is away as a whole does.
+- **What was told is what happens.** The answer (`queue.Agreement`) holds every video of the three lists. If
+  one would now go or stay in another way, or is new, nothing changes and the answer is a fresh question. It
+  names each by its ID and the site's key, as an ID can come to mean another video.
+- **No file goes that was not told of.** A video in the queue can have files from an earlier time, and a lost one
+  can come back. If the question named them (`has_files`), they go. If not, they stay, and dlish drops its record
+  of them, so that no later round deletes them. "In the queue" means a job of the kind `download`.
+- **The answer is quick, the work is not.** `BeginDeletion` is one transaction: subscriptions end, waiting and
+  running downloads stop, and the filed videos go on a list (`deletion_item`). It looks at no file.
+  `keepDeleting` then takes one video at a time and rests between them, so that a network share and other
+  writes get their turn. It looks at the files once more just before, and keeps the video if its own file has
+  changed or gone meanwhile. The list survives a restart. A library that is away holds up only its own videos.
+- **The newer wish wins.** Whoever asks for a video after the yes, or adds a list that has it, takes it off the
+  list in the same transaction (`takeOff`). `DeleteAgreed` looks at the list in the transaction that marks the
+  video as deleted, so there is no moment in between: either it stays, or it is deleted already and is fetched
+  again. As a second safeguard the list notes when the video had arrived. If it has arrived again since, it
+  stays. A show that is added again keeps its own files.
+- **Stop** (`StopDeletion`) keeps every video whose turn has not come. The one whose files are just going is
+  finished. A subscription that ended with the deleting stays ended, and the report says so (`deletion_end`).
+- **What did not go is said**, with the reason, on every page until someone dismisses it.
+- **The show's own files** (`tvshow.nfo`, poster, fanart) are on record since `0006_deleting.sql` (`show_file`),
+  with size and time, if dlish wrote them. When a whole show is deleted and no video of it is left, they go by
+  the same rules, and then the folder if it is empty. Those from before that have no record, so they stay, and
+  the question says so. They also stay if a video of the show did.
+- **It stays deleted.** The entries remain, so no subscription or check fetches the videos again. Adding the
+  show again works, and leaves them out unless the person says otherwise (`Pick.Again`).
+- **Checks of one disk take turns** (`checkLibrary`). A check that meets another waits for it, so that a busy
+  disk is not taken for a dead one.
 
 ## How a video plays
 

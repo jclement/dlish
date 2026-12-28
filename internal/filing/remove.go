@@ -12,34 +12,39 @@ import (
 	"github.com/jclement/dlish/internal/model"
 )
 
+// showNFOName is what Jellyfin reads about a show, in its folder.
+const showNFOName = "tvshow.nfo"
+
 // Fate is what Remove does with a file.
 type Fate int
 
 // The fates.
 const (
-	FateGoes  Fate = iota // Remove deletes it
-	FateStays             // dlish did not write it, or it has changed since
-	FateGone              // it is not there
+	FateGoes   Fate = iota // Remove deletes it
+	FateStays              // dlish did not write it, or it has changed since
+	FateGone               // it is not there
+	FateUnseen             // it cannot be looked at, as in a folder without permission to read
 )
 
 // sameTime is how far apart two times of one unchanged file can be. FAT and some network shares keep only
 // every second one.
 const sameTime = 2 * time.Second
 
-// Examine says what Remove would do now with each of the files, and changes nothing.
-func Examine(library model.Library, files []File) ([]Fate, error) {
+// Examine says what Remove would do now with each of the files, and changes nothing. One that cannot be looked at
+// does not keep it from the others: unseen says why for all such files. err is about the library as a whole.
+func Examine(library model.Library, files []File) (fates []Fate, unseen, err error) {
 	root, err := openLibrary(library)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer func() { _ = root.Close() }()
-	fates := make([]Fate, len(files))
+	fates = make([]Fate, len(files))
 	for i, file := range files {
 		if fates[i], err = fateOf(root, file); err != nil {
-			return nil, err
+			unseen = errors.Join(unseen, err)
 		}
 	}
-	return fates, nil
+	return fates, unseen, nil
 }
 
 func fateOf(root *os.Root, file File) (Fate, error) {
@@ -48,7 +53,7 @@ func fateOf(root *os.Root, file File) (Fate, error) {
 		return FateGone, nil
 	}
 	if err != nil {
-		return FateStays, fmt.Errorf("looking at %s: %w", file.Path, err)
+		return FateUnseen, fmt.Errorf("looking at %s: %w", file.Path, err)
 	}
 	isChanged := info.Size() != file.Size || !file.ModifiedAt.IsZero() && info.ModTime().Sub(file.ModifiedAt).Abs() > sameTime
 	if file.Found || file.Shared || !info.Mode().IsRegular() || isChanged {
@@ -102,6 +107,43 @@ func removeEmpty(root *os.Root, folder string) {
 	if info, err := root.Lstat(folder); err == nil && info.IsDir() {
 		_ = root.Remove(folder)
 	}
+}
+
+// RemoveShow deletes the files of a show itself, as Remove does, and then its folder if nothing is left in it.
+// Call it once the show has no video any more.
+func RemoveShow(library model.Library, showFolder string, files []File) (left []File, err error) {
+	if left, err = Remove(library, files); err != nil {
+		return left, err
+	}
+	root, err := openLibrary(library)
+	if err != nil {
+		return left, err
+	}
+	defer func() { _ = root.Close() }()
+	removeEmpty(root, showFolder)
+	return left, nil
+}
+
+// ShowFiles returns which files of a show itself are in its folder, whoever wrote them, by their place in the library.
+// It passes over those that cannot be looked at.
+func ShowFiles(library model.Library, showFolder string) (found []string, err error) {
+	root, err := openLibrary(library)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	names := []string{showNFOName}
+	for _, picture := range []string{"poster", "fanart"} {
+		for _, extension := range imageExtensions {
+			names = append(names, picture+"."+extension)
+		}
+	}
+	for _, name := range names {
+		if _, err := root.Lstat(path.Join(showFolder, name)); err == nil {
+			found = append(found, path.Join(showFolder, name))
+		}
+	}
+	return found, nil
 }
 
 // HasArtwork reports whether a show's folder has a picture of a name, "poster" or "fanart", of any type.

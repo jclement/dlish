@@ -25,7 +25,7 @@ import { clock, count } from "../lib/format";
 import { SKIP_NOTHING, type SkipDraft, skipOf } from "../lib/keeping";
 import { FolderTree } from "../ui/FolderTree";
 import { toast, toastError } from "../ui/messages";
-import { FormError, Tape, Thumb } from "../ui/parts";
+import { FormError, Tape, Thumb, Tick } from "../ui/parts";
 import { ActionBar, LibraryChoice, QualityChoice, Reason, TwoColumns } from "./addParts";
 import { SkipFields } from "./SkipFields";
 
@@ -39,6 +39,8 @@ interface Choice {
   newest: number;
   since: string;
   ticked: ReadonlySet<number>;
+  /** Also take those that were deleted or skipped before. */
+  again: boolean;
   libraryID: number;
   profileID: number;
   skip: SkipDraft;
@@ -50,16 +52,18 @@ function firstPick(listing: Listing, subscribe: boolean): What {
   return subscribe ? "none" : "newest";
 }
 
-function pickOf({ what, newest, since, ticked }: Choice): Pick {
+function pickOf({ what, newest, since, ticked, again }: Choice): Pick {
+  const also = again ? { again } : {};
   switch (what) {
     case "newest":
-      return { what, newest };
+      return { what, newest, ...also };
     case "since":
-      return { what, since };
+      return { what, since, ...also };
     case "chosen":
-      return { what, entries: [...ticked].sort((a, b) => a - b) };
+      // A tick is on purpose, and the list says which ones were deleted.
+      return { what, entries: [...ticked].sort((a, b) => a - b), again: true };
     default:
-      return { what };
+      return { what, ...also };
   }
 }
 
@@ -74,6 +78,7 @@ export function AddShow({ lookup, listing, url }: { lookup: Lookup; listing: Lis
       newest: NEWEST_AT_FIRST,
       since: "",
       ticked: new Set(),
+      again: false,
       libraryID: lookup.decision.library_id,
       profileID: 0,
       // Few people want these from a whole channel. A playlist was put together on purpose.
@@ -127,6 +132,13 @@ export function AddShow({ lookup, listing, url }: { lookup: Lookup; listing: Lis
                 <NothingListed choice={choice} />
               ))}
           </div>
+          {choice.what !== "chosen" && (choice.again || Boolean(picked?.removed)) && (
+            <Tick
+              label="Also download the videos I deleted or skipped before"
+              checked={choice.again}
+              onChange={(again) => change({ again })}
+            />
+          )}
           <ActionBar
             label={add.isPending ? "Adding" : buttonLabel(choice.subscribe, picked)}
             isDisabled={add.isPending || !isCounted || (!choice.subscribe && picked?.new === 0)}
@@ -390,7 +402,7 @@ function Outcome({ picked, subscribe }: { picked: PickCount; subscribe: boolean 
     picked.have && `You have ${picked.have.toLocaleString("en")} already.`,
     picked.queued && `${picked.queued.toLocaleString("en")} already in the queue.`,
     picked.removed &&
-      `${count(picked.removed, "video")} you deleted or skipped before ${picked.removed === 1 ? "stays" : "stay"} that way.`,
+      `${count(picked.removed, "video")} you deleted or skipped before ${picked.removed === 1 ? "is" : "are"} left out.`,
   ].filter(Boolean);
   return (
     <p>
@@ -513,17 +525,11 @@ function Pickable({
   isTicked: boolean;
   onToggle: () => void;
 }) {
+  // One that was deleted can be ticked, and is then downloaded again.
+  const isHere = entry.known === "have" || entry.known === "queued";
   return (
-    <label
-      className={`flex min-h-11 items-center gap-3 py-2 ${entry.known ? "text-mute" : "cursor-pointer"}`}
-    >
-      <input
-        type="checkbox"
-        className="tick"
-        checked={isTicked}
-        disabled={Boolean(entry.known)}
-        onChange={onToggle}
-      />
+    <label className={`flex min-h-11 items-center gap-3 py-2 ${isHere ? "text-mute" : "cursor-pointer"}`}>
+      <input type="checkbox" className="tick" checked={isTicked} disabled={isHere} onChange={onToggle} />
       <span className="flex flex-1 items-center justify-between gap-4">
         <EntryText entry={entry} />
       </span>

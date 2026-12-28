@@ -26,6 +26,7 @@ export const keys = {
   item: (id: number) => ["item", id],
   lookup: ["lookup"],
   preview: ["preview"],
+  deletePlan: ["delete-plan"],
   libraries: ["libraries"],
   rules: ["rules"],
   profiles: ["profiles"],

@@ -18,10 +18,11 @@ const LONGEST_RETRY_MS = 30_000;
 export function applyEvent(client: QueryClient, event: Event) {
   if (event.type === "resync") {
     // Anything may have changed while nobody was listening. A lookup is an answer to a question
-    // the person asked, so it stays, and so does the session.
+    // the person asked, so it stays, and so do a list that someone reads before deleting and the session.
     client.invalidateQueries({
       predicate: ({ queryKey }) =>
-        queryKey[0] !== "lookup" && queryKey[0] !== "session" && isBrowsing({ queryKey }),
+        ![keys.lookup[0], keys.deletePlan[0], keys.session[0]].some((kept) => kept === queryKey[0]) &&
+        isBrowsing({ queryKey }),
     });
   }
   if (event.type === "status" && event.status) {
@@ -56,9 +57,9 @@ function applyItem(client: QueryClient, item: Item) {
     client.setQueryData(keys.home, placed);
     if (isRunningLow(placed) || item.job?.held) client.invalidateQueries({ queryKey: keys.home });
   }
-  if (item.state === "deleted") refreshShelves(client);
+  if (item.state === "deleted") refreshAfterDeleting(client);
   // Their counts change when a video starts, arrives or fails, not with each percentage.
-  if (item.job?.state !== "running") client.invalidateQueries({ queryKey: keys.subscriptions });
+  else if (item.job?.state !== "running") client.invalidateQueries({ queryKey: keys.subscriptions });
   client.setQueryData(keys.item(item.id), item);
   client.setQueriesData<Page<Item[]>>(
     { queryKey: keys.items },
@@ -70,6 +71,26 @@ function applyItem(client: QueryClient, item: Item) {
 function refreshShelves(client: QueryClient) {
   client.invalidateQueries({ queryKey: keys.libraries });
   client.invalidateQueries({ queryKey: watchKey, predicate: isBrowsing });
+}
+
+const CALM_MS = 2000;
+const calm = new WeakMap<QueryClient, { isStale: boolean }>();
+
+/** Hundreds of videos can go in a row. The first counts at once, and the others together every two seconds. */
+function refreshAfterDeleting(client: QueryClient) {
+  const wait = calm.get(client);
+  if (wait) {
+    wait.isStale = true;
+    return;
+  }
+  const next = { isStale: false };
+  calm.set(client, next);
+  refreshShelves(client);
+  client.invalidateQueries({ queryKey: keys.subscriptions });
+  setTimeout(() => {
+    calm.delete(client);
+    if (next.isStale) refreshAfterDeleting(client);
+  }, CALM_MS);
 }
 
 /** What to tell a screen reader: starts, finishes and failures, never each percentage. */
