@@ -1131,7 +1131,7 @@ export class World {
           site: "youtube",
           video_id: "ferry",
           problem: "",
-          relink: false,
+          replaces: [],
           saved: false,
           sidecars: ["Evening ferry.info.json", "Evening ferry.en.srt"],
         };
@@ -1150,7 +1150,7 @@ export class World {
               source: "dlish NFO",
               video_id: "port",
               sidecars: ["Harbour.nfo"],
-              relink: true,
+              replaces: ["Old Harbour.mkv", "Old Harbour.nfo"],
             },
             { ...first, path: "Another copy.mp4", problem: "Already known.", sidecars: [] },
             {

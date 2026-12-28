@@ -59,7 +59,7 @@ func listHeld(ctx context.Context, q querier, show Show, now time.Time, away []i
 	for _, id := range away {
 		args = append(args, id)
 	}
-	args = append(args, show.Keep.Days, now.AddDate(0, 0, -show.Keep.Days).UnixMilli(), show.ID, show.ID)
+	args = append(args, show.Keep.Days, now.AddDate(0, 0, -show.Keep.Days).UnixMilli(), show.ID, show.ID, imported)
 	rows, err := q.QueryContext(ctx, `SELECT item.id, item.title, (SELECT COALESCE(SUM(size), 0) FROM file WHERE item_id = item.id AND kind <> 'old'), item.published_at,
 			(SELECT MAX(place) FROM show_entry WHERE show_id = show.id AND item_id = item.id) AS place,
 			item.show_id IS show.id AND item.asked = 0 AND item.created_at >= show.subscribed_at
@@ -74,7 +74,7 @@ func listHeld(ctx context.Context, q querier, show Show, now time.Time, away []i
 			COALESCE(? > 0 AND item.arrived_at < ?
 				AND item.arrived_at >= MAX(show.subscribed_at, item.created_at, COALESCE(item.published_at, 0)), 0)
 		FROM show JOIN item ON item.id IN (SELECT item_id FROM show_entry WHERE show_id = ? AND wanted = 1)
-		WHERE show.id = ? AND item.state = 'have'
+		WHERE show.id = ? AND item.state = 'have' AND item.route_reason <> ?
 		ORDER BY item.published_at DESC, place DESC, item.id`, args...)
 	return collect(rows, err, func(row scanner) (one held, err error) {
 		err = row.Scan(&one.ItemID, &one.Title, &one.Bytes, &one.published, &one.place, &one.mayGo, &one.isOld)

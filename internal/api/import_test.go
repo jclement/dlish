@@ -40,16 +40,17 @@ func TestImportAgreement(t *testing.T) {
 		return s.ID
 	}
 	id, other := scan(), scan()
-	b.want(400, "POST", "/imports/"+id, ImportChoice{[]int{0, 0}, true}, nil)
-	b.want(400, "POST", "/imports/"+id, ImportChoice{[]int{4}, true}, nil)
+	b.want(409, "POST", "/imports", ImportScan{2, "", "youtube"}, nil)
+	b.want(400, "POST", "/imports/"+id, ImportChoice{[]int{0, 0}}, nil)
+	b.want(400, "POST", "/imports/"+id, ImportChoice{[]int{4}}, nil)
 	w.must(os.Remove(filepath.Join(lib.Path, "B [two].mp4")))
-	b.want(200, "POST", "/imports/"+id, ImportChoice{[]int{0, 1}, false}, nil)
+	b.want(200, "POST", "/imports/"+id, ImportChoice{[]int{0, 1}}, nil)
 	result := wait(id, "done")
 	if !result.Entries[0].Saved || result.Entries[1].Problem == "" || result.Entries[2].Saved {
 		t.Fatal(result)
 	}
-	b.want(409, "POST", "/imports/"+id, ImportChoice{[]int{0}, true}, nil)
-	b.want(200, "POST", "/imports/"+other, ImportChoice{[]int{0}, true}, nil)
+	b.want(409, "POST", "/imports/"+id, ImportChoice{[]int{0}}, nil)
+	b.want(200, "POST", "/imports/"+other, ImportChoice{[]int{0}}, nil)
 	if wait(other, "done").Entries[0].Problem == "" {
 		t.Fatal("imported twice")
 	}

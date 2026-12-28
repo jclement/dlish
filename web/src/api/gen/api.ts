@@ -797,7 +797,6 @@ export interface ImportScan {
 }
 export interface ImportChoice {
   rows: number /* int */[];
-  manage: boolean;
 }
 export interface ImportEntry {
   path: string;
@@ -807,7 +806,7 @@ export interface ImportEntry {
   source: string;
   sidecars: string[];
   problem: string;
-  relink: boolean;
+  replaces: string[];
   saved: boolean;
 }
 export interface ImportStatus {

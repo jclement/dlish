@@ -70,7 +70,7 @@ func (s *Server) scanImport(_ http.ResponseWriter, r *http.Request) (any, error)
 	l := &s.imports
 	l.Lock()
 	defer l.Unlock()
-	if l.closed || len(l.jobs) >= 6 {
+	if l.closed || len(l.jobs) >= 2 {
 		return nil, conflict("Close another import before starting one.")
 	}
 	if l.jobs == nil {
@@ -85,7 +85,10 @@ func (s *Server) scanImport(_ http.ResponseWriter, r *http.Request) (any, error)
 		entries := make([]ImportEntry, len(rows))
 		for i, row := range rows {
 			m := row.Record.Media
-			entry := ImportEntry{Path: row.Path, Title: m.Title, Site: m.Extractor, VideoID: m.ID, Source: row.Source, Problem: row.Problem, Relink: row.Record.Previous != 0 && row.Problem == "", Sidecars: []string{}}
+			entry := ImportEntry{Path: row.Path, Title: m.Title, Site: m.Extractor, VideoID: m.ID, Source: row.Source, Problem: row.Problem, Replaces: []string{}, Sidecars: []string{}}
+			for _, f := range row.Record.Replaces {
+				entry.Replaces = append(entry.Replaces, f.Path)
+			}
 			for _, f := range row.Record.Files {
 				if f.Kind != "media" {
 					entry.Sidecars = append(entry.Sidecars, path.Base(f.Path))
@@ -179,7 +182,7 @@ func (s *Server) saveImport(_ http.ResponseWriter, r *http.Request) (any, error)
 			if j.ctx.Err() != nil {
 				break
 			}
-			problem := s.Queue.RecordImport(j.ctx, j.rows[i], choice.Manage)
+			problem := s.Queue.RecordImport(j.ctx, j.rows[i])
 			l.Lock()
 			j.status.Count++
 			j.status.Entries[i].Saved = problem == ""

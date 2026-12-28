@@ -11,7 +11,9 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -38,16 +40,16 @@ type ImportRow struct {
 type stamp struct {
 	name   string
 	info   fs.FileInfo
-	digest [32]byte
+	verify func() bool
 }
 
 func cleanText(s string) string {
-	return strings.Map(func(r rune) rune {
+	return strings.Clone(strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			return ' '
 		}
 		return r
-	}, s)
+	}, s))
 }
 
 func validID(s string) bool {
@@ -100,6 +102,52 @@ func readSidecar(lib model.Library, name string) ([]byte, error) {
 	return data, err
 }
 
+// The archive can account for thousands of rows. Hash it once at agreement.
+func metadata(lib model.Library, name string, info fs.FileInfo, data []byte) stamp {
+	digest := sha256.Sum256(data)
+	return stamp{name: name, info: info, verify: sync.OnceValue(func() bool {
+		b, err := readSidecar(lib, name)
+		return err == nil && sha256.Sum256(b) == digest
+	})}
+}
+
+var errImportTooLarge = errors.New("there is too much to keep in memory. Choose a smaller folder")
+
+// Charge for directory entries, paths, maps and stamps before retaining
+// them. ReadDir without a limit can fill memory before Stop is noticed.
+func readNames(ctx context.Context, root *os.Root, dir string, budget *int) ([]fs.DirEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f, err := root.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	var names []fs.DirEntry
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		batch, err := f.ReadDir(128)
+		for _, e := range batch {
+			*budget -= 1024 + 2*(len(dir)+len(e.Name()))
+			if *budget < 0 {
+				return nil, errImportTooLarge
+			}
+		}
+		names = append(names, batch...)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	slices.SortFunc(names, func(a, b fs.DirEntry) int { return cmp.Compare(a.Name(), b.Name()) })
+	return names, nil
+}
+
 type diskName struct {
 	name string
 	kind filing.FileKind
@@ -126,8 +174,11 @@ func (q *Queue) ScanImport(ctx context.Context, lib model.Library, folder, site 
 	for len(dirs) > 0 {
 		dir := dirs[0]
 		dirs = dirs[1:]
-		entries, err := fs.ReadDir(root.FS(), dir)
+		entries, err := readNames(ctx, root, dir, &budget)
 		if err != nil {
+			if errors.Is(err, errImportTooLarge) || ctx.Err() != nil {
+				return nil, err
+			}
 			return nil, errors.New("a folder could not be read. Check permissions and try again")
 		}
 		var videos, companions []diskName
@@ -150,7 +201,13 @@ func (q *Queue) ScanImport(ctx context.Context, lib model.Library, folder, site 
 				continue
 			}
 			if name == "archive.txt" {
-				more := archiveRows(lib, root, full)
+				more := archiveRows(ctx, lib, root, full)
+				for _, r := range more {
+					budget -= 2048 + len(r.Record.Media.ID)*3 + len(full)
+				}
+				if budget < 0 {
+					return nil, errImportTooLarge
+				}
 				archives = append(archives, more...)
 			} else {
 				base, kind := filing.ArchiveName(name)
@@ -166,6 +223,9 @@ func (q *Queue) ScanImport(ctx context.Context, lib model.Library, folder, site 
 			}
 		}
 		for _, f := range companions {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			base, _ := filing.ArchiveName(path.Base(f.name))
 			if f.kind == filing.FileThumbnail && bases[base] == 0 {
 				base = strings.TrimSuffix(base, "-thumb")
@@ -189,21 +249,26 @@ func (q *Queue) ScanImport(ctx context.Context, lib model.Library, folder, site 
 				return nil, err
 			}
 			base, _ := filing.ArchiveName(path.Base(v.name))
-			r := scanVideo(lib, root, v, byBase[base], site)
+			r := scanVideo(ctx, lib, root, v, byBase[base], site)
 			if bases[base] > 1 && len(byBase[base]) > 0 {
 				r.Problem = "Several videos share these sidecars."
 			}
-			m := r.Record.Media
-			encoded, _ := json.Marshal(m)
-			budget -= len(encoded) + len(r.Path)
+			encoded, err := json.Marshal(r.Record)
+			if err != nil {
+				return nil, errImportTooLarge
+			}
+			budget -= 2048 + len(encoded) + len(r.Path) + len(r.Record.Media.Tags)*32
 			if budget < 0 {
-				return nil, errors.New("there is too much metadata. Choose a smaller folder")
+				return nil, errImportTooLarge
 			}
 			rows = append(rows, r)
 			progress(len(rows))
 		}
 	}
-	rows = append(rows, archives...)
+	return q.reviewImport(ctx, lib, append(rows, archives...), budget)
+}
+
+func (q *Queue) reviewImport(ctx context.Context, lib model.Library, rows []ImportRow, budget int) ([]ImportRow, error) {
 	entries := make([]model.ListingEntry, len(rows))
 	for i, r := range rows {
 		m := r.Record.Media
@@ -214,10 +279,14 @@ func (q *Queue) ScanImport(ctx context.Context, lib model.Library, folder, site 
 		return nil, errors.New("could not check the library records. Try again")
 	}
 	seen := map[string]bool{}
+	folders, series := map[string]string{}, map[string]string{}
 	for i, e := range entries {
 		r := &rows[i]
 		if r.Problem != "" {
 			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		k := known[e.Key()]
 		r.Record.Previous = k.ItemID
@@ -229,20 +298,78 @@ func (q *Queue) ScanImport(ctx context.Context, lib model.Library, folder, site 
 		case seen[e.Key()]:
 			r.Problem = "Another copy is listed above."
 		default:
+			in := &r.Record
+			if k.State == model.ItemMissing {
+				old, err := q.Store.GetItem(ctx, k.ItemID)
+				if err != nil {
+					return nil, err
+				}
+				in.Replaces, err = q.Store.ListFiles(ctx, k.ItemID)
+				if err != nil {
+					return nil, err
+				}
+				for _, f := range in.Replaces {
+					budget -= 256 + len(f.Path)
+				}
+				if budget < 0 {
+					return nil, errImportTooLarge
+				}
+				if old.SeriesKey != "" {
+					in.SeriesKey = old.SeriesKey
+					if in.Folder == "" {
+						in.Folder, err = q.Store.ShowFolder(ctx, store.ShowPlace{LibraryID: lib.ID, SeriesKey: old.SeriesKey})
+						if err != nil || !filing.SafeShowFolder(in.Folder) {
+							r.Problem = "Choose a show folder in this library."
+							continue
+						}
+					}
+				}
+			}
+			if len(in.Files) > 0 {
+				r.Problem = q.checkImport(ctx, in)
+				in.Checked = nil
+				budget -= len(r.Problem)
+				if budget < 0 {
+					return nil, errImportTooLarge
+				}
+				if r.Problem != "" {
+					continue
+				}
+			}
+			if in.Folder != "" {
+				key := strings.ToLower(in.Folder)
+				folder, err := q.Store.PreviewShowFolder(ctx, lib.ID, in.SeriesKey, []string{in.Folder})
+				if err != nil {
+					return nil, err
+				}
+				if folder != in.Folder || folders[key] != "" && folders[key] != in.SeriesKey || series[in.SeriesKey] != "" && series[in.SeriesKey] != in.Folder {
+					r.Problem = "This show folder conflicts with another reservation."
+					continue
+				}
+				folders[key], series[in.SeriesKey] = in.SeriesKey, in.Folder
+			}
+
 			seen[e.Key()] = true
 		}
 	}
 	return rows, nil
 }
 
-func scanVideo(lib model.Library, root *os.Root, video diskName, others []diskName, site string) ImportRow {
+func scanVideo(ctx context.Context, lib model.Library, root *os.Root, video diskName, others []diskName, site string) ImportRow {
 	row := ImportRow{Path: video.name, Record: store.Import{Library: lib}}
 	var info, nfo model.Media
 	var bad string
 	for _, f := range append([]diskName{video}, others...) {
+		if ctx.Err() != nil {
+			return row
+		}
 		stat, err := archiveStat(root, f.name)
 		if err != nil || !stat.Mode().IsRegular() {
 			row.Problem = "A file cannot be read."
+			return row
+		}
+		if f.kind == filing.FileMedia && stat.Size() == 0 {
+			row.Problem = "The video file is empty."
 			return row
 		}
 		mark := stamp{name: f.name, info: stat}
@@ -253,7 +380,7 @@ func scanVideo(lib model.Library, root *os.Root, video diskName, others []diskNa
 				row.Problem = "A sidecar cannot be read or exceeds 4 MB."
 				return row
 			}
-			mark.digest = sha256.Sum256(data)
+			mark = metadata(lib, f.name, stat, data)
 			if f.kind == filing.FileInfo {
 				info, err = ytdlp.ArchivedMedia(data)
 				if err != nil {
@@ -284,7 +411,6 @@ func scanVideo(lib model.Library, root *os.Root, video diskName, others []diskNa
 			return row
 		}
 		row.Source = "File name"
-		row.Record.NameOnly = true
 		m = model.Media{Extractor: site, ID: match[1], Title: strings.TrimSpace(strings.TrimSuffix(base, match[0])), LiveStatus: model.LiveNone, Kind: model.KindVideo}
 	}
 	m.Channel = cmp.Or(m.Channel, nfo.Channel)
@@ -292,6 +418,10 @@ func scanVideo(lib model.Library, root *os.Root, video diskName, others []diskNa
 		row.Problem = "The metadata has an invalid identity or is too long."
 		return row
 	}
+	// A trimmed field can still point at megabytes of whitespace.
+	m.ID, m.Extractor = strings.Clone(m.ID), strings.Clone(m.Extractor)
+	m.ChannelID, m.Site = strings.Clone(m.ChannelID), strings.Clone(m.Site)
+	m.URL = strings.Clone(m.URL)
 	m.Title = cleanText(cmp.Or(m.Title, base))
 	m.Channel = cleanText(m.Channel)
 	m.Artist, m.Album, m.Track = cleanText(m.Artist), cleanText(m.Album), cleanText(m.Track)
@@ -321,6 +451,10 @@ func (row *ImportRow) readSeries(root *os.Root, nfo model.Media) {
 			folder = path.Dir(folder)
 		}
 		if folder != "." {
+			if !filing.SafeShowFolder(folder) {
+				row.Problem = "This folder cannot be used for a show."
+				return
+			}
 			in.Folder = folder
 		}
 		if nfo.Episode > 0 && nfo.Episode <= 999999 && nfo.Season >= 0 && nfo.Season <= 99999 {
@@ -356,19 +490,22 @@ func (row *ImportRow) readShowID(root *os.Root, title string) {
 		} else {
 			m.ChannelID = id
 		}
-		row.stamps = append(row.stamps, stamp{name: name, info: stat, digest: sha256.Sum256(data)})
+		row.stamps = append(row.stamps, metadata(row.Record.Library, name, stat, data))
 	}
 }
 
-func archiveRows(lib model.Library, root *os.Root, name string) []ImportRow {
+func archiveRows(ctx context.Context, lib model.Library, root *os.Root, name string) []ImportRow {
 	info, err := archiveStat(root, name)
 	data, readErr := readSidecar(lib, name)
 	if err != nil || readErr != nil || !info.Mode().IsRegular() {
 		return []ImportRow{{Path: name, Source: "archive.txt", Problem: "Cannot read archive.txt or it exceeds 4 MB."}}
 	}
-	marks := []stamp{{name: name, info: info, digest: sha256.Sum256(data)}}
+	marks := []stamp{metadata(lib, name, info, data)}
 	var rows []ImportRow
 	for line := range strings.SplitSeq(string(data), "\n") {
+		if ctx.Err() != nil {
+			break
+		}
 		fields := strings.Fields(line)
 		if len(fields) == 0 || strings.HasPrefix(fields[0], "#") {
 			continue
@@ -377,8 +514,9 @@ func archiveRows(lib model.Library, root *os.Root, name string) []ImportRow {
 		if len(fields) != 2 || !archiveSite.MatchString(strings.ToLower(fields[0])) || !validID(fields[1]) {
 			r.Problem = "Expected a site and an ID in archive.txt."
 		} else {
-			key := strings.ToLower(fields[0])
-			r.Record.Media = model.Media{Extractor: key, Site: key, ID: fields[1], Title: fields[1], LiveStatus: model.LiveNone, Kind: model.KindVideo}
+			key := strings.Clone(strings.ToLower(fields[0]))
+			id := strings.Clone(fields[1])
+			r.Record.Media = model.Media{Extractor: key, Site: key, ID: id, Title: id, LiveStatus: model.LiveNone, Kind: model.KindVideo}
 		}
 		rows = append(rows, r)
 		if len(rows) > maxImportRows {
@@ -390,7 +528,7 @@ func archiveRows(lib model.Library, root *os.Root, name string) []ImportRow {
 
 // RecordImport checks exactly the names shown. All disk work precedes the
 // database transaction, so a slow share cannot hold a SQLite writer.
-func (q *Queue) RecordImport(ctx context.Context, row ImportRow, manage bool) string {
+func (q *Queue) RecordImport(ctx context.Context, row ImportRow) string {
 	const changed = "A file changed or disappeared. Scan again."
 	in := row.Record
 	if row.Problem != "" || len(row.stamps) == 0 {
@@ -401,23 +539,70 @@ func (q *Queue) RecordImport(ctx context.Context, row ImportRow, manage bool) st
 		return "The library is unavailable."
 	}
 	defer func() { _ = root.Close() }()
-	for _, mark := range row.stamps {
+	in.Files = slices.Clone(in.Files)
+	for i, mark := range row.stamps {
 		if ctx.Err() != nil {
 			return "Stopped."
 		}
 		info, err := archiveStat(root, mark.name)
-		if err != nil || !info.Mode().IsRegular() || !os.SameFile(mark.info, info) || info.Size() != mark.info.Size() || !info.ModTime().Equal(mark.info.ModTime()) {
+		if err != nil || !info.Mode().IsRegular() || !os.SameFile(mark.info, info) || info.Size() != mark.info.Size() {
 			return changed
 		}
-		if mark.digest != [32]byte{} {
-			data, err := readSidecar(in.Library, mark.name)
-			if err != nil || sha256.Sum256(data) != mark.digest {
+		if delta := info.ModTime().Sub(mark.info.ModTime()); delta != 0 {
+			if ok, err := q.moveDisk.ClockCorrection(root, mark.name, delta); err != nil || !ok {
 				return changed
 			}
 		}
+		if mark.verify != nil && !mark.verify() {
+			return changed
+		}
+		if i < len(in.Files) {
+			in.Files[i].ModifiedAt = info.ModTime()
+		}
 	}
-	if err := q.Store.ImportOne(ctx, in, manage); err != nil {
+	if problem := q.checkImport(ctx, &in); problem != "" {
+		return problem
+	}
+	if err := q.Store.ImportOne(ctx, in); err != nil {
+		if len(in.Files) > 0 && errors.Is(err, store.ErrInUse) {
+			if why := q.checkImport(ctx, &in); why != "" {
+				return why
+			}
+		}
 		return "The video or a file is already in use, or the records changed. Scan again."
+	}
+	return ""
+}
+
+func (q *Queue) checkImport(ctx context.Context, in *store.Import) string {
+	if len(in.Files) == 0 {
+		return ""
+	}
+	claims, err := q.Store.ImportClaims(ctx, *in)
+	if err != nil {
+		return "Could not check the other files."
+	}
+	in.Checked = claims
+	for _, claim := range claims {
+		other := filing.Place{Library: model.Library{Path: claim.Root}, Path: claim.Path}
+		for _, f := range in.Files {
+			if ctx.Err() != nil {
+				return "Stopped."
+			}
+			if strings.EqualFold(path.Join(claim.Root, claim.Path), path.Join(in.Library.Path, f.Path)) {
+				return "A file may already belong to “" + claim.Title + "”."
+			}
+			if claim.Size >= 0 && claim.Size != f.Size {
+				continue
+			}
+			same, err := q.sameFile.MayBeAny(filing.Place{Library: in.Library, Path: f.Path}, []filing.Place{other})
+			if same {
+				return "A file may already belong to “" + claim.Title + "”."
+			}
+			if err != nil {
+				return "Could not check the files of “" + claim.Title + "”."
+			}
+		}
 	}
 	return ""
 }

@@ -63,6 +63,9 @@ out, which is what makes taking over at once safe.
   can take back what one had not written yet. A file and its folders are flushed before its name in
   staging goes, and staging is deleted only after every file was seen in the library with its size.
   A filing that finds one gone moves it again, or stops and keeps staging.
+- **A claim belongs to one job.** On disks without hard links, the job saves a random marker for
+  each destination in its journal before creating that name exclusively. It checks the marker
+  before renaming over it, including after a crash. An empty file proves nothing.
 - **An interrupted hard link can look like two files.** Some shares give each name its own file number.
   After a crash between linking and unlinking, matching file numbers prove the link. Otherwise dlish compares
   the contents. Equal bytes let it finish, but it records the destination as found before staging goes.
@@ -178,14 +181,16 @@ nobody wanted, because that is how a check knows what is new.
 The API holds a short-lived scan per question. Only the server remembers which files each row
 names. The queue reads a marked library through `os.Root`, ignoring links and hidden paths.
 It never runs yt-dlp. It reads only bounded metadata and uses actual directory entries for paths.
-At agreement it checks identity, size and exact modification time again, plus the content of
-identity sidecars. Disk reads hold no queue or database lock. Each item, its show membership
-and file records commit together. A failed row leaves the rest free to proceed. A restart loses
+At agreement it checks identity, size, time and metadata again. On shares that correct the
+clock it records the observed time after a correction of up to two seconds. Disk reads hold
+no queue or database lock. Each item, its show membership and file records commit together.
+A failed row leaves the rest free to proceed. A restart loses
 the preview and keeps the committed items. An archive-only identity is an ignored item.
 
-Imports default to `found = 1` for every file. Only an explicit choice for this scan grants
-the normal rights over the selected files, including their listed sidecars. Shared show files
-are never adopted. A missing video keeps its item ID and gains no rights from its earlier paths.
+Imports always set `found = 1`. Shared show files are never adopted. A missing video keeps its
+item ID and gains no rights from its earlier paths. Only listings write subscription choices.
+Imported copies do not count towards limits. The scan and agreement check for other owners,
+including pending destinations, and the transaction checks that those records still match.
 
 ## How an existing video moves
 
@@ -238,7 +243,7 @@ are never adopted. A missing video keeps its item ID and gains no rights from it
 - **The database first.** The item becomes a tombstone (`deleted`), and its file records stay until the
   files are gone. If dlish stops in between, the next round finishes it. If someone asks for the video
   again first, nothing is deleted yet. Files are not filed and deleted at the same time (`Queue.shelves`).
-- **Only files dlish manages.** `file.found` marks one that was in the library before dlish came to file
+- **Only dlish's own files.** `file.found` marks one that was in the library before dlish came to file
   it. That one stays, and so does one whose size or time has changed, a symlink, whatever else is in the
   folder, and what the show shares. The folder goes only when it is empty. The time is read back from the
   disk after filing, and 2 seconds of difference count as none, because FAT and some network shares round.

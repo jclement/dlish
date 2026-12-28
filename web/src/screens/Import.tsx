@@ -26,9 +26,12 @@ function ImportSheet({ close }: { close: () => void }) {
   const [folder, setFolder] = useState("");
   const [site, setSite] = useState("");
   const [picked, setPicked] = useState(new Set<number>());
-  const [manage, setManage] = useState(false);
   const [filter, search] = useState("");
-  const [page, setPage] = useState(0);
+  const [page, changePage] = useState(0);
+  function setPage(n: number) {
+    changePage(n);
+    if (dialog.current) dialog.current.scrollTop = 0;
+  }
   const [id, setId] = useState("");
   const url = `/imports/${id}`;
   const status = useQuery({
@@ -101,12 +104,12 @@ function ImportSheet({ close }: { close: () => void }) {
     >
       <div className="grid min-w-0 gap-4 p-4 md:p-6">
         <h2 id="import-title">Import from disk</h2>
+        <p>
+          dlish never changes, moves, renames, overwrites or deletes imported files, so delete them yourself
+          when you no longer want them.
+        </p>
         {!id && (
           <>
-            <p>
-              Find videos and sidecars in a library. Files stay where they are. Nothing is downloaded or
-              changed on disk.
-            </p>
             <label className="grid min-w-0 gap-1">
               Library to scan
               <select
@@ -175,7 +178,7 @@ function ImportSheet({ close }: { close: () => void }) {
                   value={filter}
                   onChange={(e) => {
                     search(e.target.value);
-                    setPage(0);
+                    changePage(0);
                   }}
                 />
                 {ready && (
@@ -192,6 +195,11 @@ function ImportSheet({ close }: { close: () => void }) {
                   >
                     {all && available.length ? "Clear matching" : "Select matching"} ({available.length})
                   </button>
+                )}
+                {matches.length > 50 && (
+                  <p aria-live="polite">
+                    Page {page + 1} of {Math.ceil(matches.length / 50)}
+                  </p>
                 )}
                 <ul className="grid min-w-0 divide-y divide-line">
                   {matches.slice(page * 50, page * 50 + 50).map(({ entry: e, i }) => (
@@ -225,8 +233,8 @@ function ImportSheet({ close }: { close: () => void }) {
                               ? "Recorded"
                               : done
                                 ? "Left out"
-                                : e.relink
-                                  ? "Update the existing record"
+                                : e.replaces.length > 0
+                                  ? `Replace these paths in the record only — ${e.replaces.join(", ")}`
                                   : e.source === "archive.txt"
                                     ? "Mark as seen"
                                     : "")}
@@ -257,18 +265,6 @@ function ImportSheet({ close }: { close: () => void }) {
         )}
       </div>
       <div className="sticky bottom-0 grid gap-3 border-t border-line bg-bg p-4">
-        {ready && rows.some((e, i) => picked.has(i) && e.source !== "archive.txt") && (
-          <label className="flex items-start gap-2 text-sm">
-            <input
-              type="checkbox"
-              className="mt-1"
-              checked={manage}
-              onChange={(e) => setManage(e.target.checked)}
-            />
-            Allow dlish to move or delete these videos and sidecars, including for subscription limits and
-            cleanup of old copies.
-          </label>
-        )}
         <div className="flex flex-wrap justify-end gap-2">
           <button type="button" className="btn" disabled={scan.isPending} onClick={close}>
             {busy ? "Stop" : done ? "Done" : "Cancel"}
@@ -288,7 +284,7 @@ function ImportSheet({ close }: { close: () => void }) {
               type="button"
               className="btn btn-go"
               disabled={!picked.size || save.isPending}
-              onClick={() => save.mutate({ rows: [...picked], manage })}
+              onClick={() => save.mutate({ rows: [...picked] })}
             >
               Import selected ({picked.size})
             </button>

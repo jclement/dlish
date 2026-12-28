@@ -653,8 +653,7 @@ type ImportScan struct {
 	Site      string `json:"site"`
 }
 type ImportChoice struct {
-	Rows   []int `json:"rows"`
-	Manage bool  `json:"manage"`
+	Rows []int `json:"rows"`
 }
 type ImportEntry struct {
 	Path     string   `json:"path"`
@@ -664,7 +663,7 @@ type ImportEntry struct {
 	Source   string   `json:"source"`
 	Sidecars []string `json:"sidecars"`
 	Problem  string   `json:"problem"`
-	Relink   bool     `json:"relink"`
+	Replaces []string `json:"replaces"`
 	Saved    bool     `json:"saved"`
 }
 type ImportStatus struct {

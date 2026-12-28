@@ -19,7 +19,7 @@ func OpenArchive(lib model.Library) (*os.Root, error) { return openLibrary(lib) 
 func ArchiveName(name string) (string, FileKind) {
 	ext := path.Ext(name)
 	base := strings.TrimSuffix(name, ext)
-	if ext == "" || name == showNFOName {
+	if ext == "" || strings.EqualFold(name, showNFOName) {
 		return "", ""
 	}
 	if ext == ".nfo" {
@@ -29,7 +29,7 @@ func ArchiveName(name string) (string, FileKind) {
 		return strings.TrimSuffix(name, ".info.json"), FileInfo
 	}
 	kind, _, ok := identify("media" + ext)
-	if !ok {
+	if !ok || kind == FileThumbnail && (strings.EqualFold(base, "poster") || strings.EqualFold(base, "fanart")) {
 		return "", ""
 	}
 
@@ -59,7 +59,7 @@ func ReadNFO(data []byte) (model.Media, error) {
 }
 
 // ShowIdentity reads the shared NFO as evidence only. No episode takes
-// ownership of this file, even when the person opts in.
+// ownership of this file.
 func ShowIdentity(data []byte, extractor string) string {
 	var n showNFO
 	if xml.Unmarshal(data, &n) != nil || n.UniqueID.Type != "Custom" {
@@ -70,4 +70,8 @@ func ShowIdentity(data []byte, extractor string) string {
 		return ""
 	}
 	return id
+}
+
+func SafeShowFolder(name string) bool {
+	return name != "" && len(name) <= 255 && finishSegment(clean(name)) == name
 }

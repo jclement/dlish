@@ -36,7 +36,7 @@ same-origin and carry `Content-Type: application/json`, also when they have no b
 | `DELETE /moves` | → `Status` | Dismiss completed results. Paused moves stay on record |
 | `POST /imports` | `ImportScan` → `ImportStatus` | Start a read-only scan. The folder is relative to the library. Empty means the whole library |
 | `GET /imports/{id}` | → `ImportStatus` | Poll for scanning, ready, saving or done. Check each entry for problems. Previews and reports expire after an hour |
-| `POST /imports/{id}` | `ImportChoice` | Accept selected zero-based row numbers once. Only `manage: true` gives permission for later file operations |
+| `POST /imports/{id}` | `ImportChoice` | Accept selected zero-based row numbers once. Imported files always stay under your control |
 | `DELETE /imports/{id}` | | Stop and discard this scan. Completed entries stay |
 | `POST /delete-preview` | `DeleteScope` → `DeletePlan` | What deleting videos, subscriptions and shows on disk would do: which videos go, which need a choice, and which stay and why. `has_files` says whether files of a video go. Looks at every file and changes nothing. `CONFLICT` if a library is away or nothing is left to delete |
 | `POST /deletions` | `DeleteRequest` → `Status` | Does it, for the videos in `agreed`. `agreed` names each video by `item_id`, `key` and `has_files` as the plan had them. Subscriptions end and downloads stop at once; the files go afterwards, and `Status.deleting` says how far that is. If it would not do exactly what `agreed` says, the answer is `CONFLICT` with a fresh plan in `error.delete`, and nothing changes |
