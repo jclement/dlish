@@ -32,6 +32,15 @@ type Deleted struct {
 // Delete deletes a video's files and keeps its entry, so that it is not fetched again unless someone
 // asks. A *Refusal explains why not.
 func (q *Queue) Delete(ctx context.Context, itemID int64) (Deleted, error) {
+	// Signal before waiting for shelves. A move can then restore the old
+	// names before deletion examines them. Release before deleteNow locks.
+	defer q.requestDeletion(itemID)()
+	q.shelves.RLock()
+	recoveryErr := q.awaitingRecovery(ctx, itemID)
+	q.shelves.RUnlock()
+	if recoveryErr != nil {
+		return Deleted{}, recoveryErr
+	}
 	item, err := q.Store.GetItem(ctx, itemID)
 	if err != nil {
 		return Deleted{}, err
@@ -90,6 +99,11 @@ func whyNone(fates []filing.Fate) string {
 // TakeOff notes that a video whose files are all gone is no longer on disk. It leaves Watch and can be
 // downloaded again. A *Refusal explains why not.
 func (q *Queue) TakeOff(ctx context.Context, itemID int64) error {
+	q.shelves.RLock()
+	defer q.shelves.RUnlock()
+	if err := q.awaitingRecovery(ctx, itemID); err != nil {
+		return err
+	}
 	item, err := q.Store.GetItem(ctx, itemID)
 	if err != nil {
 		return err
@@ -585,4 +599,12 @@ func (q *Queue) membersOnly(r *run, err error) error {
 	}
 	r.item.Media.IsMembersOnly = true
 	return cmp.Or(q.leaveUnwanted(r), err)
+}
+
+func (q *Queue) awaitingRecovery(ctx context.Context, id int64) error {
+	pending, err := q.Store.PendingRename(ctx, id)
+	if pending {
+		return &Refusal{Known: true, Text: "This video is still moving. Try again when it finishes."}
+	}
+	return err
 }

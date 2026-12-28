@@ -202,6 +202,8 @@ func (q *Queue) wantAgain(ctx context.Context, item store.Item, media model.Medi
 // CheckStillThere looks for the video of an item dlish has, and marks it missing if it is gone. If
 // the library is not mounted it changes nothing.
 func (q *Queue) CheckStillThere(ctx context.Context, item store.Item) (store.Item, error) {
+	q.shelves.RLock()
+	defer q.shelves.RUnlock()
 	if item.State != model.ItemHave {
 		return item, nil
 	}
@@ -220,6 +222,9 @@ func (q *Queue) CheckStillThere(ctx context.Context, item store.Item) (store.Ite
 		_, statErr := os.Lstat(filepath.Join(library.Path, filepath.FromSlash(file.Path)))
 		if !errors.Is(statErr, os.ErrNotExist) || filing.CheckMounted(library.Path) != nil {
 			return item, nil
+		}
+		if pending, err := q.Store.PendingRename(ctx, item.ID); err != nil || pending {
+			return item, err
 		}
 		if err := q.Store.MarkMissing(ctx, item.ID); err != nil {
 			return item, err

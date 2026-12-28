@@ -480,6 +480,9 @@ func (q *Queue) rest(ctx context.Context) {
 // deleteNext deletes one video and notes what became of it. It reports false if that has to wait. If that is because
 // a library is away, Deletion says so.
 func (q *Queue) deleteNext(ctx context.Context, video store.Waiting, away map[int64]bool) (isDone bool, err error) {
+	if pending, err := q.Store.PendingRename(ctx, video.ItemID); err != nil || pending {
+		return false, err
+	}
 	// Since the round began someone may have asked for it, or stopped the deleting.
 	if isDoomed, err := q.Store.IsDoomed(ctx, video.ItemID); err != nil || !isDoomed {
 		return err == nil, err

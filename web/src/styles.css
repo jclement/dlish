@@ -227,6 +227,23 @@
       padding-bottom: 76px;
     }
   }
+  @media (width < 30rem) {
+    body:has(.selection-bar) {
+      padding-bottom: 60px;
+    }
+    .selection-bar [role="status"] {
+      flex-basis: 100%;
+      order: -1;
+      text-align: center;
+    }
+    .selection-bar .wrap {
+      justify-content: space-between;
+    }
+    .selection-bar .btn {
+      padding-inline: 8px;
+      min-width: 44px;
+    }
+  }
   .deleting {
     appearance: none;
     width: 160px;

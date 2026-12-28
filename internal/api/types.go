@@ -24,6 +24,7 @@ type Error struct {
 	Detail string `json:"detail,omitempty"`
 	// Keep is set if a change was refused because it would delete videos nobody agreed to: what it comes to now.
 	Keep *KeepPreview `json:"keep,omitempty"`
+	Move *MovePlan    `json:"move,omitempty"`
 	// Delete is set if a deletion was refused because it would not do what the person was shown: what it comes to now.
 	Delete *DeletePlan `json:"delete,omitempty"`
 }
@@ -64,6 +65,7 @@ type Status struct {
 	Paused    bool            `json:"paused"`
 	Ytdlp     YtdlpStatus     `json:"ytdlp"`
 	Libraries []LibraryHealth `json:"libraries"`
+	Moving    *Moving         `json:"moving,omitempty"`
 	// Deleting is set while videos are being deleted, and after that until someone has read what did not go.
 	Deleting *Deleting `json:"deleting,omitempty"`
 }
@@ -607,4 +609,36 @@ type Settings struct {
 type Cookies struct {
 	Site     string     `json:"site"`
 	LastOKAt *time.Time `json:"last_ok_at"`
+}
+
+// ---- Re-filing ----
+
+type MoveScope struct {
+	LibraryID int64        `json:"library_id,omitempty"`
+	Selection *DeleteScope `json:"selection,omitempty"`
+	Target    int64        `json:"target,omitempty"`
+	Rules     bool         `json:"rules,omitempty"`
+}
+type MoveRequest struct {
+	Scope MoveScope `json:"scope"`
+	Token string    `json:"token"`
+}
+type MovePlan struct {
+	Videos []MoveVideo `json:"videos"`
+	Stay   int         `json:"stay"`
+	Token  string      `json:"token"`
+}
+type MoveVideo struct {
+	ID    int64  `json:"id"`
+	Title string `json:"title"`
+	From  string `json:"from"`
+	To    string `json:"to"`
+	Why   string `json:"why"`
+}
+type Moving struct {
+	Total    int      `json:"total"`
+	Waiting  int      `json:"waiting"`
+	Moved    int      `json:"moved"`
+	Problem  string   `json:"problem,omitempty"`
+	Problems []string `json:"problems"`
 }

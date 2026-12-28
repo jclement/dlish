@@ -1,4 +1,5 @@
 // The two ways to be done with a show, side by side: stop following it, or delete it with its files.
+
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { request } from "../api/client";
@@ -7,6 +8,7 @@ import { keys } from "../api/queries";
 import { watchKey } from "../api/watch";
 import { toast, toastError } from "../ui/messages";
 import { DeleteQuestion } from "./DeleteQuestion";
+import { Refile } from "./Refile";
 
 export function EndShow({
   title,
@@ -41,6 +43,9 @@ export function EndShow({
       aria-label="Stop or delete"
       className="mt-7 grid gap-x-5 gap-y-4 border-t border-line pt-4.5 sm:grid-cols-2"
     >
+      <div className="sm:col-span-2">
+        <Refile scope={{ selection: scope }} />
+      </div>
       {subscription && (
         <div>
           <button type="button" className="btn" disabled={end.isPending} onClick={() => end.mutate()}>

@@ -30,6 +30,7 @@ export interface Error {
    * Keep is set if a change was refused because it would delete videos nobody agreed to: what it comes to now.
    */
   keep?: KeepPreview;
+  move?: MovePlan;
   /**
    * Delete is set if a deletion was refused because it would not do what the person was shown: what it comes to now.
    */
@@ -73,6 +74,7 @@ export interface Status {
   paused: boolean;
   ytdlp: YtdlpStatus;
   libraries: LibraryHealth[];
+  moving?: Moving;
   /**
    * Deleting is set while videos are being deleted, and after that until someone has read what did not go.
    */
@@ -752,6 +754,35 @@ export interface Settings {
 export interface Cookies {
   site: string;
   last_ok_at?: string;
+}
+export interface MoveScope {
+  library_id?: number /* int64 */;
+  selection?: DeleteScope;
+  target?: number /* int64 */;
+  rules?: boolean;
+}
+export interface MoveRequest {
+  scope: MoveScope;
+  token: string;
+}
+export interface MovePlan {
+  videos: MoveVideo[];
+  stay: number /* int */;
+  token: string;
+}
+export interface MoveVideo {
+  id: number /* int64 */;
+  title: string;
+  from: string;
+  to: string;
+  why: string;
+}
+export interface Moving {
+  total: number /* int */;
+  waiting: number /* int */;
+  moved: number /* int */;
+  problem?: string;
+  problems: string[];
 }
 
 //////////

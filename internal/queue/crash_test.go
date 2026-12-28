@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -49,6 +50,7 @@ func runUntilCrash(dir, bin, at string) error {
 	if err != nil {
 		return err
 	}
+	q.moveDisk = moveTestDisk(os.Getenv(moveWorld))
 	q.updates.checked = time.Now()
 	reached := map[string]int{} // one job, so one goroutine at a time
 	q.crashAt = func(stage string) {
@@ -58,8 +60,20 @@ func runUntilCrash(dir, bin, at string) error {
 			select {}
 		}
 	}
+	// Run only the move worker. Killing an unrelated library health check
+	// mid-write would leave its own probe in the staging directory.
+	if strings.HasPrefix(at, "move ") {
+		work, err := db.NextMove(ctx)
+		if err != nil {
+			return err
+		}
+		return q.moveOne(ctx, work)
+	}
 	go func() {
 		for ; ctx.Err() == nil; time.Sleep(20 * time.Millisecond) {
+			if r, err := db.MoveReport(ctx); err == nil && r.Waiting > 0 {
+				continue
+			}
 			if left, err := db.ListJobs(ctx, 1, model.JobQueued, model.JobRunning, model.JobWaiting, model.JobNeedsUser); err == nil && len(left) == 0 {
 				cancel()
 			}

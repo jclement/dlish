@@ -211,7 +211,7 @@ func (q *Queue) file(r *run, library model.Library) error {
 	if err != nil {
 		return err
 	}
-	journal := watchedJournal{Journal: q.Store.FilingJournal(r.job), saved: func() { q.crashAt("journal") }}
+	journal := q.noteFolders(ctx, library, watchedJournal{Journal: q.Store.FilingJournal(r.job), saved: func() { q.crashAt("journal") }})
 	result, err := filing.Apply(ctx, r.job.ID, request, journal)
 	var already *filing.AlreadyFiledError
 	if errors.As(err, &already) {

@@ -139,7 +139,7 @@ func (s *Server) putLibrary(_ http.ResponseWriter, r *http.Request) (any, error)
 		if busy, err := s.Store.LibraryBusy(r.Context(), id); err != nil {
 			return nil, err
 		} else if busy {
-			return nil, conflict("Downloads are still on their way to this library. Let them finish or cancel them, then change its folder.")
+			return nil, conflict("Downloads or moves are still using this library. Let them finish or stop them, then change its folder.")
 		}
 		if err := openLibraryFolder(library.Path); err != nil {
 			return nil, err

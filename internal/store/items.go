@@ -134,13 +134,14 @@ func findItem(ctx context.Context, q querier, extractor, videoID string) (Item, 
 
 // ItemQuery selects items. Zero values do not filter.
 type ItemQuery struct {
-	Search    string // part of a title or channel, or a whole video ID
-	States    []model.ItemState
-	LibraryID int64
-	ShowID    int64 // listed by this show, whoever files them
-	BeforeID  int64 // for the next page: the last ID of this one
-	Offset    int   // or how many to pass over
-	Limit     int   // zero means 100
+	IncludeWantedCopies bool   // also include cancelled downloads with a copy still on disk
+	Search              string // part of a title or channel, or a whole video ID
+	States              []model.ItemState
+	LibraryID           int64
+	ShowID              int64 // listed by this show, whoever files them
+	BeforeID            int64 // for the next page: the last ID of this one
+	Offset              int   // or how many to pass over
+	Limit               int   // zero means 100
 	// LastChanged orders by when an item last changed, such as when its video arrived, instead of
 	// by when it was added. Items added together stay in the order they were given.
 	LastChanged bool
@@ -154,7 +155,11 @@ func (query ItemQuery) where() (string, []any) {
 		args = append(args, pattern, pattern, query.Search)
 	}
 	if len(query.States) > 0 {
-		where = append(where, "state IN ("+placeholders(len(query.States))+")")
+		states := "state IN (" + placeholders(len(query.States)) + ")"
+		if query.IncludeWantedCopies {
+			states = "(" + states + " OR (state='wanted' AND EXISTS (SELECT 1 FROM file WHERE item_id=item.id AND kind<>'old')))"
+		}
+		where = append(where, states)
 		for _, state := range query.States {
 			args = append(args, state)
 		}
@@ -304,44 +309,62 @@ func (s *Store) AllocateEpisodes(ctx context.Context, seriesKey string, siteNumb
 		return nil, errors.New("allocating episodes: a series needs a key")
 	}
 	items := make([]Item, len(ids))
-	err := s.inTx(ctx, func(tx *sql.Tx) error {
-		order := make([]int, len(ids))
-		for i, id := range ids {
-			item, err := getItem(ctx, tx, id)
-			if err != nil {
-				return fmt.Errorf("item %d: %w", id, err)
-			}
-			items[i], order[i] = item, i
-		}
-		slices.SortStableFunc(order, func(a, b int) int { return items[a].episodeDate().Compare(items[b].episodeDate()) })
-		for _, i := range order {
-			if items[i].Episode != 0 {
-				continue
-			}
-			numbering, err := numberingOf(ctx, tx, seriesKey, siteNumbers, items[i].Media)
-			if err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, "INSERT INTO series (series_key, numbering) VALUES (?, ?) ON CONFLICT DO NOTHING",
-				seriesKey, numbering); err != nil {
-				return err
-			}
-			season, episode, err := nextNumber(ctx, tx, seriesKey, numbering, items[i].Media, items[i].episodeDate())
-			if err != nil {
-				return err
-			}
-			if err := execOne(ctx, tx, "UPDATE item SET series_key = ?, season = ?, episode = ? WHERE id = ? AND episode IS NULL",
-				seriesKey, season, episode, items[i].ID); err != nil {
-				return fmt.Errorf("item %d: %w", items[i].ID, err)
-			}
-			items[i].SeriesKey, items[i].Season, items[i].Episode = seriesKey, season, episode
-		}
-		return nil
-	})
+	err := s.inTx(ctx, func(tx *sql.Tx) error { return allocateEpisodes(ctx, tx, seriesKey, siteNumbers, ids, items) })
+
 	if err != nil {
 		return nil, fmt.Errorf("allocating episodes: %w", err)
 	}
 	return items, nil
+}
+
+// PreviewEpisodes runs the batch allocator in a transaction that never commits.
+// In particular, two new episodes on one day must not preview the same number.
+func (s *Store) PreviewEpisodes(ctx context.Context, key string, site bool, ids []int64) ([]Item, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	items := make([]Item, len(ids))
+	if err = allocateEpisodes(ctx, tx, key, site, ids, items); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+func allocateEpisodes(ctx context.Context, tx *sql.Tx, seriesKey string, siteNumbers bool, ids []int64, items []Item) error {
+	order := make([]int, len(ids))
+	for i, id := range ids {
+		item, err := getItem(ctx, tx, id)
+		if err != nil {
+			return fmt.Errorf("item %d: %w", id, err)
+		}
+		items[i], order[i] = item, i
+	}
+	slices.SortStableFunc(order, func(a, b int) int { return items[a].episodeDate().Compare(items[b].episodeDate()) })
+	for _, i := range order {
+		if items[i].Episode != 0 {
+			continue
+		}
+		numbering, err := numberingOf(ctx, tx, seriesKey, siteNumbers, items[i].Media)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO series (series_key, numbering) VALUES (?, ?) ON CONFLICT DO NOTHING",
+			seriesKey, numbering); err != nil {
+			return err
+		}
+		season, episode, err := nextNumber(ctx, tx, seriesKey, numbering, items[i].Media, items[i].episodeDate())
+		if err != nil {
+			return err
+		}
+		if err := execOne(ctx, tx, "UPDATE item SET series_key = ?, season = ?, episode = ? WHERE id = ? AND episode IS NULL",
+			seriesKey, season, episode, items[i].ID); err != nil {
+			return fmt.Errorf("item %d: %w", items[i].ID, err)
+		}
+		items[i].SeriesKey, items[i].Season, items[i].Episode = seriesKey, season, episode
+	}
+	return nil
 }
 
 // PreviewEpisode returns the number a video would get now, without taking it. date is when it was
@@ -467,17 +490,26 @@ func (s *Store) PreviewShowFolder(ctx context.Context, libraryID int64, seriesKe
 	if err == nil || !errors.Is(err, sql.ErrNoRows) {
 		return folder, err
 	}
+	name, err := s.RenamedFolder(ctx, libraryID, seriesKey, candidates)
+	if errors.Is(err, ErrDuplicate) {
+		return "", nil
+	}
+	return name, err
+}
+
+// RenamedFolder ignores the series' own reservation, but no other show's.
+func (s *Store) RenamedFolder(ctx context.Context, libraryID int64, seriesKey string, candidates []string) (string, error) {
 	for _, candidate := range candidates {
 		var taken bool
-		if err := s.db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM show_folder WHERE library_id = ? AND folder_key = ?)",
-			libraryID, strings.ToLower(candidate)).Scan(&taken); err != nil {
+		if err := s.db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM show_folder WHERE library_id = ? AND folder_key = ? AND series_key <> ?)",
+			libraryID, strings.ToLower(candidate), seriesKey).Scan(&taken); err != nil {
 			return "", fmt.Errorf("looking for a show folder: %w", err)
 		}
 		if !taken {
 			return candidate, nil
 		}
 	}
-	return "", nil
+	return "", ErrDuplicate
 }
 
 // ---- Files ----

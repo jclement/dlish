@@ -15,6 +15,9 @@ that Jellyfin reads without a plugin.
   title first, and a file you put in or changed yourself stays, always.
 - **Libraries and rules.** "If the channel is X or Y, file it in Kids." First match wins, and dlish
   always shows which rule matched and why.
+- **Move videos.** Open a library or show, or select videos in Watch and choose Move.
+  Review the old and new paths before applying current names, current rules or a different library.
+  dlish keeps your position. Other players may forget it. Between libraries, leave room for a copy of the largest video and its sidecars.
 - **An archive that outlives the app.** Video, metadata, artwork and subtitles as ordinary files.
 - **Watch it here.** Shows and videos with pictures, a player that goes on where you stopped, on any
   device, with captions, chapters and the next episode. Every current browser can play every video.

@@ -125,6 +125,7 @@ func (w *world) open(dir string) {
 		Gap: func() time.Duration { return time.Millisecond }})
 	w.must(err)
 	w.queue.schedule.poll, w.queue.schedule.health = 20*time.Millisecond, 100*time.Millisecond
+	w.queue.moveDisk = moveTestDisk(os.Getenv(moveWorld))
 	w.queue.updates.checked = time.Now() // no update unless a test wants one
 }
 

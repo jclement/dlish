@@ -61,6 +61,8 @@ func (e *AlreadyFiledError) Error() string { return "this video is already filed
 // journalEntry is what Journal stores. Step is the move that may have started: earlier ones are
 // finished, later ones are untouched.
 type journalEntry struct {
+	Pending    bool     `json:"pending,omitempty"`
+	Undo       bool     `json:"undo,omitempty"`
 	LibraryID  int64    `json:"library_id"`
 	Staging    string   `json:"staging"`
 	ShowFolder string   `json:"show_folder,omitempty"`
@@ -459,7 +461,7 @@ func (f *filer) sameVideo(folder string, names []string, media model.Media) bool
 func (f *filer) place(staging string, move *Move, mayHaveBegun bool) error {
 	from := path.Join(staging, move.From)
 	if folder := path.Dir(move.To); folder != "." {
-		if err := f.root.MkdirAll(folder, folderMode); err != nil {
+		if err := f.folders(folder); err != nil {
 			return fmt.Errorf("creating folder: %w", err)
 		}
 	}

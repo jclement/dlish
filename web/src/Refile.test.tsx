@@ -1,0 +1,54 @@
+import { act, screen, waitFor, within } from "@testing-library/react";
+import { expect, it } from "vitest";
+import { openApp } from "./test-app";
+
+it("asks before moving a show and reports the result", async () => {
+  const { user, requests, world } = openApp("/subscriptions?show=117");
+  await user.click(await screen.findByRole("button", { name: "Move videos" }));
+  const sheet = within(await screen.findByRole("dialog"));
+  expect(await sheet.findByText(/other players/i)).toBeDefined();
+  await user.selectOptions(sheet.getByLabelText("Move action"), "rules");
+  expect(sheet.getByText(/first matching rule/)).toBeDefined();
+  await user.selectOptions(sheet.getByLabelText("Move action"), "another");
+  await user.selectOptions(sheet.getByLabelText("Target library"), "2");
+  const yes = await sheet.findByRole("button", { name: "Move" });
+  expect(requests).not.toContain("POST /api/v1/moves");
+  await waitFor(() => expect((yes as HTMLButtonElement).disabled).toBe(false), { timeout: 2000 });
+  await user.click(yes);
+  await screen.findByRole("button", { name: "Stop moving" });
+  act(() => world.tick());
+  await user.click(screen.getByRole("button", { name: "Stop moving" }));
+  expect(await screen.findByText(/Moved 1 of/)).toBeDefined();
+  await user.click(screen.getByRole("button", { name: "Dismiss move report" }));
+  await waitFor(() => expect(screen.queryByText(/Moved 1 of/)).toBeNull());
+});
+
+it("replaces a stale Watch preview and waits for a new answer", async () => {
+  const { user, world, requests } = openApp("/watch");
+  const everything = within(await screen.findByRole("region", { name: "Everything" }));
+  await user.click(await everything.findByRole("button", { name: "Select" }));
+  await user.click(await screen.findByRole("checkbox", { name: "Otter & Bean" }));
+  const handle = world.handle.bind(world);
+  world.handle = async (request) => {
+    const answer = await handle(request);
+    if (!request.url.endsWith("/move-preview")) return answer;
+    const { data } = await answer.json();
+    data.token = "old";
+    data.videos = [{ id: 1, title: "An earlier list", from: "old", to: "new", why: "" }];
+    return Response.json({ data });
+  };
+  await user.click(screen.getByRole("button", { name: "Move" }));
+  const sheet = within(await screen.findByRole("dialog"));
+  await sheet.findByText("An earlier list");
+  await user.selectOptions(sheet.getByLabelText("Move action"), "another");
+  expect(sheet.queryByText("An earlier list")).toBeNull();
+  await user.selectOptions(sheet.getByLabelText("Target library"), "2");
+  const go = await sheet.findByRole("button", { name: "Move" });
+  await waitFor(() => expect((go as HTMLButtonElement).disabled).toBe(false), { timeout: 2000 });
+  await user.click(go);
+  await sheet.findByText(/The list changed/);
+  expect(sheet.queryByText("An earlier list")).toBeNull();
+  expect((sheet.getByRole("button", { name: "Move" }) as HTMLButtonElement).disabled).toBe(true);
+  await user.click(sheet.getByRole("button", { name: "Go back" }));
+  expect(requests.filter((request) => request === "POST /api/v1/moves")).toHaveLength(1);
+});
