@@ -65,7 +65,10 @@ out, which is what makes taking over at once safe.
   A filing that finds one gone moves it again, or stops and keeps staging.
 - **A claim belongs to one job.** On disks without hard links, the job saves a random marker for
   each destination in its journal before creating that name exclusively. It checks the marker
-  before renaming over it, including after a crash. An empty file proves nothing.
+  before renaming over it. Recovery accepts an empty, zero-filled or truncated marker only
+  up to the marker length and only if the journal recorded a free name. For older journals,
+  only the interrupted step can have left an empty claim, and never assume so for a file
+  the plan would have kept.
 - **An interrupted hard link can look like two files.** Some shares give each name its own file number.
   After a crash between linking and unlinking, matching file numbers prove the link. Otherwise dlish compares
   the contents. Equal bytes let it finish, but it records the destination as found before staging goes.
@@ -189,8 +192,10 @@ the preview and keeps the committed items. An archive-only identity is an ignore
 
 Imports always set `found = 1`. Shared show files are never adopted. A missing video keeps its
 item ID and gains no rights from its earlier paths. Only listings write subscription choices.
-Imported copies do not count towards limits. The scan and agreement check for other owners,
-including pending destinations, and the transaction checks that those records still match.
+An explicitly requested video with found media takes no place in a subscription limit.
+A nested or unsafe show folder never becomes the name for future downloads. Each preview
+and agreement reads the possible owners once. The transaction checks indexed names and sizes
+and looks for new filing jobs or moves before it records each video.
 
 ## How an existing video moves
 

@@ -23,6 +23,10 @@ func (w *world) putImport(name, data string) string {
 	return file
 }
 
+func (q *Queue) RecordImport(ctx context.Context, r ImportRow) string {
+	return q.Importer(ctx, []ImportRow{r})(r)
+}
+
 func (w *world) scanImport() []ImportRow {
 	rows, err := w.queue.ScanImport(w.t.Context(), w.library, "", "youtube", func(int) {})
 	w.must(err)
@@ -347,16 +351,52 @@ func TestImportFolders(t *testing.T) {
 	ctx := t.Context()
 	w.library.Layout = model.LayoutShow
 	w.must(w.store.UpdateLibrary(ctx, w.library))
-	for _, folder := range []string{"TV/Show", "Taken"} {
-		w.putImport(folder+"/Season 01/One.mp4", "movie")
-		w.putImport(folder+"/Season 01/One.info.json", `{"extractor":"youtube","id":"one","channel_id":"UCfilms","channel":"Films"}`)
-	}
+	w.putImport("Taken/Season 01/One.mp4", "movie")
+	w.putImport("Taken/Season 01/One.info.json", `{"extractor":"youtube","id":"one","channel_id":"UCfilms","channel":"Films"}`)
 	_, err := w.store.ClaimShowFolder(ctx, w.library.ID, "other", []string{"Taken"})
 	w.must(err)
 	for _, r := range w.scanImport() {
 		if !strings.Contains(r.Problem, "folder") {
 			t.Error(r.Path, r.Problem)
 		}
+	}
+}
+
+func TestImportNestedShow(t *testing.T) {
+	for _, folder := range []string{"Show/2024", "YouTube/Show", "Show Two.", "TV/Show/Season 01"} {
+		t.Run(folder, func(t *testing.T) {
+			w := newWorld(t)
+			ctx := t.Context()
+			w.library.Layout = model.LayoutShow
+			w.must(w.store.UpdateLibrary(ctx, w.library))
+			w.putImport(folder+"/One.mp4", "video")
+			w.putImport(folder+"/One.info.json", `{"extractor":"youtube","id":"one","channel_id":"UCfilms","channel":"Films"}`)
+			r := w.scanImport()[0]
+			if why := w.queue.RecordImport(ctx, r); why != "" {
+				t.Fatal(r.Problem, why)
+			}
+			item, err := w.store.FindItem(ctx, "youtube", "one")
+			w.must(err)
+			if item.SeriesKey != "" || item.ShowID == 0 || r.Record.Folder != "" {
+				t.Fatal(item)
+			}
+			if _, err := w.store.ShowFolder(ctx, store.ShowPlace{LibraryID: w.library.ID, SeriesKey: "youtube:channel:UCfilms"}); !errors.Is(err, store.ErrNotFound) {
+				t.Fatal(err)
+			}
+			m := item.Media
+			m.ID = "next"
+			next, err := w.queue.Add(ctx, m, store.Route{LibraryID: w.library.ID}, 0, false)
+			w.must(err)
+			req, err := w.queue.reserve(ctx, next, w.library)
+			w.must(err)
+			job, err := w.store.ClaimJob(ctx, time.Minute, "", store.Skip{})
+			w.must(err)
+			dir, err := filing.PrepareStaging(w.library, job.ID, m)
+			w.must(err)
+			w.must(os.WriteFile(filepath.Join(dir, "media.mp4"), []byte("next episode"), 0600))
+			_, err = filing.Apply(ctx, job.ID, req, w.store.FilingJournal(job))
+			w.must(err)
+		})
 	}
 }
 
@@ -455,6 +495,7 @@ func TestImportRecordedNameChangedSize(t *testing.T) {
 		t.Fatal(why)
 	}
 	w.putImport("Ferry [one].mp4", "larger movie")
+	w.putImport("archive.txt", strings.Repeat("x", maxSidecar+1))
 	rows, err := w.queue.ScanImport(ctx, outer, "", "vimeo", func(int) {})
 	w.must(err)
 	if !strings.Contains(rows[0].Problem, "Ferry") {
@@ -472,6 +513,20 @@ func TestImportMayBeAnotherFile(t *testing.T) {
 	w.putImport("Trip [two].mp4", "other")
 	w.queue.sameFile = func(os.FileInfo, os.FileInfo) bool { return false }
 	if why := w.scanImport()[1].Problem; !strings.Contains(why, "Ferry") {
+		t.Fatal(why)
+	}
+}
+
+func TestImportBatchOwners(t *testing.T) {
+	w := newWorld(t)
+	w.putImport("First [a].mp4", "video")
+	w.putImport("Second [b].mp4", "other")
+	rows := w.scanImport()
+	record := w.queue.Importer(t.Context(), rows)
+	if why := record(rows[0]); why != "" {
+		t.Fatal(why)
+	}
+	if why := record(rows[1]); !strings.Contains(why, "First") {
 		t.Fatal(why)
 	}
 }

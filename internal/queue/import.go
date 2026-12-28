@@ -278,6 +278,10 @@ func (q *Queue) reviewImport(ctx context.Context, lib model.Library, rows []Impo
 	if err != nil {
 		return nil, errors.New("could not check the library records. Try again")
 	}
+	owners, err := q.importOwners(ctx, rows)
+	if err != nil {
+		return nil, errors.New("could not check file owners. Try again")
+	}
 	seen := map[string]bool{}
 	folders, series := map[string]string{}, map[string]string{}
 	for i, e := range entries {
@@ -326,8 +330,7 @@ func (q *Queue) reviewImport(ctx context.Context, lib model.Library, rows []Impo
 				}
 			}
 			if len(in.Files) > 0 {
-				r.Problem = q.checkImport(ctx, in)
-				in.Checked = nil
+				r.Problem = q.checkImport(ctx, in, owners)
 				budget -= len(r.Problem)
 				if budget < 0 {
 					return nil, errImportTooLarge
@@ -450,11 +453,9 @@ func (row *ImportRow) readSeries(root *os.Root, nfo model.Media) {
 		if seasonFolder.MatchString(path.Base(folder)) {
 			folder = path.Dir(folder)
 		}
-		if folder != "." {
-			if !filing.SafeShowFolder(folder) {
-				row.Problem = "This folder cannot be used for a show."
-				return
-			}
+		// A nested archive can join the show without choosing a name
+		// that future downloads would be unable to use.
+		if filing.SafeShowFolder(folder) {
 			in.Folder = folder
 		}
 		if nfo.Episode > 0 && nfo.Episode <= 999999 && nfo.Season >= 0 && nfo.Season <= 99999 {
@@ -526,9 +527,34 @@ func archiveRows(ctx context.Context, lib model.Library, root *os.Root, name str
 	return rows
 }
 
-// RecordImport checks exactly the names shown. All disk work precedes the
+func (q *Queue) importOwners(ctx context.Context, rows []ImportRow) (*store.ImportOwners, error) {
+	var files []store.File
+	var root string
+	for _, r := range rows {
+		if len(r.Record.Files) == 0 || r.Problem != "" {
+			continue
+		}
+		root = r.Record.Library.Path
+		files = append(files, r.Record.Files...)
+	}
+	return q.Store.ImportOwners(ctx, root, files)
+}
+
+// Importer takes a fresh view at agreement. Each selected row is checked
+// against that view and the rows already committed by this import.
+func (q *Queue) Importer(ctx context.Context, rows []ImportRow) func(ImportRow) string {
+	owners, err := q.importOwners(ctx, rows)
+	return func(row ImportRow) string {
+		if err != nil {
+			return "Could not check file owners. Scan again."
+		}
+		return q.recordImport(ctx, row, owners)
+	}
+}
+
+// recordImport checks exactly the names shown. All disk work precedes the
 // database transaction, so a slow share cannot hold a SQLite writer.
-func (q *Queue) RecordImport(ctx context.Context, row ImportRow) string {
+func (q *Queue) recordImport(ctx context.Context, row ImportRow, owners *store.ImportOwners) string {
 	const changed = "A file changed or disappeared. Scan again."
 	in := row.Record
 	if row.Problem != "" || len(row.stamps) == 0 {
@@ -560,32 +586,23 @@ func (q *Queue) RecordImport(ctx context.Context, row ImportRow) string {
 			in.Files[i].ModifiedAt = info.ModTime()
 		}
 	}
-	if problem := q.checkImport(ctx, &in); problem != "" {
+	in.Owners = owners
+	if problem := q.checkImport(ctx, &in, owners); problem != "" {
 		return problem
 	}
 	if err := q.Store.ImportOne(ctx, in); err != nil {
-		if len(in.Files) > 0 && errors.Is(err, store.ErrInUse) {
-			if why := q.checkImport(ctx, &in); why != "" {
-				return why
-			}
-		}
 		return "The video or a file is already in use, or the records changed. Scan again."
 	}
 	return ""
 }
 
-func (q *Queue) checkImport(ctx context.Context, in *store.Import) string {
-	if len(in.Files) == 0 {
-		return ""
-	}
-	claims, err := q.Store.ImportClaims(ctx, *in)
-	if err != nil {
-		return "Could not check the other files."
-	}
-	in.Checked = claims
-	for _, claim := range claims {
-		other := filing.Place{Library: model.Library{Path: claim.Root}, Path: claim.Path}
-		for _, f := range in.Files {
+func (q *Queue) checkImport(ctx context.Context, in *store.Import, owners *store.ImportOwners) string {
+	for _, f := range in.Files {
+		for _, claim := range owners.Candidates(in.Library.Path, f) {
+			if in.Previous != 0 && claim.ItemID == in.Previous {
+				continue
+			}
+			other := filing.Place{Library: model.Library{Path: claim.Root}, Path: claim.Path}
 			if ctx.Err() != nil {
 				return "Stopped."
 			}

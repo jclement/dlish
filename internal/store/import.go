@@ -4,15 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"path"
 	"slices"
 	"strings"
 
 	"github.com/jclement/dlish/internal/model"
 )
-
-// A later download replaces the route. Until then this copy cannot count
-// towards subscription limits, even if the site lists it later.
-const imported = "Imported from disk"
 
 // Import is one answer from a library scan. An archive entry has no files.
 type Import struct {
@@ -21,7 +18,7 @@ type Import struct {
 	Files             []File
 	Previous          int64
 	Replaces          []File
-	Checked           []ImportClaim
+	Owners            *ImportOwners
 	Playlist          *model.Listing
 	SeriesKey, Folder string
 	Season, Episode   int
@@ -30,7 +27,8 @@ type Import struct {
 // ImportOne commits one video, including its show and all its files. A second
 // scan can finish first, so check the listing identity again under the write lock.
 func (s *Store) ImportOne(ctx context.Context, in Import) error {
-	return s.inTx(ctx, func(tx *sql.Tx) error {
+	var id int64
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		lib, err := scanLibrary(tx.QueryRowContext(ctx, "SELECT "+libraryColumns+" FROM library WHERE id=?", in.Library.ID))
 		if err != nil {
 			return err
@@ -89,20 +87,15 @@ func (s *Store) ImportOne(ctx context.Context, in Import) error {
             VALUES(?,?,?,'',?,?,'ignored','Already seen in archive.txt',?,?)`, m.Extractor, m.ID, m.Title, m.LiveStatus, data, now, now)
 			return err
 		}
-		claims, err := importClaims(ctx, tx, in)
-		if err != nil {
+		if err := in.checkOwners(ctx, tx); err != nil {
 			return err
 		}
-		if !slices.Equal(claims, in.Checked) {
-			return ErrInUse
-		}
-		var id int64
 		err = tx.QueryRowContext(ctx, `INSERT INTO item(extractor,video_id,title,channel,published_at,live_status,media_json,state,library_id,route_reason,asked,created_at,updated_at,arrived_at)
             VALUES(?,?,?,?,?,?,?,'have',?,?,1,?,?,?)
             ON CONFLICT(extractor,video_id) DO UPDATE SET title=excluded.title,channel=excluded.channel,published_at=excluded.published_at,
             live_status=excluded.live_status,media_json=excluded.media_json,state='have',library_id=excluded.library_id,rule_id=NULL,
             route_reason=excluded.route_reason,asked=1,detailed=1,updated_at=excluded.updated_at,
-            arrived_at=excluded.arrived_at,not_before=NULL RETURNING id`, m.Extractor, m.ID, m.Title, m.Channel, millis(m.PublishedAt), m.LiveStatus, data, lib.ID, imported, now, now, now).Scan(&id)
+            arrived_at=excluded.arrived_at,not_before=NULL RETURNING id`, m.Extractor, m.ID, m.Title, m.Channel, millis(m.PublishedAt), m.LiveStatus, data, lib.ID, "Imported from disk", now, now, now).Scan(&id)
 		if err != nil {
 			return err
 		}
@@ -121,6 +114,12 @@ func (s *Store) ImportOne(ctx context.Context, in Import) error {
 		}
 		return importShow(ctx, tx, in, m, id, now)
 	})
+	if err == nil && in.Owners != nil {
+		for _, f := range in.Files {
+			in.Owners.add(ImportClaim{in.Library.Path, f.Path, in.Media.Title, f.Size, id})
+		}
+	}
+	return err
 }
 
 func importShow(ctx context.Context, tx *sql.Tx, in Import, m model.Media, id, now int64) error {
@@ -175,38 +174,120 @@ func importShow(ctx context.Context, tx *sql.Tx, in Import, m model.Media, id, n
 	return allocateEpisodes(ctx, tx, in.SeriesKey, true, []int64{id}, make([]Item, 1))
 }
 
-// ImportClaim includes names that have been promised but may not be in
-// file yet. Check the same set again under the write lock after disk reads.
+// ImportOwners lasts for one preview or one agreement. The writer adds
+// each successful row so later selections see it under every spelling.
+type ImportOwners struct {
+	byName   map[string][]ImportClaim
+	bySize   map[int64][]ImportClaim
+	jobs     string
+	lastMove int64
+}
+
 type ImportClaim struct {
 	Root, Path, Title string
-	Size              int64
+	Size, ItemID      int64
 }
 
-func (s *Store) ImportClaims(ctx context.Context, in Import) ([]ImportClaim, error) {
-	return importClaims(ctx, s.db, in)
+func (o *ImportOwners) add(c ImportClaim) {
+	key := strings.ToLower(path.Join(c.Root, c.Path))
+	o.byName[key] = append(o.byName[key], c)
+	o.bySize[c.Size] = append(o.bySize[c.Size], c)
 }
 
-func importClaims(ctx context.Context, q querier, in Import) ([]ImportClaim, error) {
-	data, err := toJSON(in.Files)
+// Candidates includes pending names regardless of the size promised.
+func (o *ImportOwners) Candidates(root string, f File) []ImportClaim {
+	names := o.byName[strings.ToLower(path.Join(root, f.Path))]
+	claims := slices.Concat(o.bySize[f.Size], o.bySize[-1])
+	for _, c := range names {
+		if c.Size != f.Size && c.Size >= 0 {
+			claims = append(claims, c)
+		}
+	}
+	return claims
+}
+
+func (s *Store) ImportOwners(ctx context.Context, root string, files []File) (*ImportOwners, error) {
+	o := &ImportOwners{byName: map[string][]ImportClaim{}, bySize: map[int64][]ImportClaim{}}
+	sizes, names := map[int64]bool{-1: true}, map[string]bool{}
+	for _, f := range files {
+		sizes[f.Size] = true
+		names[strings.ToLower(path.Join(root, f.Path))] = true
+	}
+	if len(files) == 0 {
+		return o, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `WITH names(lib,name,title,bytes,item,jobid,seq) AS (
+ SELECT f.library_id,f.rel_path,i.title,f.size,i.id,0,0 FROM file f JOIN item i ON i.id=f.item_id
+ UNION ALL SELECT library_id,rel_path,series_key,size,0,0,0 FROM show_file
+ UNION ALL SELECT json_extract(CAST(entry AS TEXT),'$.library_id'),json_extract(m.value,'$.to'),i.title,-1,0,j.job_id,0
+ FROM filing_journal j JOIN job ON job.id=j.job_id JOIN item i ON i.id=job.item_id,json_each(CAST(entry AS TEXT),'$.moves') m
+ UNION ALL SELECT target,json_extract(t.value,'$.To'),title,-1,0,0,seq FROM refile,json_each(CAST(plan AS TEXT),'$.Transfers') t WHERE outcome=''
+ UNION ALL SELECT source,json_extract(t.value,'$.Source.Path'),title,-1,0,0,seq FROM refile,json_each(CAST(plan AS TEXT),'$.Transfers') t WHERE outcome=''
+ ) SELECT library.path,names.name,title,bytes,item,jobid,seq FROM names JOIN library ON library.id=lib WHERE names.name<>''`)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := q.QueryContext(ctx, `WITH wanted AS (
- SELECT json_extract(value,'$.Size') AS size,lower(? || '/' || json_extract(value,'$.Path')) AS full FROM json_each(?)
- ),
- names(lib,name,title,bytes) AS (
- SELECT f.library_id,f.rel_path,i.title,f.size FROM file f JOIN item i ON i.id=f.item_id
- WHERE f.item_id<>?
- UNION ALL SELECT library_id,rel_path,series_key,size FROM show_file
- UNION ALL SELECT json_extract(CAST(entry AS TEXT),'$.library_id'),json_extract(m.value,'$.to'),i.title,-1
- FROM filing_journal j JOIN job ON job.id=j.job_id JOIN item i ON i.id=job.item_id,json_each(CAST(entry AS TEXT),'$.moves') m
- UNION ALL SELECT target,json_extract(t.value,'$.To'),title,-1 FROM refile,json_each(CAST(plan AS TEXT),'$.Transfers') t WHERE outcome=''
- UNION ALL SELECT source,json_extract(t.value,'$.Source.Path'),title,-1 FROM refile,json_each(CAST(plan AS TEXT),'$.Transfers') t WHERE outcome=''
- ) SELECT library.path,names.name,title,bytes FROM names JOIN library ON library.id=lib WHERE names.name<>''
- AND (bytes=-1 OR bytes IN (SELECT size FROM wanted) OR lower(library.path || '/' || names.name) IN (SELECT full FROM wanted))
- ORDER BY 1,2,3,4`, in.Library.Path, data, in.Previous)
-	return collect(rows, err, func(row scanner) (c ImportClaim, err error) {
-		err = row.Scan(&c.Root, &c.Path, &c.Title, &c.Size)
-		return
-	})
+	defer func() { _ = rows.Close() }()
+	var jobs []int64
+	for rows.Next() {
+		var c ImportClaim
+		var job, seq int64
+		if err := rows.Scan(&c.Root, &c.Path, &c.Title, &c.Size, &c.ItemID, &job, &seq); err != nil {
+			return nil, err
+		}
+		if job != 0 && !slices.Contains(jobs, job) {
+			jobs = append(jobs, job)
+		}
+		o.lastMove = max(o.lastMove, seq)
+		if sizes[c.Size] || names[strings.ToLower(path.Join(c.Root, c.Path))] {
+			o.add(c)
+		}
+	}
+	o.jobs, _ = toJSON(orNone(jobs))
+	return o, rows.Err()
+}
+
+// Plans keep their destinations for the life of the job or move. A new
+// publication needs another disk check. Probe the two size indexes and
+// the unique path keys for files recorded since that check.
+func (in Import) checkOwners(ctx context.Context, q *sql.Tx) error {
+	o := in.Owners
+	if o == nil {
+		o = &ImportOwners{jobs: "[]"}
+	}
+	var pending bool
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM filing_journal WHERE job_id NOT IN (SELECT value FROM json_each(?)))
+ OR EXISTS(SELECT 1 FROM refile WHERE seq>? AND outcome='')`, o.jobs, o.lastMove).Scan(&pending); err != nil {
+		return err
+	}
+	if pending {
+		return ErrInUse
+	}
+	for _, f := range in.Files {
+		rows, err := q.QueryContext(ctx, `SELECT l.path,f.rel_path,f.size,f.item_id FROM file f JOIN library l ON l.id=f.library_id
+ WHERE (f.size=?1 OR (f.library_id=?2 AND f.rel_path=?3)) AND f.item_id<>?4
+ UNION ALL SELECT l.path,f.rel_path,f.size,0 FROM show_file f JOIN library l ON l.id=f.library_id
+ WHERE f.size=?1 OR (f.library_id=?2 AND f.rel_path=?3)`, f.Size, in.Library.ID, f.Path, in.Previous)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var c ImportClaim
+			if err := rows.Scan(&c.Root, &c.Path, &c.Size, &c.ItemID); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			known := o.byName[strings.ToLower(path.Join(c.Root, c.Path))]
+			if !slices.ContainsFunc(known, func(k ImportClaim) bool {
+				return k.ItemID == c.ItemID && k.Size == c.Size && k.Root == c.Root && k.Path == c.Path
+			}) {
+				_ = rows.Close()
+				return ErrInUse
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
 }

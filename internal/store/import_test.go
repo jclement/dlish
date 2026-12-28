@@ -1,7 +1,10 @@
 package store
 
 import (
+	"database/sql"
 	"errors"
+
+	"strconv"
 	"testing"
 	"time"
 
@@ -108,6 +111,7 @@ func TestImportRetention(t *testing.T) {
 		t.Fatal(left)
 	}
 	change(t, s, "UPDATE show_entry SET wanted=1 WHERE item_id=?", ids[0])
+	change(t, s, "UPDATE item SET route_reason='New wording' WHERE id=?", ids[0])
 	show.Keep.Last = 4
 	save(t, s, show)
 	if gone := expire(t, s, show.ID, nil, true); len(gone) > 0 {
@@ -142,5 +146,69 @@ func TestImportReservationRace(t *testing.T) {
 	}
 	if _, err := s.FindItem(ctx, "youtube", "first"); !errors.Is(err, ErrNotFound) {
 		t.Fatal(err)
+	}
+}
+
+func TestImportScale(t *testing.T) {
+	if isRace || testing.Short() {
+		t.Skip("measure owner lookups without the race detector")
+	}
+	s, _ := openTest(t)
+	ctx := t.Context()
+	in := importFilm(t, s, "first")
+	must(t, s.ImportOne(ctx, in))
+	change(t, s, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<19999)
+ INSERT INTO file(item_id,library_id,rel_path,kind,size,found,modified_at)
+ SELECT 1,2,'Show/Season 2026/Video '||i||'.mkv','media',1000000+i,0,1 FROM n`)
+	files := make([]File, 5000)
+	for i := range files {
+		files[i] = File{Path: "Other/" + strconv.Itoa(i), Size: int64(1000000 + i)}
+	}
+	start := time.Now()
+	for pass := range 2 {
+		owners, err := s.ImportOwners(ctx, in.Library.Path, files)
+		must(t, err)
+		in.Owners = owners
+		for i, f := range files {
+			claims := owners.Candidates(in.Library.Path, f)
+			if len(claims) != min(i, 1) {
+				t.Fatal(i, claims)
+			}
+			if pass == 1 {
+				in.Files = []File{f}
+				must(t, s.inTx(ctx, func(tx *sql.Tx) error { return in.checkOwners(ctx, tx) }))
+			}
+			if time.Since(start) > 5*time.Second {
+				t.Fatalf("only reached pass %d row %d in five seconds", pass, i)
+			}
+		}
+	}
+	t.Log("owner checks", time.Since(start))
+}
+
+func TestImportNewOwnersAfterAgreement(t *testing.T) {
+	for _, kind := range []string{"file", "show", "move", "job"} {
+		t.Run(kind, func(t *testing.T) {
+			s, _ := openTest(t)
+			ctx := t.Context()
+			_, ids := keeping(t, s, Keep{})
+			in := importFilm(t, s, "next")
+			var err error
+			in.Owners, err = s.ImportOwners(ctx, in.Library.Path, in.Files)
+			must(t, err)
+			switch kind {
+			case "file":
+				change(t, s, "INSERT INTO file(item_id,library_id,rel_path,kind,size) VALUES(?,2,'other','media',?)", ids[0], in.Files[0].Size)
+			case "show":
+				change(t, s, "INSERT INTO show_file(library_id,rel_path,series_key,kind,size) VALUES(2,?,'show','artwork',0)", in.Files[0].Path)
+			case "job":
+				change(t, s, "INSERT INTO filing_journal(job_id,entry,updated_at) SELECT id,?,1 FROM job WHERE item_id=?", []byte(`{"library_id":2,"moves":[{"to":"next.mp4"}]}`), ids[0])
+			case "move":
+				must(t, s.BeginMove(ctx, []MoveWork{{ID: ids[0], Target: 2, Source: 2, Title: "Other", Plan: []byte(`{"Transfers":[{"To":"next.mp4"}]}`)}}))
+			}
+			if !errors.Is(s.ImportOne(ctx, in), ErrInUse) {
+				t.Fatal("did not recheck", kind)
+			}
+		})
 	}
 }

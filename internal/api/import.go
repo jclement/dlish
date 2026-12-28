@@ -178,11 +178,12 @@ func (s *Server) saveImport(_ http.ResponseWriter, r *http.Request) (any, error)
 	j.active = true
 	go func() {
 		defer s.Queue.Changes.Reload()
+		record := s.Queue.Importer(j.ctx, j.rows)
 		for _, i := range choice.Rows {
 			if j.ctx.Err() != nil {
 				break
 			}
-			problem := s.Queue.RecordImport(j.ctx, j.rows[i])
+			problem := record(j.rows[i])
 			l.Lock()
 			j.status.Count++
 			j.status.Entries[i].Saved = problem == ""
