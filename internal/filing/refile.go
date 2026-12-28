@@ -71,25 +71,35 @@ func (disk MoveFS) unchanged(root *os.Root, file File) error {
 	if err != nil {
 		return err
 	}
-	// An SMB server can correct the client's timestamp shortly after a write.
-	// Only ask about the filesystem when the recorded millisecond differs.
 	changed := info.ModTime().UnixMilli() != file.ModifiedAt.UnixMilli()
-	if changed && info.ModTime().Sub(file.ModifiedAt).Abs() <= sameTime {
-		dir, err := root.Open(path.Dir(file.Path))
+	if changed {
+		corrected, err := disk.ClockCorrection(root, file.Path, info.ModTime().Sub(file.ModifiedAt))
 		if err != nil {
 			return err
 		}
-		defer func() { _ = dir.Close() }()
-		clock := disk.ShareClock
-		if clock == nil {
-			clock = shareClock
-		}
-		changed = !clock(int(dir.Fd()))
+		changed = !corrected
 	}
 	if !info.Mode().IsRegular() || info.Size() != file.Size || changed {
 		return fmt.Errorf("%s has changed", file.Path)
 	}
 	return nil
+}
+
+// ClockCorrection allows for a share adjusting its clock shortly after a write.
+func (disk MoveFS) ClockCorrection(root *os.Root, name string, delta time.Duration) (bool, error) {
+	if delta.Abs() > sameTime {
+		return false, nil
+	}
+	dir, err := root.Open(path.Dir(name))
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = dir.Close() }()
+	clock := disk.ShareClock
+	if clock == nil {
+		clock = shareClock
+	}
+	return clock(int(dir.Fd())), nil
 }
 
 func DiskSpace(path string) (free, total int64, err error) {

@@ -72,7 +72,7 @@ env = { CGO_ENABLED = "1" }
 run = [
   "go test -race ./...",
   # Their speed says nothing under the race detector.
-  "go test -run '^(TestSearchingManyVideos|TestLongListing)$' ./internal/store ./internal/api",
+  "go test -run '^(TestSearchingManyVideos|TestLongListing|TestImportScale)$' ./internal/store ./internal/api",
 ]
 
 [tasks."test:web"]

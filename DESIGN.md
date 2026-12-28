@@ -63,6 +63,12 @@ out, which is what makes taking over at once safe.
   can take back what one had not written yet. A file and its folders are flushed before its name in
   staging goes, and staging is deleted only after every file was seen in the library with its size.
   A filing that finds one gone moves it again, or stops and keeps staging.
+- **A claim belongs to one job.** On disks without hard links, the job saves a random marker for
+  each destination in its journal before creating that name exclusively. It checks the marker
+  before renaming over it. Recovery accepts an empty, zero-filled or truncated marker only
+  up to the marker length and only if the journal recorded a free name. For older journals,
+  only the interrupted step can have left an empty claim, and never assume so for a file
+  the plan would have kept.
 - **An interrupted hard link can look like two files.** Some shares give each name its own file number.
   After a crash between linking and unlinking, matching file numbers prove the link. Otherwise dlish compares
   the contents. Equal bytes let it finish, but it records the destination as found before staging goes.
@@ -172,6 +178,31 @@ nobody wanted, because that is how a check knows what is new.
   video has the site's own season and episode uses those. `series` keeps the choice for good, and a
   taken or missing number gets the next free one of its season. Season 0 is specials, filed in
   `Season 00`. An episode number without a season means nothing.
+
+## How existing videos are imported
+
+The API holds a short-lived scan per question. Only the server remembers which files each row
+names. The queue reads a marked library through `os.Root`, ignoring links and hidden paths.
+It never runs yt-dlp. It reads only bounded metadata and uses actual directory entries for paths.
+At agreement it checks identity, size, time and metadata again. On shares that correct the
+clock it records the observed time after a correction of up to two seconds. Disk reads hold
+no queue or database lock. Each item, its show membership and file records commit together.
+A failed row leaves the rest free to proceed. A restart loses
+the preview and keeps the committed items. An archive-only identity is an ignored item.
+
+When only size and time suggest another name for a file, import compares contents.
+It caches digests per preview or agreement, sampling the start, middle and end of large
+files before reading them in full. Equal videos are refused. Equal sidecars are omitted
+from the later entry. A known alias or a read failure still stops that row.
+
+Imports always set `found = 1`. Shared show files are never adopted. A missing video keeps its
+item ID and gains no rights from its earlier paths. Only listings write subscription choices.
+An explicitly requested video with found media takes no place in a subscription limit. Its date
+still helps decide whether the listing order can be trusted for undated videos.
+A nested or unsafe show folder never becomes the name for future downloads. Each preview
+and agreement reads the possible owners once. The transaction checks indexed names and sizes
+and looks for new filing destinations or moves before recording each video. If ownership
+changes, the queue refreshes its view outside the transaction and retries that row once.
 
 ## How an existing video moves
 

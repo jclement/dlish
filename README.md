@@ -57,6 +57,14 @@ devices there usually have public addresses, which dlish cannot tell from the in
 
 Locked out? `docker compose exec dlish dlish reset-password`
 
+### Import or rebuild a library
+
+In Everything, choose **Import from disk**. Pick a library and optionally a folder inside it.
+Review the videos found by `.info.json`, dlish NFO or a final `[id]` with a site you enter.
+Tick entries from `archive.txt` to have subscriptions skip them. dlish leaves imported files alone.
+Delete them yourself when you no longer want them. After a stop, scan again.
+Keep a config backup for subscriptions, watch history and settings.
+
 ### Going back after an update
 
 Before updating the schema of an existing database, dlish logs the path of a checked backup in the config folder
