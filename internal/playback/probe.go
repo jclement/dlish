@@ -33,6 +33,7 @@ type Video struct {
 	Tag           string // the name in a type, such as "vp09.00.41.08"; empty if browsers have none
 	Width, Height int
 	Rate          float64 // pictures a second
+	IsReordered   bool    // it has B-frames, so pictures are stored in another order than shown
 }
 
 // Audio is a file's sound.
@@ -84,6 +85,7 @@ type probed struct {
 		Profile     string
 		Level       int
 		PixelFormat string `json:"pix_fmt"`
+		Reordered   int    `json:"has_b_frames"`
 		Width       int
 		Height      int
 		FrameRate   string `json:"avg_frame_rate"`
@@ -139,6 +141,7 @@ func (p probed) info() Info {
 		switch {
 		case stream.Type == "video" && info.Video == nil && stream.Disposition.AttachedPicture == 0:
 			info.Video = &Video{Codec: stream.Codec, Width: stream.Width, Height: stream.Height, Rate: rate(stream.FrameRate),
+				IsReordered: stream.Reordered > 0,
 				Tag: videoTag(stream.Codec, stream.Profile, stream.Level, depth(stream.PixelFormat),
 					float64(stream.Width*stream.Height), rate(stream.FrameRate))}
 		case stream.Type == "audio" && info.Audio == nil:

@@ -15,6 +15,10 @@ const (
 	// shortestPiece joins key frames that are close together, so that a piece is worth a request.
 	shortestPiece = 4 * time.Second
 	remuxAtOnce   = 4
+	// seekMargin undoes what ffmpeg does for a video with B-frames: it aims 3/23 of a second before the
+	// place it was given, in case a file is indexed by decoding times. Ours are not, so that would land on
+	// the key frame before the one meant.
+	seekMargin = 3*time.Second/23 + 2*time.Millisecond
 )
 
 // joinShort picks the key frames where pieces start.
@@ -157,7 +161,13 @@ func (r *Remuxer) run(ctx context.Context, source Source, n int, use func(header
 func remuxInput(info Info, n int) []string {
 	args := []string{"-nostdin"}
 	if n > 0 {
-		args = append(args, "-ss", inSeconds(info.pieces[n]))
+		at := info.pieces[n]
+		if info.Video != nil && info.Video.IsReordered {
+			at += seekMargin
+		}
+		// Without -seek_timestamp, an older ffmpeg (seen with 6.0) first adds the time the file starts at, which may be a
+		// moment below zero, and then lands one key frame too early.
+		args = append(args, "-seek_timestamp", "1", "-ss", inSeconds(at))
 	}
 	return append(args, "-copyts")
 }

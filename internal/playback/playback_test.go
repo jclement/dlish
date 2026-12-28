@@ -75,32 +75,44 @@ func startOfPiece(t *testing.T, header, piece []byte) time.Duration {
 
 func near(a, b time.Duration) bool { return (a - b).Abs() <= timeSlack }
 
+// A piece must start at its own key frame: one too early shows the viewer seconds twice.
 func TestRemux(t *testing.T) {
-	t.Parallel()
-	tools := realTools(t)
-	source := openSource(t, tools, makeVideo(t, tools, "a.mkv", "21", h264...))
-	if got := source.Info.pieces; len(got) != 5 || !near(got[2], 10*time.Second) {
-		t.Fatalf("pieces start at %v", got)
-	}
-	if kind := source.Info.RemuxType(); !strings.HasPrefix(kind, `video/mp4; codecs="avc1.`) {
-		t.Errorf("the type is %s", kind)
-	}
-	remuxer := NewRemuxer(tools)
-	var header bytes.Buffer
-	if err := remuxer.Header(t.Context(), source, &header); err != nil {
-		t.Fatal(err)
-	}
-	for _, n := range []int{3, 0, 4} { // in any order
-		var piece bytes.Buffer
-		if err := remuxer.Piece(t.Context(), source, n, &piece); err != nil {
-			t.Fatal(err)
-		}
-		if start := startOfPiece(t, header.Bytes(), piece.Bytes()); !near(start, source.Info.pieces[n]) {
-			t.Errorf("piece %d starts at %v, not %v", n, start, source.Info.pieces[n])
-		}
-	}
-	if err := remuxer.Piece(t.Context(), source, 5, io.Discard); !errors.Is(err, ErrNoPiece) {
-		t.Errorf("a piece past the end: %v", err)
+	for name, test := range map[string]struct {
+		codecs []string
+		early  time.Duration // how far decoding may start before showing
+	}{
+		"plain":    {h264, timeSlack},
+		"B-frames": {[]string{"-c:v", "libx264", "-bf", "3", "-pix_fmt", "yuv420p", "-c:a", "aac"}, 400 * time.Millisecond},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			tools := realTools(t)
+			source := openSource(t, tools, makeVideo(t, tools, "a.mkv", "21", test.codecs...))
+			if got := source.Info.pieces; len(got) != 5 || !near(got[2], 10*time.Second) {
+				t.Fatalf("pieces start at %v", got)
+			}
+			if kind := source.Info.RemuxType(); !strings.HasPrefix(kind, `video/mp4; codecs="avc1.`) {
+				t.Errorf("the type is %s", kind)
+			}
+			remuxer := NewRemuxer(tools)
+			var header bytes.Buffer
+			if err := remuxer.Header(t.Context(), source, &header); err != nil {
+				t.Fatal(err)
+			}
+			for _, n := range []int{3, 0, 4, 1} { // in any order
+				var piece bytes.Buffer
+				if err := remuxer.Piece(t.Context(), source, n, &piece); err != nil {
+					t.Fatal(err)
+				}
+				start, want := startOfPiece(t, header.Bytes(), piece.Bytes()), source.Info.pieces[n]
+				if start < want-test.early || start > want+timeSlack {
+					t.Errorf("piece %d starts at %v, not %v", n, start, want)
+				}
+			}
+			if err := remuxer.Piece(t.Context(), source, 5, io.Discard); !errors.Is(err, ErrNoPiece) {
+				t.Errorf("a piece past the end: %v", err)
+			}
+		})
 	}
 }
 
