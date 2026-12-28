@@ -450,6 +450,35 @@ time, so a new arrival does not wait for the first run through a large library.
 - **Not found:** words from the middle of a sentence in languages written without spaces, such as Japanese,
   and words that are partly in the title and partly in what is said.
 
+## How notifications reach the owner
+
+Migration 0009 records notifications alongside the changes to jobs, subscriptions,
+moves and yt-dlp status. A retry of the same job or paused move cannot notify twice.
+The migration and the job trigger share a view that excludes members-only videos
+that the subscription merely notes. A subscription check alerts on its second
+consecutive failure, or immediately when a person needs to act. The previous problem
+and one alert flag distinguish those cases. A successful check ends the sequence.
+An import never completes a download job. The API worker compares the queue’s disk
+health with the last known set of troubled libraries. The first check sets a baseline.
+
+The worker gathers one kind of event at a time and sends outside any transaction.
+It gathers for 30 seconds and leaves at least 15 minutes between successful deliveries
+of one kind. Test messages bypass both waits. Resolved problems leave the pending
+list. A POST covers only IDs through the last one read. Later arrivals join a retry
+with their own attempt counts. After four failed attempts, new video notices expire
+and unresolved problems retry hourly. A successful delivery or Test clears the warning.
+Pending events, waits and the warning survive restarts. A corrected clock cannot
+leave a future send time or an impossible retry deadline blocking delivery.
+Changing the address clears its backlog and both waits.
+There is a small window for a duplicate if the receiver accepts a POST and dlish
+stops before recording success.
+
+Only the signed-in owner can set the destination. This HTTP client can reach a local
+receiver directly. It follows no redirects, times out after five seconds and reads
+at most 1 KiB of the reply body. The URL can contain a token, so neither request
+errors nor replies are logged or passed through to the browser. See the
+[webhook contract](docs/api.md#outgoing-webhook).
+
 ## What the API protects
 
 Every route but four needs a session, and a test walks the route table to prove it. Changes must come

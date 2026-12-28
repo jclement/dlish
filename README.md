@@ -74,6 +74,16 @@ Tick entries from `archive.txt` to have subscriptions skip them. dlish leaves im
 Delete them yourself when you no longer want them. After a stop, scan again.
 Keep a config backup for subscriptions, watch history and settings.
 
+### Notifications
+
+In **Settings → Notifications**, enter one webhook address, choose JSON, ntfy, Discord
+or Slack, save it and press **Test**. Problems are on by default. Turn on **New videos**
+to hear about completed downloads too. Imports and old videos stay quiet.
+
+Use a receiver you trust. Messages can include titles, library names and the address
+you used to open dlish. The webhook address stays in the private database and its
+backups. Older backups retain a removed address. Keep both private. See [delivery and retry details](docs/api.md#outgoing-webhook).
+
 ### Going back after an update
 
 Before updating the schema of an existing database, dlish logs the path of a checked backup in the config folder

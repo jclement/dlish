@@ -192,6 +192,9 @@ func (q *Queue) rollBack(ctx context.Context, bad, reason string) {
 func (q *Queue) goBack(ctx context.Context, bad, reason string) error {
 	bin, err := q.Versions.Rollback(bad, reason)
 	if err != nil {
+		if !errors.Is(err, updater.ErrNotCurrent) && !errors.Is(err, updater.ErrPinned) && !errors.Is(err, updater.ErrNothingOlder) {
+			q.setProblem(ctx, "Could not go back to the previous version of yt-dlp. "+Sentence(err))
+		}
 		return err
 	}
 	slog.Warn("yt-dlp was rolled back", "from", bad, "to", bin.Version, "reason", reason)

@@ -94,6 +94,10 @@ func (q *Queue) checkShow(ctx context.Context, show store.Show) {
 	}
 	if err != nil {
 		failure := explain(err)
+		switch failure.class {
+		case model.ErrNeedsLogin, model.ErrMembersOnly, model.ErrBlocked, model.ErrUnsupported, model.ErrUnavailable, model.ErrDiskFull:
+			result.NeedsUser = true
+		}
 		result.Problem, result.Next = failure.text, time.Now().Add(jitter(checkAgain))
 		if errors.Is(err, context.DeadlineExceeded) {
 			result.Problem = "The site took too long to answer."

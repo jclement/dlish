@@ -31,6 +31,7 @@ import type {
   MovePlan,
   MoveRequest,
   MoveScope,
+  NotificationChange,
   Pick,
   PickCount,
   PlannedVideo,
@@ -154,6 +155,7 @@ export class World {
   private rules: Rule[];
   private profiles: Profile[] = structuredClone(PROFILES);
   private cookies: Cookies[] = [];
+  private notifications = { saved: false, format: "json", problems: true, videos: false };
   private settings: Settings = {
     ytdlp_channel: "nightly",
     auto_update: true,
@@ -1247,6 +1249,18 @@ export class World {
       case "POST /ytdlp/update":
       case "POST /ytdlp/rollback":
         return { data: this.changeYtdlp(path.endsWith("update")) };
+      case "GET /notifications":
+        return { data: this.notifications };
+      case "PUT /notifications": {
+        const { format, problems, videos } = await body<NotificationChange>();
+        this.notifications = { saved: true, format, problems, videos };
+        return { data: this.notifications };
+      }
+      case "DELETE /notifications":
+        this.notifications = { saved: false, format: "json", problems: true, videos: false };
+        return { data: this.notifications };
+      case "POST /notifications/test":
+        return { data: "The webhook accepted the message (HTTP 204)." };
       case "GET /settings":
         return { data: this.settings };
       case "PUT /settings":
