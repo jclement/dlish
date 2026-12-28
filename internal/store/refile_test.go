@@ -143,3 +143,30 @@ func TestRefileReleaseUntouched(t *testing.T) {
 		t.Fatal(next)
 	}
 }
+
+func TestRefileShareTimeTransaction(t *testing.T) {
+	s, _ := openTest(t)
+	ctx := t.Context()
+	libs, err := s.ListLibraries(ctx)
+	must(t, err)
+	place := ShowPlace{LibraryID: libs[0].ID, SeriesKey: "show"}
+	must(t, s.BeginMove(ctx, []MoveWork{{ID: 1, Target: place.LibraryID, Plan: []byte("plan")}}))
+	w, err := s.NextMove(ctx)
+	must(t, err)
+	j := MoveJournal{s, w.Seq}
+	must(t, execOne(ctx, s.db, "UPDATE refile SET recorded=1 WHERE seq=?", w.Seq))
+	must(t, execOne(ctx, s.db, "INSERT INTO show_file VALUES(?,?,?,?,?,?)", place.LibraryID, "poster.jpg", place.SeriesKey, "artwork", 42, millis(boxingDay)))
+	later := boxingDay.Add(time.Hour)
+	must(t, j.SaveTime(ctx, []byte("saved"), "poster.jpg", true, 42, boxingDay, later))
+	// A stale correction must change neither half of the record.
+	if err = j.SaveTime(ctx, []byte("stale"), "poster.jpg", true, 42, boxingDay, later.Add(time.Hour)); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+	entry, err := j.Load(ctx)
+	must(t, err)
+	files, err := s.ListShowFiles(ctx, place)
+	must(t, err)
+	if string(entry) != "saved" || len(files) != 1 || !files[0].ModifiedAt.Equal(later) {
+		t.Fatal(string(entry), files)
+	}
+}

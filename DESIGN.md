@@ -219,7 +219,9 @@ and looks for new filing jobs or moves before it records each video.
 - **Read costs.** Local renames check size and time without reading file contents. A layout
   change or different generated NFO length calls for new metadata. Preserve the older file
   under `.dlish`. Between libraries, log the incomplete file before creation, hash the input
-  while copying and verify the flushed copy in one pass. A changed file or recovery can need
+  while copying and verify the flushed copy in one pass. Sync and close before setting the
+  copy's time. If a share changes that time on rename, verify the digest before adopting the
+  disk's time in the journal and catalog. Originals keep their usual checks. Recovery can need
   another read. The short catalog transaction checks settings, eligibility and prior records.
   The item, arrival time and watch row survive.
 - **Cleanup and recovery.** After the switch, retire an original to its journalled private name.

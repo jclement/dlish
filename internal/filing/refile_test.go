@@ -63,7 +63,8 @@ func TestRefileSidecars(t *testing.T) {
 	if linked != len(plan)+changed {
 		t.Fatal(linked)
 	}
-	must(t, (MoveFS{}).VerifyTransfer(ctx, lib, lib, plan, j))
+	_, err = (MoveFS{}).VerifyTransfer(ctx, lib, lib, plan, j)
+	must(t, err)
 	must(t, (MoveFS{}).FinishRefile(ctx, lib, lib, plan, j, true))
 	for _, f := range filed {
 		if f.Kind == FileSubtitle {
