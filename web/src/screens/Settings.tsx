@@ -46,6 +46,7 @@ export function Settings() {
           <Downloads settings={settings.data} />
           <Networks key={settings.data.allowed_lan.join()} settings={settings.data} />
           <CookieList />
+          <SendToDlish />
           <Account />
         </>
       )}
@@ -75,6 +76,47 @@ function Section({
       </div>
       <div className="grid max-w-[620px] content-start gap-4">{children}</div>
     </section>
+  );
+}
+
+function SendToDlish() {
+  const address = `${location.origin}/add?url=`;
+  // React blocks javascript: props. Give the browser a native bookmark to drag.
+  // Never run it here, where the content security policy forbids inline script.
+  const bookmark = `javascript:void(window.open(${JSON.stringify(address)}+encodeURIComponent(location.href),"_blank","noopener"))`;
+  return (
+    <Section title="Send to dlish" about="Check the link in Add, then choose Look it up.">
+      <p>
+        <b>Browser.</b> Drag{" "}
+        <a
+          href="/add"
+          ref={(node) => node?.setAttribute("href", bookmark)}
+          onClick={(event) => {
+            event.preventDefault();
+            toast("Drag this link to your bookmarks bar, then use it on a video page.");
+          }}
+        >
+          Send to dlish
+        </a>{" "}
+        to your bookmarks bar. Choose it on a video page.
+      </p>
+      <p>
+        <b>Android.</b> Open dlish over HTTPS in Chrome and install it from the menu. On a video page, choose
+        Share, then dlish.
+      </p>
+      <div>
+        <b>iPhone.</b> In Shortcuts, make a shortcut called Send to dlish.
+        <ol className="mt-2 list-decimal space-y-1 pl-5">
+          <li>Turn on Show in Share Sheet and set the input to URLs.</li>
+          <li>Use URL Encode on Shortcut Input.</li>
+          <li>
+            In a Text action, enter <code className="wrap-anywhere">{address}</code> and insert the encoded
+            result right after the equals sign.
+          </li>
+          <li>Add Open URLs with that text. In Safari, share the page with the shortcut.</li>
+        </ol>
+      </div>
+    </Section>
   );
 }
 

@@ -8,7 +8,7 @@ const LINK_PROBLEM = "That is not a link. Copy the whole address, starting with 
 /** Goes to the preview for a link. */
 function useLookUp() {
   const navigate = useNavigate();
-  return (url: string) => navigate({ to: "/add", search: { url } });
+  return (url: string) => navigate({ to: "/add", state: { lookup: url } });
 }
 
 /** Lets someone paste a link anywhere on the page, not only into the box. */
@@ -26,7 +26,15 @@ export function usePasteAnywhere() {
   });
 }
 
-export function PasteBox({ big = false, url = "" }: { big?: boolean; url?: string }) {
+export function PasteBox({
+  big = false,
+  url = "",
+  onLookup,
+}: {
+  big?: boolean;
+  url?: string;
+  onLookup?: (link: string) => void;
+}) {
   const lookUp = useLookUp();
   const id = useId();
   const [text, setText] = useState(url);
@@ -37,7 +45,7 @@ export function PasteBox({ big = false, url = "" }: { big?: boolean; url?: strin
     event.preventDefault();
     const link = readLink(text);
     setProblem(link ? "" : text.trim() ? LINK_PROBLEM : "Paste a link first.");
-    if (link) lookUp(link);
+    if (link) (onLookup ?? lookUp)(link);
     else document.getElementById(id)?.focus();
   };
 

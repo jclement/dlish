@@ -93,7 +93,7 @@ export const hasEarlierCopy = ({ state, job, files }: Item) => state === "wanted
 
 export function DownloadAgain({ item, className }: { item: Item; className?: string }) {
   return (
-    <Link to="/add" search={{ url: item.media.url }} className={className}>
+    <Link to="/add" search={{ url: item.media.url }} state={{ lookup: item.media.url }} className={className}>
       Download again
     </Link>
   );

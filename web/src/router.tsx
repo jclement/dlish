@@ -7,9 +7,13 @@ import {
   Link,
   Outlet,
   type RouterHistory,
+  useLocation,
+  useNavigate,
 } from "@tanstack/react-router";
+import { createContext, useContext, useEffect, useState } from "react";
 import { useLiveUpdates } from "./api/events";
 import { useSession } from "./api/queries";
+import { sharedLink } from "./lib/link";
 import { Add } from "./screens/Add";
 import { AddCookies } from "./screens/AddCookies";
 import { FrontDoor } from "./screens/FrontDoor";
@@ -35,7 +39,29 @@ const id = (value: unknown) => (Number.isInteger(value) && Number(value) > 0 ? N
 
 // ---- The door ----
 
+// Keep incoming text in memory through sign-in. Never put it in a return
+// address, history state or the lookup cache.
+const Draft = createContext("");
+
 function Root() {
+  const navigate = useNavigate();
+  const { pathname, searchStr, state } = useLocation();
+  const [draft, setDraft] = useState("");
+  useEffect(() => {
+    if (pathname !== "/add") {
+      setDraft("");
+      return;
+    }
+    const params = new URLSearchParams(searchStr);
+    // Links inside dlish have a usable href for a new tab. Only an in-app
+    // click also supplies lookup state. A URL alone can never request it.
+    if (state.lookup) setDraft("");
+    if (params.has("url") || params.has("text")) {
+      if (!state.lookup) setDraft(sharedLink(params.get("url") ?? "", params.get("text") ?? ""));
+      navigate({ to: "/add", replace: true, search: {}, state: { lookup: state.lookup } });
+    }
+  }, [navigate, pathname, searchStr, state.lookup]);
+
   const session = useSession();
   return (
     <>
@@ -48,7 +74,9 @@ function Root() {
           <LoadError error={session.error} retry={session.refetch} />
         </main>
       ) : session.data.signed_in ? (
-        <App />
+        <Draft value={draft}>
+          <App />
+        </Draft>
       ) : (
         <FrontDoor key={String(session.data.setup_needed)} isFirstRun={session.data.setup_needed} />
       )}
@@ -94,9 +122,13 @@ const homeRoute = createRoute({ getParentRoute: () => rootRoute, path: "/", comp
 const addRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/add",
-  validateSearch: (search: Search): { url?: string } => ({ url: text(search.url) }),
+  validateSearch: (search: Search): { url?: string; text?: string } => ({
+    url: text(search.url),
+    text: text(search.text),
+  }),
   component: function AddRoute() {
-    return <Add url={addRoute.useSearch().url ?? ""} />;
+    const url = useLocation({ select: (location) => location.state.lookup ?? "" });
+    return <Add key={url} url={url} draft={useContext(Draft)} />;
   },
 });
 
@@ -216,6 +248,9 @@ export function createAppRouter(history?: RouterHistory) {
 }
 
 declare module "@tanstack/react-router" {
+  interface HistoryState {
+    lookup?: string;
+  }
   interface Register {
     router: ReturnType<typeof createAppRouter>;
   }
