@@ -343,8 +343,10 @@ type Item struct {
 	AddedAt     time.Time       `json:"added_at"`
 	Files       []File          `json:"files"`
 	Job         *Job            `json:"job,omitempty"`
-	// NoSubtitles means that its site had none when dlish last asked.
-	NoSubtitles bool `json:"no_subtitles,omitempty"`
+	// NoSubtitles are the languages its site had none in when dlish last asked.
+	NoSubtitles []string `json:"no_subtitles,omitempty"`
+	// LostSubtitles are those that did not come with the others, although there may be some.
+	LostSubtitles []string `json:"lost_subtitles,omitempty"`
 }
 
 // SubtitlesRequest asks for the subtitles of videos that are on disk.

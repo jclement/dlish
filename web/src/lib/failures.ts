@@ -71,7 +71,7 @@ export function explain(failure: Failure, now = new Date()): Explanation {
         ? { label: "Slowed down.", text: `${site} asked dlish to slow down. ${again}.`, actions: [] }
         : {
             label: "Slowed down.",
-            text: `${site} kept asking dlish to slow down, so dlish has stopped trying. Wait a few hours, then try again.`,
+            text: `${site} kept refusing this one while it answered others, so dlish has stopped trying. Wait a few hours, then try again.`,
             actions: ["retry", "skip"],
           };
     case "needs_login":

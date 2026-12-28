@@ -64,6 +64,14 @@ func (v *view) item(ctx context.Context, item store.Item) (Item, error) {
 		ID: item.ID, Media: showMedia(item.Media, prefix+"/thumbnails/"+strconv.FormatInt(item.ID, 10)), State: item.State,
 		LibraryID: item.Route.LibraryID, RouteReason: item.Route.Reason, AddedAt: item.CreatedAt, Files: []File{},
 	}
+	// The job comes first: if it ends meanwhile, what it left behind is read after that. The other way round the item
+	// would look finished without it.
+	job, err := v.server.Store.OpenJob(ctx, item.ID)
+	if err == nil {
+		shown.Job = v.job(job, item)
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return shown, err
+	}
 	files, err := v.server.Store.ListFiles(ctx, item.ID)
 	if err != nil {
 		return shown, err
@@ -72,15 +80,12 @@ func (v *view) item(ctx context.Context, item store.Item) (Item, error) {
 		shown.Files = append(shown.Files, File{
 			Path: filepath.Join(v.libraries[file.LibraryID].Path, filepath.FromSlash(file.Path)), Kind: file.Kind, SizeBytes: file.Size})
 	}
-	if shown.NoSubtitles, err = v.server.Store.HasNoSubtitles(ctx, item.ID); err != nil {
+	missing, err := v.server.Store.ListMissingSubtitles(ctx, item.ID)
+	if err != nil {
 		return shown, err
 	}
-	job, err := v.server.Store.OpenJob(ctx, item.ID)
-	if errors.Is(err, store.ErrNotFound) {
-		return shown, nil
-	}
-	shown.Job = v.job(job, item)
-	return shown, err
+	shown.NoSubtitles, shown.LostSubtitles = missing.None, missing.Lost
+	return shown, nil
 }
 
 func (v *view) job(job store.Job, item store.Item) *Job {

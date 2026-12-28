@@ -3,6 +3,7 @@ package api
 import (
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -37,7 +38,7 @@ func TestSubtitlesReachThePlayerAndTheSearch(t *testing.T) {
 	}
 	w.fake.OnSubs("one", `printf '1\n00:00:03,000 --> 00:00:04,000\nBonjour dirigeable\n' > media.fr.srt`)
 	var item Item
-	w.b.want(http.StatusOK, "POST", w.base+"/subtitles", SubtitlesRequest{Languages: []string{"fr"}}, &item)
+	w.b.want(http.StatusOK, "POST", w.base+"/subtitles", SubtitlesRequest{Languages: []string{"fr", "de"}}, &item)
 	if item.State != "have" || item.Job == nil || item.Job.Kind != "subtitles" {
 		t.Errorf("asked: %+v", item)
 	}
@@ -45,7 +46,7 @@ func TestSubtitlesReachThePlayerAndTheSearch(t *testing.T) {
 		t.Fatalf("it does not say that it waits until %s: %+v", until, item.Job)
 	}
 	w.b.want(http.StatusOK, "POST", fmt.Sprintf("/jobs/%d/retry", item.Job.ID), nil, nil)
-	if item = w.b.untilIdle(w.id); item.State != "have" || item.NoSubtitles {
+	if item = w.b.untilIdle(w.id); item.State != "have" || item.NoSubtitles != nil || !slices.Equal(item.LostSubtitles, []string{"de"}) {
 		t.Errorf("the video: %+v", item)
 	}
 	var play Playback
@@ -80,7 +81,7 @@ func TestAskForManySubtitles(t *testing.T) {
 	}
 	for _, item := range got.Latest {
 		done := b.untilIdle(item.ID)
-		if hasNone := strings.HasSuffix(done.Media.Title, "two"); done.NoSubtitles != hasNone {
+		if hasNone := strings.HasSuffix(done.Media.Title, "two"); (len(done.NoSubtitles) == 1) != hasNone {
 			t.Errorf("%s: %+v", done.Media.Title, done)
 		}
 	}

@@ -666,8 +666,11 @@ describe("the rest", () => {
   it("says that a site had no subtitles, and lets a person ask again", async () => {
     const { user, world } = openApp("/?item=102");
     const sheet = await screen.findByRole("dialog");
-    act(() => world.setSpeechless(102));
-    expect(await within(sheet).findByText("The site had no subtitles when dlish last asked.")).toBeDefined();
+    act(() => world.setSpeechless(102, { no_subtitles: ["en"], lost_subtitles: ["fr", "de"] }));
+    expect(
+      await within(sheet).findByText("The site had no subtitles in en when dlish last asked."),
+    ).toBeDefined();
+    expect(within(sheet).getByText(/^Subtitles in fr, de did not come\./)).toBeDefined();
     await user.click(await within(sheet).findByRole("button", { name: "Get subtitles" }));
     expect(await within(sheet).findByLabelText("Languages")).toBeDefined();
     await user.click(within(sheet).getByRole("button", { name: "Cancel" }));

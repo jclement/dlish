@@ -7,7 +7,9 @@ import (
 	"errors"
 	"io/fs"
 	"log/slog"
+	"path"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jclement/dlish/internal/filing"
@@ -102,7 +104,7 @@ func (q *Queue) fetchSubtitles(r *run, library model.Library) error {
 	profile.SubLangs, profile.AutoSubs = r.job.Subtitles.Langs, r.job.Subtitles.Auto
 	r.meter.stage(StageSubtitles)
 	q.Changes.Item(r.job.ItemID)
-	_, err = withCookies(r.ctx, q, r.item.Media.URL, func(cookies string) ([]ytdlp.File, error) {
+	r.noSubtitles, err = withCookies(r.ctx, q, r.item.Media.URL, func(cookies string) ([]string, error) {
 		// Each try starts from an empty folder: see Runner.Subtitles.
 		if err := filing.DiscardStaging(library, r.job.ID, r.item.Media); err != nil {
 			return nil, err
@@ -111,7 +113,8 @@ func (q *Queue) fetchSubtitles(r *run, library model.Library) error {
 		if err != nil {
 			return nil, err
 		}
-		return runner.Subtitles(r.ctx, ytdlp.Request{URL: r.item.Media.URL, Dir: dir, Profile: profile, Cookies: cookies})
+		_, none, err := runner.Subtitles(r.ctx, ytdlp.Request{URL: r.item.Media.URL, Dir: dir, Profile: profile, Cookies: cookies})
+		return none, err
 	})
 	return err
 }
@@ -137,8 +140,27 @@ func (q *Queue) fileSubtitles(r *run, library model.Library) error {
 		files[i] = store.File{LibraryID: library.ID, Path: file.Path, Kind: string(file.Kind), Size: file.Size,
 			ProfileID: video.ProfileID, Found: file.Found, ModifiedAt: file.ModifiedAt}
 	}
-	slog.Info("looked for subtitles", "title", r.item.Media.Title, "site", r.job.Site, "found", len(files))
-	return q.Store.CompleteSubtitles(ctx, r.job, files)
+	missing := r.missingSubtitles(video.Path, added)
+	slog.Info("looked for subtitles", "title", r.item.Media.Title, "site", r.job.Site, "found", len(files), "lost", len(missing.Lost))
+	return q.Store.CompleteSubtitles(ctx, r.job, files, missing)
+}
+
+// missingSubtitles sorts the languages that were asked for and are not among the files that came. After a crash
+// dlish does not know any more why one is missing, and calls it lost, which only means asking again.
+func (r *run) missingSubtitles(videoPath string, came []filing.File) (missing store.MissingSubtitles) {
+	prefix := strings.TrimSuffix(videoPath, path.Ext(videoPath)) + "."
+	for _, wanted := range r.job.Subtitles.Langs {
+		switch {
+		case slices.ContainsFunc(came, func(file filing.File) bool {
+			return ytdlp.IsLanguage(wanted, strings.TrimSuffix(strings.TrimPrefix(file.Path, prefix), path.Ext(file.Path)))
+		}):
+		case slices.Contains(r.noSubtitles, wanted):
+			missing.None = append(missing.None, wanted)
+		default:
+			missing.Lost = append(missing.Lost, wanted)
+		}
+	}
+	return missing
 }
 
 // filedVideo returns the video itself among an item's files. It returns filing.ErrVideoGone if that is not there

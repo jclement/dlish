@@ -32,6 +32,8 @@ type run struct {
 	version string // yt-dlp used; empty if none ran
 	// secondOpinion is set when the previous yt-dlp ran, because the current one failed on this video.
 	secondOpinion bool
+	// noSubtitles are the languages that the site turned out to have none in, although it has others.
+	noSubtitles []string
 }
 
 func (q *Queue) work(r *run) {
@@ -341,10 +343,16 @@ func (q *Queue) succeeded(ctx context.Context, r *run) {
 func (q *Queue) fail(ctx context.Context, r *run, failure failed) {
 	if isHopeless(r.job, failure.class) {
 		slog.Info("there are no subtitles to be had", "title", r.item.Media.Title, "site", r.job.Site, "reason", failure.text)
-		if err := q.Store.CompleteSubtitles(ctx, r.job, nil); err != nil {
+		if err := q.Store.CompleteSubtitles(ctx, r.job, nil, store.MissingSubtitles{}); err != nil {
 			slog.Error("recording a search for subtitles", "error", err)
 		}
 		return
+	}
+	if failure.class == model.ErrRateLimited {
+		var err error
+		if failure.isOwn, err = q.Store.AnsweredOthers(ctx, r.job); err != nil {
+			slog.Error("judging a refusal", "error", err)
+		}
 	}
 	verdict := q.schedule.decide(failure, r.job, r.item, time.Now())
 	if failure.class == model.ErrExtractor && r.job.Kind == store.JobDownload {

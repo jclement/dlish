@@ -42,8 +42,14 @@ const (
 
 // inTurn is SQL for the order in which jobs run. Subtitles go before downloads of the same priority: they take
 // moments, and an old channel can take weeks. Where the site refused lately they go last, however many wait, so
-// that they cannot use up every hour between two refusals.
-const inTurn = `(job.kind = 'subtitles' AND job.site IN (SELECT site FROM subtitles_pause WHERE goes_last = 1)),
+// that they cannot use up every hour between two refusals. One that a person asked for by itself keeps its place.
+//
+// From a refusal until the site serves something again, whoever was refused least goes first. Otherwise a few videos
+// that are always refused could take every turn between them, and nobody would learn that the site serves others.
+const inTurn = `(job.kind = 'subtitles' AND job.priority <= -2
+		AND job.site IN (SELECT site FROM subtitles_pause WHERE goes_last = 1)),
+	CASE WHEN job.site IN (SELECT site FROM site_pause)
+		OR job.kind = 'subtitles' AND job.site IN (SELECT site FROM subtitles_pause) THEN job.refusals ELSE 0 END,
 	priority DESC, kind DESC, id`
 
 // Job is one download, or one search for subtitles, waiting, running or finished. Finished jobs are the history.
@@ -54,8 +60,13 @@ type Job struct {
 	State    model.JobState
 	Priority int    // higher runs first
 	Site     string // at most one job runs per site
-	Attempt  int    // failures that counted so far
-	RunAfter time.Time
+	Attempt  int    // failures that counted so far, without refusals
+	// Refusals is how often the site refused this job because dlish asks too much, and OwnRefusals how many of those
+	// were about this very video. See AnsweredOthers.
+	Refusals    int
+	OwnRefusals int
+	refusedAt   sql.NullInt64
+	RunAfter    time.Time
 	// ProfileID is the quality chosen for this download. Zero means the library's.
 	ProfileID int64
 	Subtitles Subtitles // what to fetch, for JobSubtitles
@@ -75,7 +86,7 @@ type Job struct {
 }
 
 const jobColumns = `id, item_id, kind, state, priority, site, attempt, run_after, lease_token, lease_until, error_class, error_text,
-	error_detail, profile_id, ytdlp_version, created_at, updated_at, sub_langs, auto_subs, ` + isNoted
+	error_detail, profile_id, ytdlp_version, created_at, updated_at, sub_langs, auto_subs, refusals, own_refusals, refused_at, ` + isNoted
 
 func scanJob(row scanner) (Job, error) {
 	var job Job
@@ -84,7 +95,7 @@ func scanJob(row scanner) (Job, error) {
 	var langs string
 	err := row.Scan(&job.ID, &job.ItemID, &job.Kind, &job.State, &job.Priority, &job.Site, &job.Attempt, &runAfter, &token, &leaseUntil,
 		&job.ErrorClass, &job.ErrorText, &job.ErrorDetail, &profile, &job.YtdlpVersion, &created, &updated,
-		&langs, &job.Subtitles.Auto, &job.IsNoted)
+		&langs, &job.Subtitles.Auto, &job.Refusals, &job.OwnRefusals, &job.refusedAt, &job.IsNoted)
 	job.RunAfter, job.LeaseUntil, job.leaseToken = fromMillis(runAfter), fromMillis(leaseUntil), token.String
 	job.CreatedAt, job.UpdatedAt, job.ProfileID = fromMillis(created), fromMillis(updated), profile.Int64
 	if err != nil {
@@ -388,6 +399,24 @@ type Failure struct {
 	// KeepAttempts leaves the attempt count alone, for waits that are nobody's failure: a disk that is
 	// away, or a stream that has not started.
 	KeepAttempts bool
+	// IsRefusal counts it among Job.Refusals, and IsOwn among Job.OwnRefusals.
+	IsRefusal, IsOwn bool
+}
+
+// afresh is SQL that makes a job forget how it went so far.
+const afresh = `state = 'queued', attempt = 0, refusals = 0, own_refusals = 0, refused_at = NULL,
+	error_class = '', error_text = '', error_detail = ''`
+
+// AnsweredOthers reports whether a job's site has served another one since it last refused this one, so that
+// refusing it again is about this video and not about dlish. A site may still answer searches for subtitles while it
+// refuses downloads, so for a download only other downloads count.
+func (s *Store) AnsweredOthers(ctx context.Context, job Job) (answered bool, err error) {
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM job
+		WHERE site = ? AND id <> ? AND state = 'done' AND updated_at > ? AND (kind = 'download' OR ? = 'subtitles'))`,
+		job.Site, job.ID, job.refusedAt, job.Kind).Scan(&answered); err != nil {
+		return false, fmt.Errorf("looking for what %s answered: %w", job.Site, err)
+	}
+	return answered, nil
 }
 
 // FailJob ends a run without success. The job waits for its next try or for a person.
@@ -400,8 +429,14 @@ func (s *Store) FailJob(ctx context.Context, job Job, failure Failure) error {
 	if failure.KeepAttempts {
 		counted = 0
 	}
-	if err := s.changeLeased(ctx, s.db, job, `state = ?, run_after = ?, attempt = attempt + ?, error_class = ?, error_text = ?, error_detail = ?,
-		lease_token = NULL, lease_until = NULL`, state, runAfter.UnixMilli(), counted, failure.Class, failure.Text, failure.Detail); err != nil {
+	refusedAt := job.refusedAt
+	if failure.IsRefusal {
+		refusedAt = sql.NullInt64{Int64: s.now().UnixMilli(), Valid: true}
+	}
+	if err := s.changeLeased(ctx, s.db, job, `state = ?, run_after = ?, attempt = attempt + ?, refusals = refusals + ?,
+		own_refusals = own_refusals + ?, refused_at = ?, error_class = ?, error_text = ?, error_detail = ?,
+		lease_token = NULL, lease_until = NULL`, state, runAfter.UnixMilli(), counted, failure.IsRefusal,
+		failure.IsOwn, refusedAt, failure.Class, failure.Text, failure.Detail); err != nil {
 		return fmt.Errorf("recording failure of job %d: %w", job.ID, err)
 	}
 	return nil
@@ -421,6 +456,10 @@ func (s *Store) CompleteJob(ctx context.Context, job Job, libraryID int64, files
 		}
 		if err := execOne(ctx, tx, "UPDATE item SET state = 'have', library_id = ?, arrived_at = ?, updated_at = ? WHERE id = ?",
 			libraryID, s.now().UnixMilli(), s.now().UnixMilli(), job.ItemID); err != nil {
+			return err
+		}
+		// Its last word is no longer a refusal: see inTurn.
+		if _, err := tx.ExecContext(ctx, "DELETE FROM site_pause WHERE site = ? AND until <= ?", job.Site, s.now().UnixMilli()); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, "DELETE FROM filing_journal WHERE job_id = ?", job.ID)
@@ -491,8 +530,7 @@ func (s *Store) MoveUp(ctx context.Context, itemID int64) error {
 		if err := execOne(ctx, tx, "UPDATE job SET priority = ?, updated_at = ? WHERE id = ?", PriorityPasted, now, job.ID); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE job SET state = 'queued', attempt = 0, run_after = ?, error_class = '', error_text = '',
-			error_detail = '' WHERE id = ? AND state IN ('waiting', 'needs_user')`, now, job.ID)
+		_, err = tx.ExecContext(ctx, "UPDATE job SET "+afresh+`, run_after = ? WHERE id = ? AND state IN ('waiting', 'needs_user')`, now, job.ID)
 		return err
 	})
 	if err != nil {
@@ -507,8 +545,8 @@ func (s *Store) MoveUp(ctx context.Context, itemID int64) error {
 func (s *Store) RetryJob(ctx context.Context, id int64) error {
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		now := s.now().UnixMilli()
-		if err := execOne(ctx, tx, `UPDATE job SET state = 'queued', attempt = 0, run_after = ?, error_class = '', error_text = '',
-			error_detail = '', updated_at = ? WHERE id = ? AND state IN ('queued', 'waiting', 'needs_user')`, now, now, id); err != nil {
+		if err := execOne(ctx, tx, "UPDATE job SET "+afresh+`, run_after = ?, updated_at = ?
+			WHERE id = ? AND state IN ('queued', 'waiting', 'needs_user')`, now, now, id); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, "DELETE FROM site_pause WHERE site = (SELECT site FROM job WHERE id = ?)", id); err != nil {

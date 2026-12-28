@@ -68,7 +68,11 @@ out, which is what makes taking over at once safe.
 - **Waiting is not failing.** A full disk, a disk that is not mounted and a stream that has not ended do not use
   up attempts. A full disk pauses everything until 1 GB more is free or someone asks for a retry.
 - **One refused video does not hold the rest.** A rate limit pauses the site for an hour. The job that met it
-  waits longer, 2 hours and then twice as long each time, so others go first. It stops at the fifth refusal.
+  waits longer, 2 hours and then twice as long each time up to 16, so others go first. Refusals are counted apart
+  from failures. One is held against the job only if the site has served another since it last refused this one
+  (`store.AnsweredOthers`), and the fourth such ends it. So a site that refuses everything is waited for, however
+  long that takes. Until it serves something again, whoever was refused least goes first, so that a few videos
+  that are always refused cannot take every turn (`inTurn`).
 - **A library whose disk is away holds up only itself.** Its jobs are not claimed until a check, once a
   minute, finds it well again. No job is claimed before the first check after a start.
 - **Pause, stop and cancel** end yt-dlp but let filing finish, which takes moments. Cancelling a job
@@ -102,7 +106,8 @@ already. Profiles leave machine-made subtitles out, and most videos have no othe
   starts from an empty staging folder, because yt-dlp takes half a file for a whole one.
 - **It never holds up downloads.** A refusal of a subtitle file alone pauses only the searches of that site
   (`subtitles_pause`). A refusal of the whole site pauses everything there, and afterwards every download that can
-  run goes before the searches, however many wait, until one of them is answered. A site that wants a signed-in
+  run goes before the searches, however many wait, until one of them is answered. A search asked for by hand keeps
+  its place. A site that wants a signed-in
   account for three in a row gets no searches for a day; the show's downloads go on.
 - **Many take their time.** After a search that was one of many, the next such one waits about 30 seconds.
   Otherwise they would be faster than any download, and near the number of requests at which YouTube refuses.
@@ -110,7 +115,8 @@ already. Profiles leave machine-made subtitles out, and most videos have no othe
   and gave no warning about something it could not fetch (`ytdlp/subtitles.go`). An empty file, a missing one and
   subtitles that the site holds back, if they were asked for, are failures. `no_subtitles` notes for which
   languages, and whether machine-made ones would have done. Asking for many passes over a video only if that
-  covers the new wishes. When many were asked for, a video that is private, gone or for members counts as having
+  covers the new wishes. If only some languages came, it notes the others, and whether the site has none or they
+  were lost; asking for many tries the lost ones again. When many were asked for, a video that is private, gone or for members counts as having
   none, so that nobody has to dismiss hundreds.
 - **It says nothing about yt-dlp's health.** Neither success nor failure counts for or against the version in
   use, because subtitles do not show whether it can download.

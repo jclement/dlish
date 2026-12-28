@@ -424,9 +424,13 @@ export interface Item {
   files: File[];
   job?: Job;
   /**
-   * NoSubtitles means that its site had none when dlish last asked.
+   * NoSubtitles are the languages its site had none in when dlish last asked.
    */
-  no_subtitles?: boolean;
+  no_subtitles?: string[];
+  /**
+   * LostSubtitles are those that did not come with the others, although there may be some.
+   */
+  lost_subtitles?: string[];
 }
 /**
  * SubtitlesRequest asks for the subtitles of videos that are on disk.

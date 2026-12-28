@@ -53,13 +53,13 @@ func TestSubtitles(t *testing.T) {
 		return Request{URL: testLink, Dir: t.TempDir(), Profile: model.Profile{SubLangs: []string{"en"}}}
 	}
 	t.Run("some", func(t *testing.T) {
-		files, err := fakeRunner(t, "echo words > media.en.srt; touch media.de.srt media.jpg media.en.vtt.part; ln -s /etc/passwd media.fr.srt").Subtitles(t.Context(), request(t))
+		files, _, err := fakeRunner(t, "echo words > media.en.srt; touch media.de.srt media.jpg media.en.vtt.part; ln -s /etc/passwd media.fr.srt").Subtitles(t.Context(), request(t))
 		if err != nil || len(files) != 1 || filepath.Base(files[0].Path) != "media.en.srt" || files[0].Lang != "en" {
 			t.Errorf("files %+v, %v", files, err)
 		}
 	})
 	t.Run("none", func(t *testing.T) {
-		files, err := fakeRunner(t, "echo '[info] There are no subtitles for the requested languages'").Subtitles(t.Context(), request(t))
+		files, _, err := fakeRunner(t, "echo '[info] There are no subtitles for the requested languages'").Subtitles(t.Context(), request(t))
 		if err != nil || len(files) != 0 {
 			t.Errorf("files %+v, %v", files, err)
 		}
@@ -77,14 +77,14 @@ func TestSubtitles(t *testing.T) {
 		"video not there": {"ERROR: [youtube] x: Private video", model.ErrUnavailable, false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := fakeRunner(t, `echo "`+test.error+`" >&2; exit 1`).Subtitles(t.Context(), request(t))
+			_, _, err := fakeRunner(t, `echo "`+test.error+`" >&2; exit 1`).Subtitles(t.Context(), request(t))
 			if failed := wantClass(t, err, test.class); failed.OnlySubtitles != test.only {
 				t.Errorf("only the subtitles: %v", failed.OnlySubtitles)
 			}
 		})
 	}
 	t.Run("empty file", func(t *testing.T) {
-		_, err := fakeRunner(t, "touch media.en.srt").Subtitles(t.Context(), request(t))
+		_, _, err := fakeRunner(t, "touch media.en.srt").Subtitles(t.Context(), request(t))
 		_ = wantClass(t, err, model.ErrNetwork)
 	})
 }
@@ -110,7 +110,7 @@ func TestNoSubtitlesOrNotRead(t *testing.T) {
 	} {
 		t.Run(warning, func(t *testing.T) {
 			request := Request{URL: testLink, Dir: t.TempDir(), Profile: model.Profile{SubLangs: []string{"en.*"}, AutoSubs: want.auto}}
-			files, err := fakeRunner(t, `echo "`+warning+`" >&2; echo "[info] `+noneListed+`"`).Subtitles(t.Context(), request)
+			files, _, err := fakeRunner(t, `echo "`+warning+`" >&2; echo "[info] `+noneListed+`"`).Subtitles(t.Context(), request)
 			if want.class != "" {
 				_ = wantClass(t, err, want.class)
 			} else if err != nil || len(files) != 0 {
@@ -118,6 +118,32 @@ func TestNoSubtitlesOrNotRead(t *testing.T) {
 			}
 		})
 	}
-	_, err := fakeRunner(t, "true").Subtitles(t.Context(), Request{URL: testLink, Dir: t.TempDir(), Profile: model.Profile{SubLangs: []string{"en"}}})
+	_, _, err := fakeRunner(t, "true").Subtitles(t.Context(), Request{URL: testLink, Dir: t.TempDir(), Profile: model.Profile{SubLangs: []string{"en"}}})
 	_ = wantClass(t, err, model.ErrUnknown)
+}
+
+// When only some came, it matters whether the site has no others or did not hand them over.
+func TestSomeSubtitlesMissing(t *testing.T) {
+	const list = "[info] x: Downloading subtitles: "
+	for name, test := range map[string]struct {
+		output, warning string
+		none            []string
+	}{
+		"not listed": {list + "en", "", []string{"fr", "de.*"}},
+		"empty":      {list + "en, fr", "", []string{"de.*"}},
+		"a variant":  {list + "en, de-AT", "", []string{"fr"}},
+		"held back": {list + "en", "WARNING: [youtube] x: There are missing subtitles languages because a PO token was not provided. " +
+			"Subtitles for these languages are missing: fr.", []string{"de.*"}},
+		"list not whole": {list + "en", "WARNING: [youtube] x: Unable to download API page: HTTP Error 429: Too Many Requests", nil},
+		"no list":        {"", "", nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			request := Request{URL: testLink, Dir: t.TempDir(), Profile: model.Profile{SubLangs: []string{"en", "fr", "de.*"}}}
+			script := `echo words > media.en.srt; touch media.fr.srt; echo "` + test.output + `"; echo "` + test.warning + `" >&2`
+			files, none, err := fakeRunner(t, script).Subtitles(t.Context(), request)
+			if err != nil || len(files) != 1 || !slices.Equal(none, test.none) {
+				t.Errorf("files %+v, none in %q, %v; want %q", files, none, err, test.none)
+			}
+		})
+	}
 }

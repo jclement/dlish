@@ -18,8 +18,8 @@ type schedule struct {
 	network   []time.Duration // before each further try
 	unknown   time.Duration   // one more try for a failure dlish does not know
 	sitePause time.Duration
-	// refused is before each further try of a job that its site refused. Each is longer than sitePause, so that
-	// other jobs go first when the pause ends, and one that is always refused cannot hold them up.
+	// refused is before each further try of a job that its site refused; the last one repeats. Each is longer than
+	// sitePause, so that other jobs go first when the pause ends, and one that is always refused cannot hold them up.
 	refused []time.Duration
 	// searchGaps is how many of the usual gaps, about 30 seconds in all, come after a search for subtitles that was
 	// one of many. Such searches take moments, and would ask a site more often than downloads ever do.
@@ -57,6 +57,10 @@ var defaultSchedule = schedule{
 // maxAttempts stops a job that keeps failing in changing ways, or that crashes dlish each time.
 const maxAttempts = 6
 
+// maxOwnRefusals stops a job that its site refused this often while it answered others in between. A site that
+// refuses everything is waited for, however long that takes: that is about dlish and not about any video.
+const maxOwnRefusals = 4
+
 // rechecks is how often a video of a show that is private or gone gets another try.
 const rechecks = 2
 
@@ -75,6 +79,8 @@ type failed struct {
 	final    bool // trying again is pointless
 	// onlySubtitles marks trouble with a subtitle file alone, which says nothing about downloads.
 	onlySubtitles bool
+	// isOwn marks a refusal that is about this very video: see store.AnsweredOthers.
+	isOwn bool
 }
 
 // errGaveUp ends a job that crashes dlish or fails in changing ways.
@@ -135,10 +141,11 @@ func (s schedule) decide(failure failed, job store.Job, item store.Item, now tim
 		} else {
 			result.pauseSite = now.Add(s.sitePause)
 		}
-		if job.Attempt < len(s.refused) {
-			wait(s.refused[job.Attempt])
+		result.KeepAttempts, result.IsRefusal, result.IsOwn = true, true, failure.isOwn
+		if failure.isOwn && job.OwnRefusals+1 >= maxOwnRefusals {
+			result.Text += " It let dlish have others in between, so dlish has stopped trying this one."
 		} else {
-			result.Text += " It went on like that, so dlish has stopped trying."
+			wait(s.refused[min(job.Refusals, len(s.refused)-1)])
 		}
 	case model.ErrNotLiveYet:
 		wait(s.notLive)

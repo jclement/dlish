@@ -353,10 +353,10 @@ export class World {
 
   // ---- Subtitles ----
 
-  /** Tests name a video here whose site was found to have no subtitles. */
-  setSpeechless(id: number) {
+  /** Tests name a video here that lacks subtitles which dlish asked for. */
+  setSpeechless(id: number, missing: { no_subtitles?: string[]; lost_subtitles?: string[] }) {
     const item = this.items.get(id) ?? fail(notFound("video"));
-    item.no_subtitles = true;
+    Object.assign(item, missing);
     this.send({ type: "item", item });
   }
 
@@ -370,7 +370,10 @@ export class World {
 
   private askAllSubtitles(items: Item[], wishes: SubtitlesRequest): AskedSubtitles {
     const bare = items.filter(
-      (item) => item.state === "have" && !item.job && !item.files.some(({ kind }) => kind === "subtitle"),
+      (item) =>
+        item.state === "have" &&
+        !item.job &&
+        (item.lost_subtitles || !item.files.some(({ kind }) => kind === "subtitle")),
     );
     const fresh = bare.filter((item) => !item.no_subtitles);
     for (const item of fresh) this.askSubtitles(item, wishes);
@@ -379,6 +382,7 @@ export class World {
 
   private finishSubtitles(item: Item) {
     delete item.job;
+    delete item.lost_subtitles;
     const path = item.files[0]?.path.replace(/\.[^.]+$/, ".en.srt") ?? "";
     item.files = [...item.files, { path, kind: "subtitle", size_bytes: 24_000 }];
     this.send({ type: "item", item });

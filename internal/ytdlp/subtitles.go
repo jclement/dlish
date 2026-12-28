@@ -15,10 +15,12 @@ import (
 	"github.com/jclement/dlish/internal/model"
 )
 
-// noneListed is what yt-dlp prints if it read the site's list and nothing on it was asked for.
+// noneListed is what yt-dlp prints if it read the site's list and nothing on it was asked for. Otherwise it prints
+// what it will fetch: see listed.
 const noneListed = "There are no subtitles for the requested languages"
 
 var (
+	listed = regexp.MustCompile(`(?m)^\[info\] .*: Downloading subtitles: (.+)$`)
 	// lostFile is yt-dlp failing on a subtitle file. By then it has read everything about the video.
 	lostFile = regexp.MustCompile(`(?i)unable to download video subtitles`)
 	// lostPart is a warning that something could not be fetched, so that the list may not be whole.
@@ -33,35 +35,73 @@ var (
 	heldAuto      = regexp.MustCompile(`(?i)automatic captions for .* missing`)
 )
 
-// Subtitles fetches only the subtitles that req.Profile asks for into req.Dir, and lists them. None means that the
-// site lists none in these languages; whatever else kept them away is an error. Its folder must be empty, as a part
+// Subtitles fetches only the subtitles that req.Profile asks for into req.Dir, and lists them. No files mean that the
+// site lists none in these languages; whatever else kept all of them away is an error. If only some came, none says
+// in which of the other languages the site has none. The rest did not come for another reason. Its folder must be empty, as a part
 // of a subtitle left by an earlier run would pass for the whole.
-func (r Runner) Subtitles(ctx context.Context, req Request) ([]File, error) {
+func (r Runner) Subtitles(ctx context.Context, req Request) (found []File, none []string, err error) {
 	link, err := ParseURL(req.URL)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	args, err := r.subtitlesArgs(req.Profile, link.String())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var warnings string
 	output := limitedBuffer{limit: maxLineBytes}
 	if err := r.run(ctx, invocation{args: args, dir: req.Dir, cookies: req.Cookies, stdout: &output, said: &warnings}); err != nil {
 		var failed *Error
 		if errors.As(err, &failed) && lostFile.MatchString(errorLines(failed.Raw)) {
-			return nil, passing(failed, "The site lists subtitles, but did not hand over the file.", true)
+			return nil, nil, passing(failed, "The site lists subtitles, but did not hand over the file.", true)
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	found, hasEmpty, err := stagedSubtitles(req.Dir)
-	if err != nil || len(found) > 0 {
-		return found, err
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(found) > 0 {
+		return found, noneBesides(found, output.data.String(), warnings, req.Profile), nil
 	}
 	if hasEmpty {
-		return nil, &Error{Class: model.ErrNetwork, Message: "The site handed over an empty subtitle file.", Raw: warnings, OnlySubtitles: true}
+		return nil, nil, &Error{Class: model.ErrNetwork, Message: "The site handed over an empty subtitle file.", Raw: warnings, OnlySubtitles: true}
 	}
-	return nil, whyNone(output.data.String(), warnings, req.Profile)
+	return nil, req.Profile.SubLangs, whyNone(output.data.String(), warnings, req.Profile)
+}
+
+// IsLanguage reports whether a language is what an entry of model.Profile.SubLangs means.
+func IsLanguage(wanted, language string) bool {
+	// As yt-dlp does: see subLang, which allows nothing in it that could not be compiled.
+	pattern, err := regexp.Compile("^(?:" + wanted + ")$")
+	return err == nil && pattern.MatchString(language)
+}
+
+// noneBesides returns the languages that did not come with the others because the site certainly has none in them.
+func noneBesides(found []File, output, warnings string, profile model.Profile) (none []string) {
+	list := listed.FindStringSubmatch(output)
+	if list == nil || len(lostParts(warnings)) > 0 {
+		return nil // nobody knows what the site has
+	}
+	for _, wanted := range profile.SubLangs {
+		isWanted := func(language string) bool { return IsLanguage(wanted, strings.TrimSpace(language)) }
+		if !slices.ContainsFunc(found, func(file File) bool { return isWanted(file.Lang) }) &&
+			!slices.ContainsFunc(strings.Split(list[1], ","), isWanted) &&
+			!isHeldBack(warnings, []string{wanted}, profile.AutoSubs) {
+			none = append(none, wanted)
+		}
+	}
+	return none
+}
+
+// lostParts returns the warnings that something could not be fetched.
+func lostParts(warnings string) (lost []string) {
+	for line := range strings.Lines(warnings) {
+		if lostPart.MatchString(line) && !harmless.MatchString(line) {
+			lost = append(lost, strings.TrimSpace(line))
+		}
+	}
+	return lost
 }
 
 // stagedSubtitles lists the subtitles in a folder, and says whether there was an empty one.
@@ -91,18 +131,12 @@ func stagedSubtitles(dir string) (found []File, hasEmpty bool, err error) {
 
 // whyNone returns nil if a run that ended well without a file means that the site lists none.
 func whyNone(output, warnings string, profile model.Profile) error {
-	var lost []string
-	for line := range strings.Lines(warnings) {
-		if lostPart.MatchString(line) && !harmless.MatchString(line) {
-			lost = append(lost, strings.TrimSpace(line))
-		}
-	}
-	if len(lost) > 0 {
+	if lost := lostParts(warnings); len(lost) > 0 {
 		failed := classify(strings.Join(lost, "\n"))
 		failed.Raw = warnings
 		return passing(failed, "Not everything about this video could be read, so dlish does not know whether it has subtitles.", false)
 	}
-	if isHeldBack(warnings, profile) {
+	if isHeldBack(warnings, profile.SubLangs, profile.AutoSubs) {
 		return &Error{Class: model.ErrUnknown, Message: "The site has subtitles for this video, but did not hand them over.", Raw: warnings}
 	}
 	if !strings.Contains(output, noneListed) {
@@ -111,23 +145,21 @@ func whyNone(output, warnings string, profile model.Profile) error {
 	return nil
 }
 
-// isHeldBack reports whether the site kept back subtitles that profile asks for.
-func isHeldBack(warnings string, profile model.Profile) bool {
+// isHeldBack reports whether the site kept back subtitles in these languages, or machine-made ones if those will do.
+func isHeldBack(warnings string, languages []string, auto bool) bool {
 	if !heldBack.MatchString(warnings) {
 		return false
 	}
-	if profile.AutoSubs && heldAuto.MatchString(warnings) {
+	if auto && heldAuto.MatchString(warnings) {
 		return true
 	}
 	named := heldLanguages.FindStringSubmatch(warnings)
 	if named == nil {
 		return false
 	}
-	return slices.ContainsFunc(profile.SubLangs, func(wanted string) bool {
-		// As yt-dlp does: see subLang, which allows nothing in it that could not be compiled.
-		pattern, err := regexp.Compile("^(?:" + wanted + ")$")
-		return err == nil && slices.ContainsFunc(strings.Split(named[1], ","), func(language string) bool {
-			return pattern.MatchString(strings.TrimSpace(language))
+	return slices.ContainsFunc(languages, func(wanted string) bool {
+		return slices.ContainsFunc(strings.Split(named[1], ","), func(language string) bool {
+			return IsLanguage(wanted, strings.TrimSpace(language))
 		})
 	})
 }

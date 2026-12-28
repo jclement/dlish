@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/jclement/dlish/internal/model"
 )
@@ -58,8 +59,7 @@ func (s *Store) AskSubtitles(ctx context.Context, itemID int64, want Subtitles, 
 		if job.Kind != JobSubtitles {
 			return ErrJobOpen
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE job SET state = 'queued', priority = ?, attempt = 0, run_after = ?, sub_langs = ?, auto_subs = ?,
-			error_class = '', error_text = '', error_detail = '', updated_at = ? WHERE id = ? AND state <> 'running'`,
+		_, err = tx.ExecContext(ctx, "UPDATE job SET "+afresh+`, priority = ?, run_after = ?, sub_langs = ?, auto_subs = ?, updated_at = ? WHERE id = ? AND state <> 'running'`,
 			PriorityNew, now, langs, want.Auto, now, job.ID)
 		return err
 	})
@@ -77,8 +77,15 @@ func insertSubtitles(ctx context.Context, tx *sql.Tx, itemID int64, priority int
 	return err
 }
 
+// MissingSubtitles are the languages that dlish asked for and did not get.
+type MissingSubtitles struct {
+	None []string // the site has none
+	Lost []string // there may be some, but they did not come
+}
+
 // AskAllSubtitles queues the same for every filed video of a shelf that has no subtitles and no unfinished job. It
-// passes over those whose site had none in these languages before. siteOf turns Media.Site into NewJob.Site.
+// passes over those whose site had none in these languages before. For a video that has some it asks only for those
+// of these languages that did not come before. siteOf turns Media.Site into NewJob.Site.
 func (s *Store) AskAllSubtitles(ctx context.Context, of Shelf, want Subtitles, siteOf func(string) string) (asked AskedSubtitles, err error) {
 	langs, err := toJSON(want.Langs)
 	if err != nil {
@@ -88,18 +95,23 @@ func (s *Store) AskAllSubtitles(ctx context.Context, of Shelf, want Subtitles, s
 		id      int64
 		site    string
 		isKnown bool
+		lost    string // languages as in the column sub_langs
+		hasSome bool
 	}
 	err = s.inTx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT id, COALESCE(json_extract(media_json, '$.Site'), ''),
 				NOT EXISTS (SELECT 1 FROM json_each(?) AS lang WHERE NOT EXISTS
-					(SELECT 1 FROM no_subtitles WHERE item_id = item.id AND lang = lang.value AND auto >= ?))
+					(SELECT 1 FROM no_subtitles WHERE item_id = item.id AND lang = lang.value AND auto >= ? AND is_lost = 0)),
+				(SELECT json_group_array(lang) FROM no_subtitles WHERE item_id = item.id AND is_lost = 1
+					AND lang IN (SELECT value FROM json_each(?))) AS lost,
+				EXISTS (SELECT 1 FROM file WHERE item_id = item.id AND kind = 'subtitle') AS has_some
 			FROM item WHERE state = 'have'
+				AND (NOT has_some OR lost <> '[]')
 				AND (library_id = ? OR id IN (SELECT item_id FROM show_entry WHERE show_id = ?))
-				AND NOT EXISTS (SELECT 1 FROM file WHERE item_id = item.id AND kind = 'subtitle')
 				AND NOT EXISTS (SELECT 1 FROM job WHERE item_id = item.id AND state IN ('queued', 'running', 'waiting', 'needs_user'))
-			ORDER BY published_at DESC, id`, langs, want.Auto, of.LibraryID, of.ShowID)
+			ORDER BY published_at DESC, id`, langs, want.Auto, langs, of.LibraryID, of.ShowID)
 		found, err := collect(rows, err, func(row scanner) (one bare, err error) {
-			err = row.Scan(&one.id, &one.site, &one.isKnown)
+			err = row.Scan(&one.id, &one.site, &one.isKnown, &one.lost, &one.hasSome)
 			return one, err
 		})
 		if err != nil {
@@ -107,11 +119,15 @@ func (s *Store) AskAllSubtitles(ctx context.Context, of Shelf, want Subtitles, s
 		}
 		now := s.now().UnixMilli()
 		for _, one := range found {
-			if one.isKnown {
+			wanted := langs
+			switch {
+			case one.hasSome:
+				wanted = one.lost
+			case one.isKnown:
 				asked.Known++
 				continue
 			}
-			if err := insertSubtitles(ctx, tx, one.id, PriorityBackfill, siteOf(one.site), langs, want.Auto, now); err != nil {
+			if err := insertSubtitles(ctx, tx, one.id, PriorityBackfill, siteOf(one.site), wanted, want.Auto, now); err != nil {
 				return err
 			}
 			asked.Queued++
@@ -124,11 +140,15 @@ func (s *Store) AskAllSubtitles(ctx context.Context, of Shelf, want Subtitles, s
 	return asked, nil
 }
 
-// CompleteSubtitles ends a running job with the files it added to its video. Without any it notes that the site
-// has none. The video itself does not count as changed, so it does not come up as newly arrived.
+// CompleteSubtitles ends a running job with the files it added to its video, and notes which languages did not come.
+// Without any files the site has none in any of them. The video itself does not count as changed, so it does not come
+// up as newly arrived.
 //
 // A file marked Found was there before. If it is on record already, that record stays.
-func (s *Store) CompleteSubtitles(ctx context.Context, job Job, files []File) error {
+func (s *Store) CompleteSubtitles(ctx context.Context, job Job, files []File, missing MissingSubtitles) error {
+	if len(files) == 0 {
+		missing = MissingSubtitles{None: job.Subtitles.Langs}
+	}
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		if err := s.changeLeased(ctx, tx, job, `state = 'done', error_class = '', error_text = '', error_detail = '',
 			lease_token = NULL, lease_until = NULL`); err != nil {
@@ -139,18 +159,8 @@ func (s *Store) CompleteSubtitles(ctx context.Context, job Job, files []File) er
 				return fmt.Errorf("recording %s: %w", file.Path, err)
 			}
 		}
-		if len(files) > 0 {
-			// What was missing before does not matter any more, as asking for many passes over this one now.
-			if _, err := tx.ExecContext(ctx, "DELETE FROM no_subtitles WHERE item_id = ?", job.ItemID); err != nil {
-				return err
-			}
-		} else {
-			for _, lang := range job.Subtitles.Langs {
-				if _, err := tx.ExecContext(ctx, `INSERT INTO no_subtitles (item_id, lang, auto) VALUES (?, ?, ?)
-					ON CONFLICT (item_id, lang) DO UPDATE SET auto = max(auto, excluded.auto)`, job.ItemID, lang, job.Subtitles.Auto); err != nil {
-					return err
-				}
-			}
+		if err := noteMissing(ctx, tx, job, missing); err != nil {
+			return err
 		}
 		// The site answered, so searches take their usual turn again.
 		if _, err := tx.ExecContext(ctx, "DELETE FROM subtitles_pause WHERE site = ?", job.Site); err != nil {
@@ -179,12 +189,49 @@ func addFile(ctx context.Context, tx *sql.Tx, itemID int64, file File) error {
 	return err
 }
 
-// HasNoSubtitles reports whether an item's site had no subtitles when dlish last asked, in some language.
-func (s *Store) HasNoSubtitles(ctx context.Context, itemID int64) (found bool, err error) {
-	if err := s.db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM no_subtitles WHERE item_id = ?)", itemID).Scan(&found); err != nil {
-		return false, fmt.Errorf("looking for subtitles of item %d: %w", itemID, err)
+// noteMissing replaces what is known about the languages a job asked for.
+func noteMissing(ctx context.Context, tx *sql.Tx, job Job, missing MissingSubtitles) error {
+	for _, lang := range job.Subtitles.Langs {
+		isLost := slices.Contains(missing.Lost, lang)
+		if !isLost && !slices.Contains(missing.None, lang) {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM no_subtitles WHERE item_id = ? AND lang = ?", job.ItemID, lang); err != nil {
+				return err
+			}
+			continue
+		}
+		// Whoever has no machine-made ones has no others, so that stays known.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO no_subtitles (item_id, lang, auto, is_lost) VALUES (?, ?, ?, ?)
+			ON CONFLICT (item_id, lang) DO UPDATE SET is_lost = excluded.is_lost,
+				auto = CASE WHEN is_lost OR excluded.is_lost THEN excluded.auto ELSE max(auto, excluded.auto) END`,
+			job.ItemID, lang, job.Subtitles.Auto, isLost); err != nil {
+			return err
+		}
 	}
-	return found, nil
+	return nil
+}
+
+// ListMissingSubtitles returns the languages that dlish asked for before and that an item still lacks.
+func (s *Store) ListMissingSubtitles(ctx context.Context, itemID int64) (missing MissingSubtitles, err error) {
+	type note struct {
+		lang   string
+		isLost bool
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT lang, is_lost FROM no_subtitles WHERE item_id = ? ORDER BY lang", itemID)
+	notes, err := collect(rows, err, func(row scanner) (one note, err error) {
+		err = row.Scan(&one.lang, &one.isLost)
+		return one, err
+	})
+	if err != nil {
+		return missing, fmt.Errorf("looking for subtitles that item %d lacks: %w", itemID, err)
+	}
+	for _, one := range notes {
+		if one.isLost {
+			missing.Lost = append(missing.Lost, one.lang)
+		} else {
+			missing.None = append(missing.None, one.lang)
+		}
+	}
+	return missing, nil
 }
 
 // DropJob ends a running job that has nothing left to do, because its video is gone. What it filed must have been

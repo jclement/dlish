@@ -158,8 +158,8 @@ func TestSubtitlesFail(t *testing.T) {
 				w.until("staging to go", func() bool { return len(w.tree()) == len(before) })
 				w.wantOnlyAdded(before, 0)
 				w.wantFiled(item)
-				if none, err := w.store.HasNoSubtitles(t.Context(), item.ID); err != nil || none != (state == model.JobDone) {
-					t.Errorf("noted as having none: %v, %v", none, err)
+				if missing, err := w.store.ListMissingSubtitles(t.Context(), item.ID); err != nil || (len(missing.None) == 1) != (state == model.JobDone) {
+					t.Errorf("noted as missing: %+v, %v", missing, err)
 				}
 				pauses, err := w.store.SitePauses(t.Context())
 				w.must(err)

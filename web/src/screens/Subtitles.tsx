@@ -27,10 +27,22 @@ export function GetSubtitles({ of }: { of: Of }) {
   if (isAsking) return <Question of={of} close={close} />;
   return (
     <>
-      {"item" in of && of.item.no_subtitles && <p>The site had no subtitles when dlish last asked.</p>}
+      {"item" in of && <Missing item={of.item} />}
       <button ref={opener} type="button" className="btn btn-text -ml-2" onClick={() => setAsking(true)}>
         {"item" in of ? "Get subtitles" : "Get missing subtitles"}
       </button>
+    </>
+  );
+}
+
+/** Which languages dlish asked for and did not get. */
+function Missing({ item: { no_subtitles: none, lost_subtitles: lost } }: { item: Item }) {
+  return (
+    <>
+      {none && <p>The site had no subtitles in {none.join(", ")} when dlish last asked.</p>}
+      {lost && (
+        <p>Subtitles in {lost.join(", ")} did not come. Get them again to have dlish try once more.</p>
+      )}
     </>
   );
 }
@@ -109,7 +121,7 @@ function Wishes({ of, close, ...usual }: WishesProps) {
 
 function introduction(of: Of): string {
   if (!("item" in of))
-    return "dlish asks for each video here that has no subtitles, one after another. The videos are not downloaded again.";
+    return "dlish asks for each video here that has no subtitles, or lacks some that did not come before, one after another. The videos are not downloaded again.";
   return "dlish puts them beside the video, which is not downloaded again.";
 }
 
@@ -139,7 +151,5 @@ function useAsk(of: Of, close: () => void) {
 export function describeAsked({ queued_count: queued, known_count: known }: AskedSubtitles): string {
   const passed = known ? ` ${count(known, "video")} had none when dlish asked before.` : "";
   if (queued) return `dlish looks for subtitles for ${count(queued, "video")}.${passed}`;
-  return known
-    ? `Nothing new to ask for.${passed}`
-    : "Nothing to ask for. No video here is without subtitles.";
+  return known ? `Nothing new to ask for.${passed}` : "Nothing to ask for. No video here lacks subtitles.";
 }

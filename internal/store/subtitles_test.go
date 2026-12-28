@@ -15,6 +15,13 @@ const testSite = "youtube.com"
 
 func sameSite(string) string { return testSite }
 
+func wantMissing(t *testing.T, s *Store, id int64, want MissingSubtitles) {
+	t.Helper()
+	if got, err := s.ListMissingSubtitles(t.Context(), id); err != nil || !slices.Equal(got.None, want.None) || !slices.Equal(got.Lost, want.Lost) {
+		t.Errorf("missing %+v, %v; want %+v", got, err, want)
+	}
+}
+
 func TestAskSubtitles(t *testing.T) {
 	s, _ := openTest(t)
 	ctx := t.Context()
@@ -49,17 +56,15 @@ func TestCompleteSubtitles(t *testing.T) {
 	before, err := s.GetItem(ctx, item.ID)
 	must(t, err)
 	must(t, s.AskSubtitles(ctx, item.ID, english, testSite))
-	must(t, s.CompleteSubtitles(ctx, claim(t, s), nil))
-	if none, err := s.HasNoSubtitles(ctx, item.ID); err != nil || !none {
-		t.Errorf("none = %v, %v", none, err)
-	}
+	must(t, s.CompleteSubtitles(ctx, claim(t, s), nil, MissingSubtitles{}))
+	wantMissing(t, s, item.ID, MissingSubtitles{None: []string{"en"}})
 	must(t, s.AskSubtitles(ctx, item.ID, Subtitles{Langs: []string{"en"}, Auto: true}, testSite))
 	at := time.UnixMilli(1766750400000)
 	// The second was there before, but dlish had no record of it.
 	must(t, s.CompleteSubtitles(ctx, claim(t, s), []File{
 		{LibraryID: 2, Path: "a.en.srt", Kind: "subtitle", Size: 5, ModifiedAt: at},
 		{LibraryID: 2, Path: "a.fr.srt", Kind: "subtitle", Size: 6, ModifiedAt: at, Found: true},
-	}))
+	}, MissingSubtitles{}))
 	files, err := s.ListFiles(ctx, item.ID)
 	must(t, err)
 	own := map[string]bool{}
@@ -79,9 +84,7 @@ func TestCompleteSubtitles(t *testing.T) {
 	if found, _ := search(t, s, "one"); found.Unread != 1 {
 		t.Errorf("%d to read again, want 1", found.Unread)
 	}
-	if none, err := s.HasNoSubtitles(ctx, item.ID); err != nil || none {
-		t.Errorf("none = %v, %v", none, err)
-	}
+	wantMissing(t, s, item.ID, MissingSubtitles{})
 }
 
 // Asking for all passes over what has some, what is not there, and what is known to have none, but only for the
@@ -108,15 +111,13 @@ func TestAskAllSubtitles(t *testing.T) {
 	ask(ofShow, english, 2, 0)
 	ask(ofShow, english, 0, 0) // both wait
 	for range 2 {
-		must(t, s.CompleteSubtitles(ctx, claim(t, s), nil))
+		must(t, s.CompleteSubtitles(ctx, claim(t, s), nil, MissingSubtitles{}))
 	}
-	if none, err := s.HasNoSubtitles(ctx, tally.Added[1]); err != nil || !none {
-		t.Errorf("none = %v, %v", none, err)
-	}
+	wantMissing(t, s, tally.Added[1], MissingSubtitles{None: []string{"en"}})
 	ask(ofShow, english, 0, 2)
 	ask(ofShow, Subtitles{Langs: []string{"en"}, Auto: true}, 2, 0) // machine-made ones may exist
 	for range 2 {
-		must(t, s.CompleteSubtitles(ctx, claim(t, s), nil))
+		must(t, s.CompleteSubtitles(ctx, claim(t, s), nil, MissingSubtitles{}))
 	}
 	ask(ofShow, english, 0, 2) // whoever has no machine-made ones has no others
 	ask(Shelf{LibraryID: 2}, english, 1, 2)
@@ -258,7 +259,7 @@ func TestSubtitlesGoLastAfterARefusal(t *testing.T) {
 	clock.advance(time.Hour)
 	must(t, s.CancelJob(ctx, next(JobDownload).ID))
 	must(t, s.CancelJob(ctx, next(JobDownload).ID))
-	must(t, s.CompleteSubtitles(ctx, next(JobSubtitles), nil))
+	must(t, s.CompleteSubtitles(ctx, next(JobSubtitles), nil, MissingSubtitles{}))
 	_, _, err = s.EnqueueJob(ctx, NewJob{ItemID: ids[0], Site: testSite, Priority: PriorityBackfill})
 	must(t, err)
 	last := next(JobSubtitles) // it was answered, so searches go before the back catalogue again
@@ -273,4 +274,134 @@ func TestSubtitlesGoLastAfterARefusal(t *testing.T) {
 	}
 	must(t, s.RetryJob(ctx, last.ID)) // someone asked for it
 	next(JobSubtitles)
+}
+
+// What did not come with the others is asked for again, and only that. What the site has none of is not.
+func TestLostSubtitlesAreAskedForAgain(t *testing.T) {
+	s, _ := openTest(t)
+	ctx := t.Context()
+	item := addItem(t, s, "a", boxingDay)
+	arrive(t, s, item.ID)
+	want := Subtitles{Langs: []string{"en", "fr", "de"}}
+	ask := func(want Subtitles, queued int) {
+		t.Helper()
+		if asked, err := s.AskAllSubtitles(ctx, Shelf{LibraryID: 2}, want, sameSite); err != nil || asked != (AskedSubtitles{Queued: queued}) {
+			t.Fatalf("asked %+v, %v; want %d", asked, err, queued)
+		}
+	}
+	ask(want, 1)
+	missing := MissingSubtitles{None: []string{"de"}, Lost: []string{"fr"}}
+	must(t, s.CompleteSubtitles(ctx, claim(t, s), []File{{LibraryID: 2, Path: "a.en.srt", Kind: "subtitle", Size: 5}}, missing))
+	wantMissing(t, s, item.ID, missing)
+	ask(english, 0)
+	ask(want, 1)
+	again := claim(t, s)
+	if !slices.Equal(again.Subtitles.Langs, []string{"fr"}) {
+		t.Errorf("asked again for %q", again.Subtitles.Langs)
+	}
+	must(t, s.CompleteSubtitles(ctx, again, []File{{LibraryID: 2, Path: "a.fr.srt", Kind: "subtitle", Size: 5}}, MissingSubtitles{}))
+	wantMissing(t, s, item.ID, MissingSubtitles{None: []string{"de"}})
+	ask(want, 0)
+}
+
+// A search asked for by hand does not wait behind an old channel because the site refused something else.
+func TestSearchByHandKeepsItsPlace(t *testing.T) {
+	s, clock := openTest(t)
+	ctx := t.Context()
+	var ids []int64
+	for _, name := range []string{"back", "many", "one"} {
+		ids = append(ids, addItem(t, s, name, boxingDay).ID)
+	}
+	_, _, err := s.EnqueueJob(ctx, NewJob{ItemID: ids[0], Site: testSite, Priority: PriorityBackfill})
+	must(t, err)
+	arrive(t, s, ids[1:]...)
+	must(t, s.AskSubtitles(ctx, ids[2], english, testSite))
+	_, err = s.AskAllSubtitles(ctx, Shelf{LibraryID: 2}, english, sameSite)
+	must(t, err)
+	must(t, s.PauseSite(ctx, testSite, clock.read())) // over already
+	want := func(id int64) Job {
+		t.Helper()
+		job := claim(t, s)
+		if job.ItemID != id {
+			t.Fatalf("claimed item %d, want %d", job.ItemID, id)
+		}
+		return job
+	}
+	// Once it was refused itself, a download gets a turn first, but still not the many.
+	must(t, s.FailJob(ctx, want(ids[2]), Failure{Class: model.ErrRateLimited, RunAfter: clock.read(), KeepAttempts: true, IsRefusal: true}))
+	must(t, s.CancelJob(ctx, want(ids[0]).ID))
+	must(t, s.CancelJob(ctx, want(ids[2]).ID))
+	want(ids[1])
+}
+
+// A refusal is about a video only if the site has served another since the last one.
+func TestAnsweredOthers(t *testing.T) {
+	s, clock := openTest(t)
+	ctx := t.Context()
+	refused := addItem(t, s, "refused", boxingDay)
+	refuse := func(want bool) {
+		t.Helper()
+		job := claim(t, s)
+		if got, err := s.AnsweredOthers(ctx, job); err != nil || got != want {
+			t.Errorf("after %d refusals: %v, %v; want %v", job.Refusals, got, err, want)
+		}
+		clock.advance(time.Minute)
+		must(t, s.FailJob(ctx, job, Failure{Class: model.ErrRateLimited, RunAfter: clock.read().Add(time.Hour), KeepAttempts: true, IsRefusal: true, IsOwn: want}))
+	}
+	serve := func(name, site string) {
+		t.Helper()
+		clock.advance(time.Minute)
+		item := addItem(t, s, name, boxingDay)
+		enqueue(t, s, item.ID, site)
+		must(t, s.CompleteJob(ctx, claim(t, s), 2, nil))
+	}
+	serve("before", testSite)
+	enqueue(t, s, refused.ID, testSite)
+	refuse(false) // nothing to compare the first with
+	clock.advance(time.Hour)
+	refuse(false)
+	serve("elsewhere", "other.test")
+	clock.advance(time.Hour)
+	refuse(false)
+	// A search that is answered says nothing about downloads, but a download does about searches.
+	change(t, s, "UPDATE job SET kind = 'subtitles', site = ? WHERE site = 'other.test'", testSite)
+	change(t, s, "UPDATE job SET updated_at = ? WHERE kind = 'subtitles'", clock.read().Add(time.Minute).UnixMilli())
+	clock.advance(time.Hour)
+	refuse(false)
+	serve("another", testSite)
+	clock.advance(time.Hour)
+	refuse(true)
+	job, err := s.OpenJob(ctx, refused.ID)
+	must(t, err)
+	if job.Attempt != 0 || job.Refusals != 5 || job.OwnRefusals != 1 {
+		t.Errorf("counted %+v", job)
+	}
+	must(t, s.RetryJob(ctx, job.ID))
+	if job, err = s.OpenJob(ctx, refused.ID); err != nil || job.Refusals != 0 || job.OwnRefusals != 0 || job.refusedAt.Valid {
+		t.Errorf("after trying again by hand: %+v, %v", job, err)
+	}
+}
+
+// Once a site serves something again, priority counts as before, also for a job that was refused.
+func TestServedSiteReturnsToTheUsualOrder(t *testing.T) {
+	s, clock := openTest(t)
+	ctx := t.Context()
+	queue := func(name string, priority int) int64 {
+		t.Helper()
+		id := addItem(t, s, name, boxingDay).ID
+		_, _, err := s.EnqueueJob(ctx, NewJob{ItemID: id, Site: testSite, Priority: priority})
+		must(t, err)
+		return id
+	}
+	pasted := queue("pasted", PriorityPasted)
+	must(t, s.PauseSite(ctx, testSite, clock.read()))
+	must(t, s.FailJob(ctx, claim(t, s), Failure{Class: model.ErrRateLimited, RunAfter: clock.read(), KeepAttempts: true, IsRefusal: true}))
+	first, second := queue("first", PriorityBackfill), queue("second", PriorityBackfill)
+	for _, want := range []int64{first, pasted, second} {
+		job := claim(t, s)
+		if job.ItemID != want {
+			t.Errorf("claimed item %d, want %d", job.ItemID, want)
+		}
+		must(t, s.CompleteJob(ctx, job, 2, nil))
+	}
 }

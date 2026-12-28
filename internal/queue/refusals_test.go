@@ -1,8 +1,10 @@
 package queue
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -74,12 +76,9 @@ func TestRefusedSearchesLetDownloadsGoFirst(t *testing.T) {
 	if !strings.HasPrefix(runs[0], "subs") || slices.ContainsFunc(runs[1:5], func(run string) bool { return !strings.HasPrefix(run, "download") }) {
 		t.Errorf("ran %q; want one search, then the downloads", runs)
 	}
-	for _, item := range videos {
-		job := w.untilJob(item, model.JobNeedsUser)
-		if job.Attempt != 3 || !strings.Contains(job.ErrorText, "stopped trying") {
-			t.Errorf("after %d tries: %q", job.Attempt, job.ErrorText)
-		}
-	}
+	w.until("every search to wait", func() bool {
+		return !slices.ContainsFunc(videos, func(item store.Item) bool { return w.job(item).Refusals == 0 })
+	})
 }
 
 // A refusal of a subtitle file alone says nothing about downloads.
@@ -100,23 +99,108 @@ func TestRefusedSubtitleFileHoldsUpOnlySearches(t *testing.T) {
 	}
 }
 
-// One video that is always refused lets others go first, and is given up in the end.
+// quickly makes all waits for further tries short.
+func (w *world) quickly() {
+	w.queue.schedule.sitePause = 10 * time.Millisecond
+	w.queue.schedule.refused = []time.Duration{20 * time.Millisecond}
+	w.queue.schedule.unknown = time.Millisecond
+	w.queue.schedule.network = slices.Repeat([]time.Duration{time.Millisecond}, 5)
+}
+
+// A video that is refused again and again while the site serves others is given up in the end, and does not hold
+// them up.
 func TestRefusedDownloadDoesNotHoldTheRest(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
-	w.queue.schedule.sitePause = 50 * time.Millisecond
-	w.queue.schedule.refused = []time.Duration{time.Second, 100 * time.Millisecond}
-	items := w.backlog("bad", "d1", "d2")
+	w.quickly()
+	w.queue.schedule.refused = []time.Duration{100 * time.Millisecond}
+	bad := w.backlog("bad", "d1", "d2")[0]
 	w.fake.OnDownload("bad", refuse)
 	w.start()
-	if job := w.untilJob(items[0], model.JobNeedsUser); job.Attempt != 3 || !strings.Contains(job.ErrorText, "stopped trying") {
-		t.Errorf("after %d tries: %q", job.Attempt, job.ErrorText)
+	for i := 0; w.job(bad).State != model.JobNeedsUser; i++ {
+		if i == 30 {
+			t.Fatal("it is never given up")
+		}
+		w.untilJob(w.add(w.fake.Video("example.test", fmt.Sprintf("new%d", i), nil)), model.JobDone)
 	}
-	for _, item := range items[1:] {
-		w.untilJob(item, model.JobDone)
+	job := w.job(bad)
+	if job.OwnRefusals != maxOwnRefusals || job.Attempt != 0 || !strings.Contains(job.ErrorText, "stopped trying") {
+		t.Errorf("%d refusals of its own, %d attempts: %q", job.OwnRefusals, job.Attempt, job.ErrorText)
 	}
-	if runs := w.runs(); len(runs) != 5 || runs[1] == "download bad" {
+}
+
+// Several videos that are always refused do not take every turn between them.
+func TestManyRefusedDownloadsLeaveATurn(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.quickly()
+	w.queue.schedule.sitePause = 100 * time.Millisecond
+	w.queue.schedule.refused = []time.Duration{110 * time.Millisecond}
+	items := w.backlog("b1", "b2", "b3", "good")
+	for _, bad := range []string{"b1", "b2", "b3"} {
+		w.fake.OnDownload(bad, refuse)
+	}
+	w.start()
+	w.untilJob(items[3], model.JobDone)
+	if runs := w.runs(); !slices.Equal(runs[:4], []string{"download b1", "download b2", "download b3", "download good"}) {
 		t.Errorf("ran %q", runs)
+	}
+}
+
+// Refusals do not use up the tries of other failures, nor the other way round, and a site that refuses everything
+// is waited for.
+func TestRefusalsCountApart(t *testing.T) {
+	t.Parallel()
+	const slow, odd = `fail "The read operation timed out"`, `fail "Something nobody has seen before"`
+	for name, before := range map[string][]string{
+		"a refusal, then something unknown": {refuse, odd},
+		"four time-outs, then a refusal":    {slow, slow, slow, slow, refuse},
+		"four refusals, then two time-outs": {refuse, refuse, refuse, refuse, slow, slow},
+		"a long refusal":                    slices.Repeat([]string{refuse}, 12),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := newWorld(t)
+			w.quickly()
+			commands := `case $(grep -c "^download one" "$D/log") in`
+			for i, command := range before {
+				commands += fmt.Sprintf("\n%d) %s ;;", i+1, command)
+			}
+			link := w.fake.Video("example.test", "one", nil)
+			w.fake.OnDownload("one", commands+"\nesac")
+			w.start()
+			w.untilJob(w.add(link), model.JobDone)
+			if got := w.fake.Count("download one"); got != len(before)+1 {
+				t.Errorf("%d tries, want %d", got, len(before)+1)
+			}
+		})
+	}
+}
+
+// The languages that did not come are on record, also when dlish is killed before it could note why.
+func TestSomeLanguagesDoNotCome(t *testing.T) {
+	t.Parallel()
+	for at, want := range map[string]store.MissingSubtitles{
+		"":          {None: []string{"de"}, Lost: []string{"fr"}},
+		"journal 1": {Lost: []string{"de", "fr"}},
+	} {
+		t.Run(at, func(t *testing.T) {
+			t.Parallel()
+			w := newWorld(t)
+			item := w.filed("one")
+			w.must(w.stop())
+			w.fake.OnSubs("one", writeSubs+"; touch media.fr.srt; echo '[info] one: Downloading subtitles: en, fr'")
+			w.must(w.queue.GetSubtitles(t.Context(), item.ID, store.Subtitles{Langs: []string{"en", "fr", "de"}}))
+			if at != "" && !w.crash(at) {
+				t.Fatal("this stage was never reached")
+			}
+			w.open(w.dir)
+			w.start()
+			w.untilJob(item, model.JobDone)
+			if got, err := w.store.ListMissingSubtitles(t.Context(), item.ID); err != nil || !reflect.DeepEqual(got, want) {
+				t.Errorf("missing %+v, %v; want %+v", got, err, want)
+			}
+		})
 	}
 }
 
