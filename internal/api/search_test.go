@@ -17,6 +17,17 @@ import (
 // readAll runs the indexer until every video was read, or for a moment if none can be.
 func (w *watchable) readAll(limit time.Duration) (unread int) {
 	w.t.Helper()
+	w.readUntil(limit, func() bool {
+		var found WatchFound
+		w.b.want(http.StatusOK, "GET", "/watch/search?q=", nil, &found)
+		unread = found.Unread
+		return unread == 0
+	})
+	return unread
+}
+
+func (w *watchable) readUntil(limit time.Duration, ready func() bool) bool {
+	w.t.Helper()
 	ctx, cancel := context.WithTimeout(w.t.Context(), limit)
 	defer cancel()
 	done := make(chan struct{})
@@ -25,14 +36,14 @@ func (w *watchable) readAll(limit time.Duration) (unread int) {
 		indexer.New(w.store, w.tools).Run(ctx)
 	}()
 	defer func() { cancel(); <-done }()
-	for {
-		var found WatchFound
-		w.b.want(http.StatusOK, "GET", "/watch/search?q=", nil, &found)
-		if found.Unread == 0 || ctx.Err() != nil {
-			return found.Unread
+	for !ready() {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(20 * time.Millisecond):
 		}
-		time.Sleep(20 * time.Millisecond)
 	}
+	return true
 }
 
 func TestSearchWhatIsSaid(t *testing.T) {
@@ -86,12 +97,6 @@ func TestSearchPastADamagedVideo(t *testing.T) {
 func TestSearchAfterADiskFault(t *testing.T) {
 	t.Parallel()
 	w := newWatchable(t)
-	folder := filepath.Dir(w.path)
-	w.must(os.Rename(folder, folder+".away"))
-	if unread := w.readAll(500 * time.Millisecond); unread != 1 {
-		t.Fatalf("%d videos unread without their folder, want 1", unread)
-	}
-	w.must(os.Rename(folder+".away", folder))
 	db, err := sql.Open("sqlite", filepath.Join(w.config, "dlish.db"))
 	w.must(err)
 	defer func() { _ = db.Close() }()
@@ -100,14 +105,34 @@ func TestSearchAfterADiskFault(t *testing.T) {
 		w.must(err)
 	}
 
+	// Saving the passages and scheduling a retry happen in one transaction.
+	// Cancelling sooner can discard the subtitles along with the failed probe.
+	waitForRetry := func() {
+		t.Helper()
+		if !w.readUntil(20*time.Second, func() bool {
+			var scheduled bool
+			w.must(db.QueryRow("SELECT EXISTS (SELECT 1 FROM passages_read WHERE next_at > 0)").Scan(&scheduled))
+			return scheduled
+		}) {
+			t.Fatal("the indexer did not schedule a retry")
+		}
+		var found WatchFound
+		w.b.want(http.StatusOK, "GET", "/watch/search?q=", nil, &found)
+		if found.Unread != 1 {
+			t.Fatalf("%d videos unread after a disk fault, want 1", found.Unread)
+		}
+	}
+	folder := filepath.Dir(w.path)
+	w.must(os.Rename(folder, folder+".away"))
+	waitForRetry()
+	w.must(os.Rename(folder+".away", folder))
+
 	// ffprobe says that the disk failed. The subtitles are found all the same, and the video stays unread.
 	hurry()
 	good := w.tools.FFprobe
 	w.tools.FFprobe = filepath.Join(t.TempDir(), "ffprobe")
 	w.must(os.WriteFile(w.tools.FFprobe, []byte("#!/bin/sh\necho 'fd:: Input/output error' >&2\nexit 1\n"), 0o700))
-	if unread := w.readAll(time.Second); unread != 1 {
-		t.Errorf("%d videos unread after a disk fault, want 1", unread)
-	}
+	waitForRetry()
 	var found WatchFound
 	w.b.want(http.StatusOK, "GET", "/watch/search?q=hello", nil, &found)
 	if len(found.Videos) != 1 {
