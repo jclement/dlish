@@ -506,12 +506,11 @@ func TestImportRecordedNameChangedSize(t *testing.T) {
 func TestImportMayBeAnotherFile(t *testing.T) {
 	w := newWorld(t)
 	ctx := t.Context()
-	w.putImport("Ferry [one].mp4", "movie")
+	w.shareImport("Ferry [one].mp4", "movie")
 	if why := w.queue.RecordImport(ctx, w.scanImport()[0]); why != "" {
 		t.Fatal(why)
 	}
-	w.putImport("Trip [two].mp4", "other")
-	w.queue.sameFile = func(os.FileInfo, os.FileInfo) bool { return false }
+	w.shareImport("Trip [two].mp4", "movie")
 	if why := w.scanImport()[1].Problem; !strings.Contains(why, "Ferry") {
 		t.Fatal(why)
 	}
@@ -519,9 +518,13 @@ func TestImportMayBeAnotherFile(t *testing.T) {
 
 func TestImportBatchOwners(t *testing.T) {
 	w := newWorld(t)
-	w.putImport("First [a].mp4", "video")
-	w.putImport("Second [b].mp4", "other")
+	w.shareImport("First [a].mp4", "video")
+	w.shareImport("Second [b].mp4", "video")
 	rows := w.scanImport()
+	if !strings.Contains(rows[1].Problem, "First") {
+		t.Error("preview missed duplicate video")
+	}
+	rows[1].Problem = "" // Also check agreement independently.
 	record := w.queue.Importer(t.Context(), rows)
 	if why := record(rows[0]); why != "" {
 		t.Fatal(why)
@@ -570,5 +573,90 @@ func TestImportBesideFiling(t *testing.T) {
 		if n != 19 {
 			t.Fatalf("replan %t, recorded %d of 19 unrelated videos", replan, n)
 		}
+	}
+}
+
+func (w *world) shareImport(name, data string) {
+	w.queue.sameFile = func(os.FileInfo, os.FileInfo) bool { return false }
+	at := time.Unix(1700000000, 0)
+	w.must(os.Chtimes(w.putImport(name, data), at, at))
+}
+
+func TestImportShareShows(t *testing.T) {
+	for _, together := range []bool{true, false} {
+		w := newWorld(t)
+		ctx := t.Context()
+		for _, name := range []string{"One", "Two"} {
+			base := name + "/Film"
+			w.shareImport(base+".mp4", strings.Repeat("x", 1<<20)+name+strings.Repeat("x", 3<<20))
+			w.shareImport(base+".info.json", fmt.Sprintf(`{"extractor":"youtube","id":%q,"channel":%q,"channel_id":%q}`, name, name, name))
+			w.shareImport(base+".en.srt", "")
+			w.shareImport(base+".fr.srt", name)
+			if !together && name == "One" {
+				if why := w.queue.RecordImport(ctx, w.scanImport()[0]); why != "" {
+					t.Fatal(why)
+				}
+			}
+		}
+		rows := w.scanImport()
+		record := w.queue.Importer(ctx, rows)
+		for i, row := range rows {
+			if i == 0 && !together {
+				continue
+			}
+			if row.Problem != "" || len(row.Record.Files) != 4-i {
+				t.Fatalf("preview %s: %s, %v", row.Path, row.Problem, row.Record.Files)
+			}
+			if i == 1 {
+				w.must(os.Remove(filepath.Join(w.library.Path, "Two/Film.en.srt")))
+			}
+			if why := record(row); why != "" {
+				t.Fatal(why)
+			}
+			item, err := w.store.FindItem(ctx, "youtube", row.Record.Media.ID)
+			w.must(err)
+			files, err := w.store.ListFiles(ctx, item.ID)
+			w.must(err)
+			if len(files) != 4-i {
+				t.Fatal(files)
+			}
+			for _, f := range files {
+				if i == 1 && strings.HasSuffix(f.Path, ".en.srt") {
+					t.Fatal("recorded duplicate empty subtitles")
+				}
+			}
+		}
+	}
+}
+
+func TestImportShareClips(t *testing.T) {
+	w := newWorld(t)
+	ctx := t.Context()
+	for i := range 300 {
+		w.shareImport(fmt.Sprintf("Clip [%03d].mp4", i), fmt.Sprintf("video %03d", i))
+	}
+	start := time.Now()
+	rows := w.scanImport()
+	record := w.queue.Importer(ctx, rows)
+	for _, r := range rows {
+		if why := record(r); why != "" {
+			t.Fatal(r.Path, r.Problem, why)
+		}
+	}
+	n, err := w.store.CountItems(ctx, store.ItemQuery{States: []model.ItemState{model.ItemHave}})
+	w.must(err)
+	if n != 300 {
+		t.Fatal(n)
+	}
+	t.Log("scan and record", time.Since(start))
+}
+
+func TestImportLinkedSidecar(t *testing.T) {
+	w := newWorld(t)
+	w.putImport("First [a].mp4", "one")
+	w.putImport("Second [b].mp4", "second")
+	w.must(os.Link(w.putImport("First [a].srt", ""), filepath.Join(w.library.Path, "Second [b].srt")))
+	if why := w.scanImport()[1].Problem; !strings.Contains(why, "First") {
+		t.Fatal("offered a hard link", why)
 	}
 }

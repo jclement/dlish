@@ -115,9 +115,7 @@ func (s *Store) ImportOne(ctx context.Context, in Import) error {
 		return importShow(ctx, tx, in, m, id, now)
 	})
 	if err == nil && in.Owners != nil {
-		for _, f := range in.Files {
-			in.Owners.add(ImportClaim{in.Library.Path, f.Path, in.Media.Title, f.Size, id})
-		}
+		in.Owners.AddImport(in, id)
 	}
 	return err
 }
@@ -186,6 +184,13 @@ type ImportOwners struct {
 type ImportClaim struct {
 	Root, Path, Title string
 	Size, ItemID      int64
+}
+
+// AddImport lets later rows see a video already offered or recorded.
+func (o *ImportOwners) AddImport(in Import, id int64) {
+	for _, f := range in.Files {
+		o.add(ImportClaim{in.Library.Path, f.Path, in.Media.Title, f.Size, id})
+	}
 }
 
 func (o *ImportOwners) add(c ImportClaim) {

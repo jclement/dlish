@@ -13,7 +13,7 @@ func TestImportAgreement(t *testing.T) {
 	lib, err := w.store.GetLibrary(t.Context(), 2)
 	w.must(err)
 	for _, name := range []string{"A [one].mp4", "B [two].mp4", "C [three].mp4"} {
-		w.must(os.WriteFile(filepath.Join(lib.Path, name), []byte("movie"), 0600))
+		w.must(os.WriteFile(filepath.Join(lib.Path, name), []byte(name), 0600))
 	}
 	b.want(400, "POST", "/imports", ImportScan{2, "../outside", "youtube"}, nil)
 	wait := func(id, phase string) ImportStatus {
@@ -34,7 +34,7 @@ func TestImportAgreement(t *testing.T) {
 	scan := func() string {
 		var s ImportStatus
 		b.want(200, "POST", "/imports", ImportScan{2, "", "youtube"}, &s)
-		if rows := wait(s.ID, "ready").Entries; len(rows) != 3 || rows[0].VideoID != "one" {
+		if rows := wait(s.ID, "ready").Entries; len(rows) != 3 || rows[0].VideoID != "one" || rows[1].Problem != "" {
 			t.Fatal(rows)
 		}
 		return s.ID

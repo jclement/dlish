@@ -190,6 +190,11 @@ no queue or database lock. Each item, its show membership and file records commi
 A failed row leaves the rest free to proceed. A restart loses
 the preview and keeps the committed items. An archive-only identity is an ignored item.
 
+When only size and time suggest another name for a file, import compares contents.
+It caches digests per preview or agreement, sampling the start, middle and end of large
+files before reading them in full. Equal videos are refused. Equal sidecars are omitted
+from the later entry. A known alias or a read failure still stops that row.
+
 Imports always set `found = 1`. Shared show files are never adopted. A missing video keeps its
 item ID and gains no rights from its earlier paths. Only listings write subscription choices.
 An explicitly requested video with found media takes no place in a subscription limit. Its date

@@ -279,6 +279,7 @@ func (q *Queue) reviewImport(ctx context.Context, lib model.Library, rows []Impo
 		return nil, errors.New("could not check the library records. Try again")
 	}
 	owners, err := q.importOwners(ctx, rows)
+	checks := filing.ImportChecks{}
 	if err != nil {
 		return nil, errors.New("could not check file owners. Try again")
 	}
@@ -330,7 +331,7 @@ func (q *Queue) reviewImport(ctx context.Context, lib model.Library, rows []Impo
 				}
 			}
 			if len(in.Files) > 0 {
-				r.Problem = q.checkImport(ctx, in, owners)
+				r.Problem = q.checkImport(ctx, in, owners, checks)
 				budget -= len(r.Problem)
 				if budget < 0 {
 					return nil, errImportTooLarge
@@ -352,6 +353,7 @@ func (q *Queue) reviewImport(ctx context.Context, lib model.Library, rows []Impo
 				folders[key], series[in.SeriesKey] = in.SeriesKey, in.Folder
 			}
 
+			owners.AddImport(*in, 0)
 			seen[e.Key()] = true
 		}
 	}
@@ -544,6 +546,7 @@ func (q *Queue) importOwners(ctx context.Context, rows []ImportRow) (*store.Impo
 // against that view and the rows already committed by this import.
 func (q *Queue) Importer(ctx context.Context, rows []ImportRow) func(ImportRow) string {
 	owners, err := q.importOwners(ctx, rows)
+	checks := filing.ImportChecks{}
 	return func(row ImportRow) string {
 		for attempt := 0; ; attempt++ {
 			if err != nil {
@@ -554,7 +557,7 @@ func (q *Queue) Importer(ctx context.Context, rows []ImportRow) func(ImportRow) 
 				return problem
 			}
 			in.Owners = owners
-			problem := q.checkImport(ctx, &in, owners)
+			problem := q.checkImport(ctx, &in, owners, checks)
 			if problem == "" {
 				saveErr := q.Store.ImportOne(ctx, in)
 				if saveErr == nil {
@@ -571,6 +574,7 @@ func (q *Queue) Importer(ctx context.Context, rows []ImportRow) func(ImportRow) 
 			// A download may have started or changed names. Refresh outside
 			// the transaction and keep the new view for the remaining rows.
 			owners, err = q.importOwners(ctx, rows)
+			checks = filing.ImportChecks{}
 		}
 	}
 }
@@ -586,9 +590,15 @@ func (q *Queue) verifyImport(ctx context.Context, row ImportRow, in *store.Impor
 	}
 	defer func() { _ = root.Close() }()
 	in.Files = slices.Clone(in.Files)
-	for i, mark := range row.stamps {
+	i := 0
+	for _, mark := range row.stamps {
 		if ctx.Err() != nil {
 			return "Stopped."
+		}
+		// Omitted sidecars only matter if they supplied metadata.
+		recorded := i < len(in.Files) && in.Files[i].Path == mark.name
+		if !recorded && mark.verify == nil {
+			continue
 		}
 		info, err := archiveStat(root, mark.name)
 		if err != nil || !info.Mode().IsRegular() || !os.SameFile(mark.info, info) || info.Size() != mark.info.Size() {
@@ -602,15 +612,22 @@ func (q *Queue) verifyImport(ctx context.Context, row ImportRow, in *store.Impor
 		if mark.verify != nil && !mark.verify() {
 			return changed
 		}
-		if i < len(in.Files) {
+		if recorded {
 			in.Files[i].ModifiedAt = info.ModTime()
+			i++
 		}
+	}
+	if i != len(in.Files) {
+		return changed
 	}
 	return ""
 }
 
-func (q *Queue) checkImport(ctx context.Context, in *store.Import, owners *store.ImportOwners) string {
+func (q *Queue) checkImport(ctx context.Context, in *store.Import, owners *store.ImportOwners, checks filing.ImportChecks) string {
+	kept := make([]store.File, 0, len(in.Files))
 	for _, f := range in.Files {
+		here := filing.Place{Library: model.Library{Path: in.Library.Path}, Path: f.Path}
+		omit := false
 		for _, claim := range owners.Candidates(in.Library.Path, f) {
 			if in.Previous != 0 && claim.ItemID == in.Previous {
 				continue
@@ -625,14 +642,21 @@ func (q *Queue) checkImport(ctx context.Context, in *store.Import, owners *store
 			if claim.Size >= 0 && claim.Size != f.Size {
 				continue
 			}
-			same, err := q.sameFile.MayBeAny(filing.Place{Library: in.Library, Path: f.Path}, []filing.Place{other})
-			if same {
+			alias, equal, err := checks.Compare(ctx, q.sameFile, here, other)
+			if alias || equal && f.Kind == string(filing.FileMedia) {
 				return "A file may already belong to “" + claim.Title + "”."
 			}
 			if err != nil {
 				return "Could not check the files of “" + claim.Title + "”."
 			}
+			// A library alias would also match the video. We can leave an
+			// equal sidecar out because dlish never deletes imported files.
+			omit = omit || equal
+		}
+		if !omit {
+			kept = append(kept, f)
 		}
 	}
+	in.Files = kept
 	return ""
 }
