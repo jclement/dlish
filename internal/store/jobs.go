@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -26,8 +27,11 @@ var (
 	ErrFiling = errors.New("this download is being filed and can no longer be cancelled")
 )
 
-// JobDownload is the only kind of job so far.
-const JobDownload = "download"
+// Kinds of job.
+const (
+	JobDownload  = "download"
+	JobSubtitles = "subtitles" // for a video that is filed already: see AskSubtitles
+)
 
 // Priorities. Whatever a person pasted goes first, and nothing waits for an old channel to be fetched.
 const (
@@ -36,7 +40,19 @@ const (
 	PriorityBackfill = -2 // chosen together, when a show was added
 )
 
-// Job is one download, waiting, running or finished. Finished jobs are the history.
+// inTurn is SQL for the order in which jobs run. Subtitles go before downloads of the same priority: they take
+// moments, and an old channel can take weeks. Where the site refused lately they go last, however many wait, so
+// that they cannot use up every hour between two refusals. One that a person asked for by itself keeps its place.
+//
+// From a refusal until the site serves something again, whoever was refused least goes first. Otherwise a few videos
+// that are always refused could take every turn between them, and nobody would learn that the site serves others.
+const inTurn = `(job.kind = 'subtitles' AND job.priority <= -2
+		AND job.site IN (SELECT site FROM subtitles_pause WHERE goes_last = 1)),
+	CASE WHEN job.site IN (SELECT site FROM site_pause)
+		OR job.kind = 'subtitles' AND job.site IN (SELECT site FROM subtitles_pause) THEN job.refusals ELSE 0 END,
+	priority DESC, kind DESC, id`
+
+// Job is one download, or one search for subtitles, waiting, running or finished. Finished jobs are the history.
 type Job struct {
 	ID       int64
 	ItemID   int64
@@ -44,10 +60,16 @@ type Job struct {
 	State    model.JobState
 	Priority int    // higher runs first
 	Site     string // at most one job runs per site
-	Attempt  int    // failures that counted so far
-	RunAfter time.Time
+	Attempt  int    // failures that counted so far, without refusals
+	// Refusals is how often the site refused this job because dlish asks too much, and OwnRefusals how many of those
+	// were about this very video. See AnsweredOthers.
+	Refusals    int
+	OwnRefusals int
+	refusedAt   sql.NullInt64
+	RunAfter    time.Time
 	// ProfileID is the quality chosen for this download. Zero means the library's.
 	ProfileID int64
+	Subtitles Subtitles // what to fetch, for JobSubtitles
 
 	LeaseUntil time.Time // zero unless running
 	leaseToken string
@@ -64,17 +86,22 @@ type Job struct {
 }
 
 const jobColumns = `id, item_id, kind, state, priority, site, attempt, run_after, lease_token, lease_until, error_class, error_text,
-	error_detail, profile_id, ytdlp_version, created_at, updated_at, ` + isNoted
+	error_detail, profile_id, ytdlp_version, created_at, updated_at, sub_langs, auto_subs, refusals, own_refusals, refused_at, ` + isNoted
 
 func scanJob(row scanner) (Job, error) {
 	var job Job
 	var runAfter, leaseUntil, profile, created, updated sql.NullInt64
 	var token sql.NullString
+	var langs string
 	err := row.Scan(&job.ID, &job.ItemID, &job.Kind, &job.State, &job.Priority, &job.Site, &job.Attempt, &runAfter, &token, &leaseUntil,
-		&job.ErrorClass, &job.ErrorText, &job.ErrorDetail, &profile, &job.YtdlpVersion, &created, &updated, &job.IsNoted)
+		&job.ErrorClass, &job.ErrorText, &job.ErrorDetail, &profile, &job.YtdlpVersion, &created, &updated,
+		&langs, &job.Subtitles.Auto, &job.Refusals, &job.OwnRefusals, &job.refusedAt, &job.IsNoted)
 	job.RunAfter, job.LeaseUntil, job.leaseToken = fromMillis(runAfter), fromMillis(leaseUntil), token.String
 	job.CreatedAt, job.UpdatedAt, job.ProfileID = fromMillis(created), fromMillis(updated), profile.Int64
-	return job, translate(err)
+	if err != nil {
+		return job, translate(err)
+	}
+	return job, json.Unmarshal([]byte(langs), &job.Subtitles.Langs)
 }
 
 // ---- Adding and looking ----
@@ -178,7 +205,7 @@ func (s *Store) ListJobs(ctx context.Context, limit int, states ...model.JobStat
 }
 
 // isNoted is SQL for Job.IsNoted.
-const isNoted = `(job.state = 'needs_user' AND job.error_class = 'members_only' AND job.priority < 0
+const isNoted = `(job.kind = 'download' AND job.state = 'needs_user' AND job.error_class = 'members_only' AND job.priority < 0
 	AND EXISTS (SELECT 1 FROM item JOIN show ON show.id = item.show_id WHERE item.id = job.item_id AND show.subscribed = 1))`
 
 // NextJobs returns jobs in any of the given states, in the order they will run, without those that are
@@ -189,7 +216,7 @@ func (s *Store) NextJobs(ctx context.Context, limit int, states ...model.JobStat
 		args = append(args, state)
 	}
 	rows, err := s.db.QueryContext(ctx, "SELECT "+jobColumns+" FROM job WHERE state IN ("+placeholders(len(states))+
-		") AND NOT "+isNoted+" ORDER BY priority DESC, id LIMIT ?", append(args, limit)...)
+		") AND NOT "+isNoted+" ORDER BY "+inTurn+" LIMIT ?", append(args, limit)...)
 	jobs, err := collect(rows, err, scanJob)
 	if err != nil {
 		return nil, fmt.Errorf("listing the next jobs: %w", err)
@@ -235,6 +262,8 @@ func (s *Store) CountWaiting(ctx context.Context) ([]Queued, error) {
 type Skip struct {
 	Sites     []string
 	Libraries []int64 // such as those whose disk is not there
+	// Searches are sites where no search for subtitles that is one of many may start.
+	Searches []string
 }
 
 // isHeld is SQL for a job of a show that waits for a person to sign in. One that a person pasted is not
@@ -242,8 +271,8 @@ type Skip struct {
 const isHeld = `(job.priority < 0 AND EXISTS (SELECT 1 FROM item JOIN show ON show.id = item.show_id
 	WHERE item.id = job.item_id AND show.login_site = job.site))`
 
-// ClaimJob takes the next job that may run: highest priority, then oldest, whose time has come, whose
-// site has nothing running and is not paused, and that is neither held nor in skip. It first returns
+// ClaimJob takes the next job that may run: the first inTurn, whose time has come, whose
+// site has nothing running and is not paused, also not for its kind, and that is neither held nor in skip. It first returns
 // expired leases to the queue. It returns ErrNoJob when there is nothing to do.
 func (s *Store) ClaimJob(ctx context.Context, lease time.Duration, ytdlpVersion string, skip Skip) (Job, error) {
 	var job Job
@@ -254,8 +283,12 @@ func (s *Store) ClaimJob(ctx context.Context, lease time.Duration, ytdlpVersion 
 			return err
 		}
 		var id int64
-		args := []any{now.UnixMilli(), now.UnixMilli()}
+		args := []any{now.UnixMilli(), now.UnixMilli(), now.UnixMilli()}
 		for _, site := range skip.Sites {
+			args = append(args, site)
+		}
+		args = append(args, PriorityBackfill)
+		for _, site := range skip.Searches {
 			args = append(args, site)
 		}
 		for _, library := range skip.Libraries {
@@ -265,10 +298,12 @@ func (s *Store) ClaimJob(ctx context.Context, lease time.Duration, ytdlpVersion 
 			WHERE state IN ('queued', 'waiting') AND run_after <= ?
 				AND site NOT IN (SELECT site FROM job WHERE state = 'running')
 				AND site NOT IN (SELECT site FROM site_pause WHERE until > ?)
+				AND NOT (kind = 'subtitles' AND site IN (SELECT site FROM subtitles_pause WHERE until > ?))
 				AND site NOT IN (`+placeholders(len(skip.Sites))+`)
+				AND NOT (kind = 'subtitles' AND priority <= ? AND site IN (`+placeholders(len(skip.Searches))+`))
 				AND NOT EXISTS (SELECT 1 FROM item WHERE item.id = job.item_id AND library_id IN (`+placeholders(len(skip.Libraries))+`))
 				AND NOT `+isHeld+`
-			ORDER BY priority DESC, id LIMIT 1`, args...).Scan(&id)
+			ORDER BY `+inTurn+` LIMIT 1`, args...).Scan(&id)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil // commit, to keep any recovery
 		}
@@ -361,9 +396,27 @@ type Failure struct {
 	Detail string // yt-dlp's own words
 	// RunAfter is the next try. Zero means a person must decide first.
 	RunAfter time.Time
-	// KeepAttempts leaves the attempt count alone, for waits that are nobody's failure: a site's
-	// rate limit, or a stream that has not started.
+	// KeepAttempts leaves the attempt count alone, for waits that are nobody's failure: a disk that is
+	// away, or a stream that has not started.
 	KeepAttempts bool
+	// IsRefusal counts it among Job.Refusals, and IsOwn among Job.OwnRefusals.
+	IsRefusal, IsOwn bool
+}
+
+// afresh is SQL that makes a job forget how it went so far.
+const afresh = `state = 'queued', attempt = 0, refusals = 0, own_refusals = 0, refused_at = NULL,
+	error_class = '', error_text = '', error_detail = ''`
+
+// AnsweredOthers reports whether a job's site has served another one since it last refused this one, so that
+// refusing it again is about this video and not about dlish. A site may still answer searches for subtitles while it
+// refuses downloads, so for a download only other downloads count.
+func (s *Store) AnsweredOthers(ctx context.Context, job Job) (answered bool, err error) {
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM job
+		WHERE site = ? AND id <> ? AND state = 'done' AND updated_at > ? AND (kind = 'download' OR ? = 'subtitles'))`,
+		job.Site, job.ID, job.refusedAt, job.Kind).Scan(&answered); err != nil {
+		return false, fmt.Errorf("looking for what %s answered: %w", job.Site, err)
+	}
+	return answered, nil
 }
 
 // FailJob ends a run without success. The job waits for its next try or for a person.
@@ -376,8 +429,14 @@ func (s *Store) FailJob(ctx context.Context, job Job, failure Failure) error {
 	if failure.KeepAttempts {
 		counted = 0
 	}
-	if err := s.changeLeased(ctx, s.db, job, `state = ?, run_after = ?, attempt = attempt + ?, error_class = ?, error_text = ?, error_detail = ?,
-		lease_token = NULL, lease_until = NULL`, state, runAfter.UnixMilli(), counted, failure.Class, failure.Text, failure.Detail); err != nil {
+	refusedAt := job.refusedAt
+	if failure.IsRefusal {
+		refusedAt = sql.NullInt64{Int64: s.now().UnixMilli(), Valid: true}
+	}
+	if err := s.changeLeased(ctx, s.db, job, `state = ?, run_after = ?, attempt = attempt + ?, refusals = refusals + ?,
+		own_refusals = own_refusals + ?, refused_at = ?, error_class = ?, error_text = ?, error_detail = ?,
+		lease_token = NULL, lease_until = NULL`, state, runAfter.UnixMilli(), counted, failure.IsRefusal,
+		failure.IsOwn, refusedAt, failure.Class, failure.Text, failure.Detail); err != nil {
 		return fmt.Errorf("recording failure of job %d: %w", job.ID, err)
 	}
 	return nil
@@ -400,6 +459,10 @@ func (s *Store) CompleteJob(ctx context.Context, job Job, libraryID int64, files
 		}
 		if err := execOne(ctx, tx, "UPDATE item SET state = 'have', library_id = ?, arrived_at = ?, updated_at = ? WHERE id = ?",
 			libraryID, s.now().UnixMilli(), s.now().UnixMilli(), job.ItemID); err != nil {
+			return err
+		}
+		// Its last word is no longer a refusal: see inTurn.
+		if _, err := tx.ExecContext(ctx, "DELETE FROM site_pause WHERE site = ? AND until <= ?", job.Site, s.now().UnixMilli()); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, "DELETE FROM filing_journal WHERE job_id = ?", job.ID)
@@ -427,7 +490,8 @@ func (s *Store) changeLeased(ctx context.Context, q querier, job Job, set string
 // job returns ErrNotFound.
 //
 // Once filing has begun it returns ErrFiling, unless filing itself failed and waits for a person.
-// Then the journal is dropped; call filing.Undo first, while it can still say what was moved.
+// Then the journal is dropped; call filing.Undo first, while it can still say what was moved. A search for subtitles
+// can be cancelled like that whenever it does not run, because the video itself is not on its way.
 func (s *Store) CancelJob(ctx context.Context, id int64) error {
 	if err := s.inTx(ctx, func(tx *sql.Tx) error { return s.cancelJob(ctx, tx, id) }); err != nil {
 		return fmt.Errorf("cancelling job %d: %w", id, err)
@@ -438,7 +502,8 @@ func (s *Store) CancelJob(ctx context.Context, id int64) error {
 func (s *Store) cancelJob(ctx context.Context, tx *sql.Tx, id int64) error {
 	var filing bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
-			SELECT 1 FROM filing_journal JOIN job ON job.id = job_id WHERE job_id = ? AND state <> 'needs_user')`, id).Scan(&filing); err != nil {
+			SELECT 1 FROM filing_journal JOIN job ON job.id = job_id WHERE job_id = ? AND state <> 'needs_user'
+				AND (kind = 'download' OR state = 'running'))`, id).Scan(&filing); err != nil {
 		return err
 	}
 	if filing {
@@ -461,7 +526,7 @@ func (s *Store) MoveUp(ctx context.Context, itemID int64) error {
 		if err != nil {
 			return err
 		}
-		if job.Priority >= PriorityPasted {
+		if job.Priority >= PriorityPasted || job.Kind != JobDownload {
 			return ErrNotFound
 		}
 		now := s.now().UnixMilli()
@@ -471,8 +536,7 @@ func (s *Store) MoveUp(ctx context.Context, itemID int64) error {
 		if err := execOne(ctx, tx, "UPDATE job SET priority = ?, updated_at = ? WHERE id = ?", PriorityPasted, now, job.ID); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE job SET state = 'queued', attempt = 0, run_after = ?, error_class = '', error_text = '',
-			error_detail = '' WHERE id = ? AND state IN ('waiting', 'needs_user')`, now, job.ID)
+		_, err = tx.ExecContext(ctx, "UPDATE job SET "+afresh+`, run_after = ? WHERE id = ? AND state IN ('waiting', 'needs_user')`, now, job.ID)
 		return err
 	})
 	if err != nil {
@@ -482,15 +546,20 @@ func (s *Store) MoveUp(ctx context.Context, itemID int64) error {
 }
 
 // RetryJob runs a waiting or stopped job as soon as possible, with its attempts and last error
-// forgotten. Someone asked for it, so it also ends a pause of the job's site.
+// forgotten. Someone asked for it, so it also ends a pause of the job's site, and for a search for
+// subtitles what holds those back.
 func (s *Store) RetryJob(ctx context.Context, id int64) error {
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		now := s.now().UnixMilli()
-		if err := execOne(ctx, tx, `UPDATE job SET state = 'queued', attempt = 0, run_after = ?, error_class = '', error_text = '',
-			error_detail = '', updated_at = ? WHERE id = ? AND state IN ('queued', 'waiting', 'needs_user')`, now, now, id); err != nil {
+		if err := execOne(ctx, tx, "UPDATE job SET "+afresh+`, run_after = ?, updated_at = ?
+			WHERE id = ? AND state IN ('queued', 'waiting', 'needs_user')`, now, now, id); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, "DELETE FROM site_pause WHERE site = (SELECT site FROM job WHERE id = ?)", id)
+		if _, err := tx.ExecContext(ctx, "DELETE FROM site_pause WHERE site = (SELECT site FROM job WHERE id = ?)", id); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `DELETE FROM subtitles_pause
+			WHERE site = (SELECT site FROM job WHERE id = ? AND kind = 'subtitles')`, id)
 		return err
 	})
 	if err != nil {
@@ -501,22 +570,50 @@ func (s *Store) RetryJob(ctx context.Context, id int64) error {
 
 // ---- Waiting together ----
 
-// PauseSite keeps every job of a site from starting before a time.
+// PauseSite keeps every job of a site from starting before a time. From then on downloads go before searches for
+// subtitles, until one of those is answered.
 func (s *Store) PauseSite(ctx context.Context, site string, until time.Time) error {
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO site_pause (site, until) VALUES (?, ?)
-		ON CONFLICT (site) DO UPDATE SET until = max(until, excluded.until)`, site, until.UnixMilli()); err != nil {
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO site_pause (site, until) VALUES (?, ?)
+			ON CONFLICT (site) DO UPDATE SET until = max(until, excluded.until)`, site, until.UnixMilli()); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO subtitles_pause (site, until, goes_last) VALUES (?, 0, 1)
+			ON CONFLICT (site) DO UPDATE SET goes_last = 1`, site)
+		return err
+	})
+	if err != nil {
 		return fmt.Errorf("pausing %s: %w", site, err)
+	}
+	return nil
+}
+
+// PauseSubtitles keeps only a site's searches for subtitles from starting before a time.
+func (s *Store) PauseSubtitles(ctx context.Context, site string, until time.Time) error {
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO subtitles_pause (site, until, goes_last) VALUES (?, ?, 0)
+		ON CONFLICT (site) DO UPDATE SET until = max(until, excluded.until)`, site, until.UnixMilli()); err != nil {
+		return fmt.Errorf("pausing subtitles from %s: %w", site, err)
 	}
 	return nil
 }
 
 // SitePauses returns the sites paused now and until when.
 func (s *Store) SitePauses(ctx context.Context) (map[string]time.Time, error) {
+	return s.pauses(ctx, "site_pause")
+}
+
+// SubtitlePauses returns the sites where only searches for subtitles are paused now, and until when.
+func (s *Store) SubtitlePauses(ctx context.Context) (map[string]time.Time, error) {
+	return s.pauses(ctx, "subtitles_pause")
+}
+
+// pauses reads one of the two tables of pauses.
+func (s *Store) pauses(ctx context.Context, table string) (map[string]time.Time, error) {
 	type pause struct {
 		site  string
 		until sql.NullInt64
 	}
-	rows, err := s.db.QueryContext(ctx, "SELECT site, until FROM site_pause WHERE until > ?", s.now().UnixMilli())
+	rows, err := s.db.QueryContext(ctx, "SELECT site, until FROM "+table+" WHERE until > ?", s.now().UnixMilli())
 	pauses, err := collect(rows, err, func(row scanner) (found pause, err error) {
 		err = row.Scan(&found.site, &found.until)
 		return found, err

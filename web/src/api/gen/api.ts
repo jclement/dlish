@@ -539,9 +539,34 @@ export interface Item {
   files: File[];
   job?: Job;
   /**
+   * NoSubtitles are the languages its site had none in when dlish last asked.
+   */
+  no_subtitles?: string[];
+  /**
+   * LostSubtitles are those that did not come with the others, although there may be some.
+   */
+  lost_subtitles?: string[];
+  /**
    * IsDoomed is set if someone agreed to delete it and its turn has not come. Adding it again keeps it.
    */
   is_doomed?: boolean;
+}
+/**
+ * SubtitlesRequest asks for the subtitles of videos that are on disk.
+ */
+export interface SubtitlesRequest {
+  languages: string[]; // as in Profile.SubLangs; at least one
+  auto: boolean; // machine-made ones will do where there are no others
+}
+/**
+ * AskedSubtitles is what came of asking for every video of a subscription or library.
+ */
+export interface AskedSubtitles {
+  queued_count: number /* int */;
+  /**
+   * KnownCount is how many were passed over because their site had none before.
+   */
+  known_count: number /* int */;
 }
 /**
  * DeletePreview says what deleting a video would do now, file by file. If no file goes, deleting is refused.
@@ -587,6 +612,7 @@ export interface File {
 export interface Job {
   id: number /* int64 */;
   item_id: number /* int64 */;
+  kind: string; // download, or subtitles for a video that is on disk already
   state: model.JobState;
   attempt: number /* int */;
   run_after?: string;
@@ -625,7 +651,7 @@ export interface Hold {
  * Progress is live. It is not stored.
  */
 export interface Progress {
-  stage: string; // download, merge or file
+  stage: string; // download, merge or file; or subtitles, which has no percentage
   downloaded_bytes: number /* int64 */;
   total_bytes: number /* int64 */; // zero when unknown
   percent: number /* float64 */; // never goes backwards within one attempt

@@ -18,6 +18,14 @@ type schedule struct {
 	network   []time.Duration // before each further try
 	unknown   time.Duration   // one more try for a failure dlish does not know
 	sitePause time.Duration
+	// refused is before each further try of a job that its site refused; the last one repeats. Each is longer than
+	// sitePause, so that other jobs go first when the pause ends, and one that is always refused cannot hold them up.
+	refused []time.Duration
+	// searchGaps is how many of the usual gaps, about 30 seconds in all, come after a search for subtitles that was
+	// one of many. Such searches take moments, and would ask a site more often than downloads ever do.
+	searchGaps int
+	// signIn is how long searches leave a site alone that wants a signed-in account for one after another.
+	signIn time.Duration
 	// extractor is the longest wait for an update check, which normally ends it much sooner. It
 	// outlasts the updater's own limit of 20 minutes.
 	extractor time.Duration
@@ -37,6 +45,9 @@ var defaultSchedule = schedule{
 	network:    []time.Duration{time.Minute, 10 * time.Minute, time.Hour, 6 * time.Hour, 24 * time.Hour},
 	unknown:    10 * time.Minute,
 	sitePause:  time.Hour,
+	refused:    []time.Duration{2 * time.Hour, 4 * time.Hour, 8 * time.Hour, 16 * time.Hour},
+	searchGaps: 4,
+	signIn:     24 * time.Hour,
 	extractor:  30 * time.Minute,
 	soon:       time.Minute,
 	notMounted: 5 * time.Minute,
@@ -50,11 +61,15 @@ var defaultSchedule = schedule{
 // maxAttempts stops a job that keeps failing in changing ways, or that crashes dlish each time.
 const maxAttempts = 6
 
+// maxOwnRefusals stops a job that its site refused this often while it answered others in between. A site that
+// refuses everything is waited for, however long that takes: that is about dlish and not about any video.
+const maxOwnRefusals = 4
+
 // rechecks is how often a video of a show that is private or gone gets another try.
 const rechecks = 2
 
-// refusalsToHold is how many downloads in a row a site refuses without a signed-in account before the
-// rest of the show waits for a person.
+// refusalsToHold is how many jobs of a kind in a row a site refuses without a signed-in account before the
+// rest of the show waits for a person, or its searches for subtitles for a day.
 const refusalsToHold = 3
 
 // failed is a failure with everything needed to decide on it.
@@ -66,6 +81,10 @@ type failed struct {
 	// not mounted.
 	waitOnly bool
 	final    bool // trying again is pointless
+	// onlySubtitles marks trouble with a subtitle file alone, which says nothing about downloads.
+	onlySubtitles bool
+	// isOwn marks a refusal that is about this very video: see store.AnsweredOthers.
+	isOwn bool
 }
 
 // errGaveUp ends a job that crashes dlish or fails in changing ways.
@@ -77,9 +96,11 @@ func explain(err error) failed {
 	var check *filing.CheckError
 	switch {
 	case errors.As(err, &engine):
-		return failed{class: engine.Class, text: engine.Message, detail: engine.Raw}
+		return failed{class: engine.Class, text: engine.Message, detail: engine.Raw, onlySubtitles: engine.OnlySubtitles}
 	case errors.Is(err, errGaveUp):
 		return failed{class: model.ErrUnknown, text: Sentence(err), final: true}
+	case errors.Is(err, filing.ErrVideoGone):
+		return failed{class: model.ErrUnknown, text: Sentence(err) + " So dlish did not add any subtitles.", final: true}
 	case errors.Is(err, filing.ErrNotMounted):
 		return failed{class: model.ErrUnknown, waitOnly: true,
 			text: "The library's disk does not seem to be mounted: its " + filing.MarkerName + " file is missing. dlish waits until it is back."}
@@ -97,9 +118,11 @@ func explain(err error) failed {
 // verdict is what to record, and what to do beyond this job.
 type verdict struct {
 	store.Failure
-	pauseSite   bool
-	holdForDisk bool
-	freshen     bool // look for a newer yt-dlp, then try again
+	pauseSite time.Time // when its jobs may start again; zero for no pause
+	// pauseSubtitles is the same for only its searches for subtitles.
+	pauseSubtitles time.Time
+	holdForDisk    bool
+	freshen        bool // look for a newer yt-dlp, then try again
 }
 
 // decide applies the table. previous is the class of the job's last failure.
@@ -116,8 +139,18 @@ func (s schedule) decide(failure failed, job store.Job, item store.Item, now tim
 	}
 	switch failure.class {
 	case model.ErrRateLimited:
-		wait(s.sitePause)
-		result.KeepAttempts, result.pauseSite = true, true
+		// Only searches are held back by what only they need.
+		if job.Kind == store.JobSubtitles && failure.onlySubtitles {
+			result.pauseSubtitles = now.Add(s.sitePause)
+		} else {
+			result.pauseSite = now.Add(s.sitePause)
+		}
+		result.KeepAttempts, result.IsRefusal, result.IsOwn = true, true, failure.isOwn
+		if failure.isOwn && job.OwnRefusals+1 >= maxOwnRefusals {
+			result.Text += " It let dlish have others in between, so dlish has stopped trying this one."
+		} else {
+			wait(s.refused[min(job.Refusals, len(s.refused)-1)])
+		}
 	case model.ErrNotLiveYet:
 		wait(s.notLive)
 		if item.Media.StartsAt.After(result.RunAfter) {
@@ -139,7 +172,7 @@ func (s schedule) decide(failure failed, job store.Job, item store.Item, now tim
 		}
 	case model.ErrUnavailable:
 		// Nobody is waiting for one video of a whole channel, and some are only private for a while.
-		if item.ShowID != 0 && job.Attempt < rechecks {
+		if item.ShowID != 0 && job.Kind != store.JobSubtitles && job.Attempt < rechecks {
 			wait(s.recheck)
 		}
 	case model.ErrUnknown:

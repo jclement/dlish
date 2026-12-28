@@ -117,6 +117,7 @@ func (s *Server) routes() []route {
 		{method: "DELETE", path: "/items/{id}", answer: s.deleteItem},
 		{method: "GET", path: "/items/{id}/delete-preview", answer: s.getDeletePreview},
 		{method: "POST", path: "/items/{id}/missing", answer: s.postMissing},
+		{method: "POST", path: "/items/{id}/subtitles", answer: s.postSubtitles},
 		{method: "POST", path: "/jobs/{id}/retry", answer: s.postRetry},
 		{method: "POST", path: "/jobs/{id}/cancel", answer: s.postCancel},
 		{method: "POST", path: "/sites/{site}/retry", answer: s.postSignInRetry},
@@ -144,6 +145,7 @@ func (s *Server) routes() []route {
 		{method: "DELETE", path: "/subscriptions/{id}", answer: s.deleteSubscription},
 		{method: "POST", path: "/subscriptions/{id}/check", answer: s.postCheck},
 		{method: "POST", path: "/subscriptions/{id}/keep-preview", answer: s.postKeepPreview},
+		{method: "POST", path: "/subscriptions/{id}/subtitles", answer: s.postShowSubtitles},
 
 		{method: "POST", path: "/delete-preview", answer: s.postDeletePreview},
 		{method: "POST", path: "/deletions", answer: s.postDeletion},
@@ -155,6 +157,7 @@ func (s *Server) routes() []route {
 		{method: "PUT", path: "/libraries/{id}", answer: s.putLibrary},
 		{method: "DELETE", path: "/libraries/{id}", answer: s.deleteLibrary},
 		{method: "POST", path: "/libraries/{id}/default", answer: s.postDefaultLibrary},
+		{method: "POST", path: "/libraries/{id}/subtitles", answer: s.postLibrarySubtitles},
 		{method: "GET", path: "/rules", answer: s.getRules},
 		{method: "POST", path: "/rules", answer: s.postRule},
 		{method: "PUT", path: "/rules/order", answer: s.putRuleOrder},

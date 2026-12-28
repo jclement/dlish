@@ -200,8 +200,8 @@ type Chosen map[int64]bool
 
 // BeginDeletion notes what is to be deleted: check gets what the scope covers and returns the videos that go, or
 // an error, and then nothing changes. All else happens at once: the subscriptions of whole shows end, videos
-// that wait or are being downloaded leave the queue and count as deleted, and those with files wait for
-// DeleteAgreed. It returns the jobs it ended, whose workers do not know yet.
+// that wait or are being downloaded leave the queue and count as deleted, searches for subtitles end, and videos
+// with files wait for DeleteAgreed. It returns the jobs it ended, whose workers do not know yet.
 //
 // It returns ErrFiling if a chosen video is just being filed.
 func (s *Store) BeginDeletion(ctx context.Context, scope Scope, check func(Doom) (Chosen, error)) (ended []Job, err error) {
@@ -266,6 +266,8 @@ func (s *Store) doom(ctx context.Context, tx *sql.Tx, video Candidate, withFiles
 			return nil, err
 		}
 		ended = &job
+	} else if ended, err = s.endSearch(ctx, tx, video.ItemID); err != nil {
+		return nil, err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO deletion_item (item_id, with_files, arrived_at) SELECT id, ?, arrived_at FROM item WHERE id = ?
 		ON CONFLICT (item_id) DO UPDATE SET outcome = '', with_files = excluded.with_files, arrived_at = excluded.arrived_at`, withFiles, video.ItemID)
@@ -391,11 +393,17 @@ func (s *Store) WaitingDeletions(ctx context.Context) ([]Waiting, error) {
 }
 
 // IsDoomed reports whether a video is still to be deleted.
-func (s *Store) IsDoomed(ctx context.Context, itemID int64) (isDoomed bool, err error) {
-	if err := s.db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM deletion_item WHERE item_id = ? AND outcome = '')", itemID).Scan(&isDoomed); err != nil {
+func (s *Store) IsDoomed(ctx context.Context, itemID int64) (bool, error) {
+	found, err := isDoomed(ctx, s.db, itemID)
+	if err != nil {
 		return false, fmt.Errorf("looking whether item %d is to be deleted: %w", itemID, err)
 	}
-	return isDoomed, nil
+	return found, nil
+}
+
+func isDoomed(ctx context.Context, q querier, itemID int64) (found bool, err error) {
+	err = q.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM deletion_item WHERE item_id = ? AND outcome = '')", itemID).Scan(&found)
+	return found, err
 }
 
 // DeleteAgreed turns a video into a tombstone if it is still to be deleted, and reports whether it is one now. It
@@ -600,11 +608,12 @@ const (
 	isThere = "(i.state = 'have' OR EXISTS (SELECT 1 FROM file WHERE item_id = i.id))"
 )
 
-// forgetKeptShows drops the deleted shows of which a video stays or is wanted again. Their own files stay too.
+// forgetKeptShows drops the deleted shows of which a video stays or is wanted again. Their own files stay too. A
+// search for subtitles is no such wish.
 func forgetKeptShows(ctx context.Context, tx *sql.Tx) error {
 	_, err := tx.ExecContext(ctx, `DELETE FROM deletion_show AS d WHERE EXISTS (`+itsItems+isThere+` AND i.state <> 'deleted'
 			AND NOT EXISTS (SELECT 1 FROM deletion_item WHERE item_id = i.id AND outcome = ''))
-		OR EXISTS (`+itsItems+`EXISTS (SELECT 1 FROM job WHERE item_id = i.id AND state IN `+openJobs+`))`)
+		OR EXISTS (`+itsItems+`EXISTS (SELECT 1 FROM job WHERE item_id = i.id AND kind = '`+JobDownload+`' AND state IN `+openJobs+`))`)
 	return err
 }
 

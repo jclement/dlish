@@ -70,7 +70,7 @@ Titles never reach yt-dlp's path handling, and re-filing reuses the filing code.
 | Class | Action |
 |---|---|
 | Network, 5xx | Retry: 1 m, 10 m, 1 h, 6 h, 24 h, then stop |
-| Rate limited, bot check | Pause the whole **site** for an hour; do not burn retries |
+| Rate limited, bot check | Pause the whole **site** for an hour. Try this one again after 2 h, 4 h, 8 h, 16 h and so on; stop only if others were served meanwhile, 4 times |
 | Sign-in, age, members | Stop; offer cookies |
 | Private, removed, geo-blocked | Stop. Subscriptions recheck weekly, twice |
 | Not live yet | Wait for the start time |

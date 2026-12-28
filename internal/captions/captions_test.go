@@ -32,6 +32,14 @@ func TestRead(t *testing.T) {
 			"00:00:01,000 --> 00:00:03,000\nfirst line\n\n00:00:03,000 --> 00:00:03,010\nfirst line\n\n" +
 				"00:00:03,010 --> 00:00:05,000\nfirst line\nsecond line\n\n00:00:05,000 --> 00:00:05,010\nsecond line\n",
 			[]Cue{{second, 3010 * time.Millisecond, "first line"}, {3010 * time.Millisecond, 5010 * time.Millisecond, "second line"}}},
+		"a blank line before the text, as YouTube writes after a silence": {
+			"1\n00:00:18,800 --> 00:00:21,790\n\nnow we begin\n\n2\n00:00:21,790 --> 00:00:21,800\nnow we begin\n \n\n" +
+				"3\n00:00:21,800 --> 00:00:25,000\nnow we begin\nand go on\n",
+			[]Cue{{18800 * time.Millisecond, 21800 * time.Millisecond, "now we begin"}, {21800 * time.Millisecond, 25 * second, "and go on"}}},
+		"an empty cue does not swallow the next": {
+			"1\n00:00:01,000 --> 00:00:02,000\n\n2\n00:00:03,000 --> 00:00:04,000\ntwo\n\n" +
+				"00:00:05,000 --> 00:00:06,000\n\n00:00:07,000 --> 00:00:08,000\nfour\n\n9\n00:00:09,000 --> 00:00:10,000\n\n",
+			[]Cue{{3 * second, 4 * second, "two"}, {7 * second, 8 * second, "four"}}},
 		"a chorus sung twice stays": {
 			"00:00:01,000 --> 00:00:02,000\nla\n\n00:00:09,000 --> 00:00:10,000\nla\n",
 			[]Cue{{second, 2 * second, "la"}, {9 * second, 10 * second, "la"}}},

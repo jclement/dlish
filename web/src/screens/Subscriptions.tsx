@@ -19,6 +19,7 @@ import { DeleteSelected } from "./DeleteQuestion";
 import { EndShow } from "./EndShow";
 import { Keeping } from "./Keeping";
 import { KeepQuestion, unclearText } from "./KeepQuestion";
+import { GetSubtitles } from "./Subtitles";
 
 export function Subscriptions({ show }: { show: number | undefined }) {
   const list = useSubscriptions();
@@ -358,6 +359,7 @@ function Actions({ subscription }: { subscription: Subscription }) {
       >
         {paused ? "Resume" : "Pause"}
       </button>
+      <GetSubtitles of={{ subscription: id, library: subscription.library_id }} />
     </div>
   );
 }

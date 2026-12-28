@@ -57,8 +57,13 @@ interface QualityProps {
 }
 
 export function QualityChoice({ libraryID, value, onChange }: QualityProps) {
+  const { data: profiles = [] } = useProfiles();
+  const { data: libraries = [] } = useLibraries();
+  const chosen = value || libraries.find((library) => library.id === libraryID)?.profile_id;
+  const profile = profiles.find((candidate) => candidate.id === chosen);
+  const isWithoutAuto = !!profile?.sub_langs.length && !profile.auto_subs;
   return (
-    <Field label="Quality">
+    <Field label="Quality" hint={isWithoutAuto && "Leaves out machine-made subtitles."}>
       {(ids) => (
         <select
           {...ids}

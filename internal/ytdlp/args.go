@@ -1,6 +1,7 @@
 package ytdlp
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -108,6 +109,24 @@ func (r Runner) downloadArgs(profile model.Profile, link string) ([]string, erro
 	return append(args, "--", link), nil
 }
 
+// subtitlesArgs fetch a video's subtitles and nothing else. There is no --ignore-no-formats-error: it would turn
+// a refusal, such as a check for bots, into a video that seems to have no subtitles.
+func (r Runner) subtitlesArgs(profile model.Profile, link string) ([]string, error) {
+	extra, errExtra := NormalizeExtraArgs(profile.ExtraArgs)
+	languages, errLanguages := languageArgs(profile)
+	if err := errors.Join(errExtra, errLanguages); err != nil {
+		return nil, err
+	}
+	if len(languages) == 0 {
+		return nil, errors.New("choose at least one subtitle language")
+	}
+	args := append(r.commonArgs(), "--playlist-items", "1", "--output", outputTemplate, "--skip-download")
+	args = append(args, guardArgs...)
+	args = append(args, extra...)
+	args = append(args, languages...)
+	return append(args, "--", link), nil
+}
+
 // ---- Profile ----
 
 // subLang is a language tag, or one followed by ".*" for all its variants. yt-dlp treats these
@@ -151,19 +170,30 @@ func profileArgs(profile model.Profile) ([]string, error) {
 			args = append(args, "--format-sort", "res:"+strconv.Itoa(profile.MaxHeight))
 		}
 	}
-	if len(profile.SubLangs) > 0 {
-		for _, lang := range profile.SubLangs {
-			if !subLang.MatchString(lang) {
-				return nil, fmt.Errorf("subtitle language %q is not a language code such as en or pt-BR", lang)
-			}
-		}
-		args = append(args, "--write-subs", "--sub-langs", strings.Join(profile.SubLangs, ","), "--convert-subs", "srt")
-		if profile.AutoSubs {
-			args = append(args, "--write-auto-subs")
-		}
+	subtitles, err := languageArgs(profile)
+	if err != nil {
+		return nil, err
 	}
+	args = append(args, subtitles...)
 	if profile.SponsorBlock {
 		args = append(args, "--sponsorblock-mark", sponsorCategories)
+	}
+	return args, nil
+}
+
+// languageArgs asks for a profile's subtitles, if it wants any.
+func languageArgs(profile model.Profile) ([]string, error) {
+	if len(profile.SubLangs) == 0 {
+		return nil, nil
+	}
+	for _, lang := range profile.SubLangs {
+		if !subLang.MatchString(lang) {
+			return nil, fmt.Errorf("subtitle language %q is not a language code such as en or pt-BR", lang)
+		}
+	}
+	args := []string{"--write-subs", "--sub-langs", strings.Join(profile.SubLangs, ","), "--convert-subs", "srt"}
+	if profile.AutoSubs {
+		args = append(args, "--write-auto-subs")
 	}
 	return args, nil
 }

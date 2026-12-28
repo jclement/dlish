@@ -32,6 +32,8 @@ type run struct {
 	version string // yt-dlp used; empty if none ran
 	// secondOpinion is set when the previous yt-dlp ran, because the current one failed on this video.
 	secondOpinion bool
+	// noSubtitles are the languages that the site turned out to have none in, although it has others.
+	noSubtitles []string
 }
 
 func (q *Queue) work(r *run) {
@@ -93,6 +95,9 @@ func (q *Queue) process(r *run) (err error) {
 	if err != nil {
 		return err
 	}
+	if r.job.Kind == store.JobSubtitles {
+		return q.subtitles(r, library, begun != nil)
+	}
 	if begun == nil {
 		if err := q.download(r, library); err != nil {
 			return err
@@ -148,10 +153,10 @@ func (q *Queue) download(r *run, library model.Library) error {
 }
 
 // runnerFor chooses the yt-dlp for a run: the current one, or the one before it if the current one
-// already failed on this video. See trial.
+// already failed on this video. See trial, which is about downloads only.
 func (q *Queue) runnerFor(r *run) (ytdlp.Runner, func()) {
 	bin, release := q.Versions.Use()
-	if q.trial.wantsSecondOpinion(bin.Version, r.item.ID) {
+	if r.job.Kind == store.JobDownload && q.trial.wantsSecondOpinion(bin.Version, r.item.ID) {
 		if previous, releasePrevious, ok := q.Versions.UsePrevious(); ok {
 			release()
 			bin, release, r.secondOpinion = previous, releasePrevious, true
@@ -315,12 +320,18 @@ func (q *Queue) record(ctx context.Context, r *run, err error) {
 		}
 		return
 	}
+	if r.job.Kind == store.JobSubtitles && q.dropIfGone(ctx, r) {
+		return
+	}
 	q.fail(ctx, r, explain(err))
 }
 
 func (q *Queue) succeeded(ctx context.Context, r *run) {
+	delete(q.refusals, refuser{r.item.ShowID, r.job.Site, r.job.Kind})
+	if r.job.Kind == store.JobSubtitles {
+		return // it says nothing about whether this yt-dlp can download
+	}
 	slog.Info("filed", "title", r.item.Media.Title, "site", r.job.Site)
-	delete(q.refusals, refuser{r.item.ShowID, r.job.Site})
 	if r.item.ShowID != 0 {
 		q.Tidy() // it may have taken the place of an older one
 	}
@@ -333,8 +344,21 @@ func (q *Queue) succeeded(ctx context.Context, r *run) {
 }
 
 func (q *Queue) fail(ctx context.Context, r *run, failure failed) {
+	if isHopeless(r.job, failure.class) {
+		slog.Info("there are no subtitles to be had", "title", r.item.Media.Title, "site", r.job.Site, "reason", failure.text)
+		if err := q.Store.CompleteSubtitles(ctx, r.job, nil, store.MissingSubtitles{}); err != nil {
+			slog.Error("recording a search for subtitles", "error", err)
+		}
+		return
+	}
+	if failure.class == model.ErrRateLimited {
+		var err error
+		if failure.isOwn, err = q.Store.AnsweredOthers(ctx, r.job); err != nil {
+			slog.Error("judging a refusal", "error", err)
+		}
+	}
 	verdict := q.schedule.decide(failure, r.job, r.item, time.Now())
-	if failure.class == model.ErrExtractor {
+	if failure.class == model.ErrExtractor && r.job.Kind == store.JobDownload {
 		_, release, hasPrevious := q.Versions.UsePrevious()
 		if hasPrevious {
 			release()
@@ -352,10 +376,13 @@ func (q *Queue) fail(ctx context.Context, r *run, failure failed) {
 			verdict.RunAfter = time.Time{}
 		}
 	}
-	if verdict.pauseSite {
-		if err := q.Store.PauseSite(ctx, r.job.Site, verdict.RunAfter); err != nil {
+	if !verdict.pauseSite.IsZero() {
+		if err := q.Store.PauseSite(ctx, r.job.Site, verdict.pauseSite); err != nil {
 			slog.Error("pausing a site", "error", err)
 		}
+	}
+	if !verdict.pauseSubtitles.IsZero() {
+		q.pauseSubtitles(ctx, r.job.Site, verdict.pauseSubtitles)
 	}
 	slog.Warn("download failed", "job", r.job.ID, "site", r.job.Site, "class", failure.class, "reason", failure.text)
 	if err := q.Store.FailJob(ctx, r.job, verdict.Failure); err != nil {
@@ -375,23 +402,28 @@ func (q *Queue) fail(ctx context.Context, r *run, failure failed) {
 
 // ---- Sites that want a signed-in account ----
 
-// refuser is a site as one show meets it. Each show counts for itself: age-restricted videos in one
-// channel say nothing about another.
+// refuser is a site as one show meets it with one kind of job. Each show counts for itself: age-restricted
+// videos in one channel say nothing about another. Nor do old videos without subtitles about new ones.
 type refuser struct {
 	showID int64
 	site   string
+	kind   string
 }
 
 // countRefusal holds a show's other downloads once its site has refused several in a row. Asking on
 // would fail thousands of times, and may get this address blocked. A pasted link was asked for by
-// itself, so it does not count. The caller holds control.
+// itself, so it does not count. Searches for subtitles hold back only searches. The caller holds control.
 func (q *Queue) countRefusal(ctx context.Context, r *run) {
 	if r.item.ShowID == 0 || r.job.Priority == store.PriorityPasted {
 		return
 	}
-	by := refuser{r.item.ShowID, r.job.Site}
+	by := refuser{r.item.ShowID, r.job.Site, r.job.Kind}
 	q.refusals[by]++
 	if q.refusals[by] < refusalsToHold {
+		return
+	}
+	if r.job.Kind == store.JobSubtitles {
+		q.pauseSubtitles(ctx, r.job.Site, time.Now().Add(q.schedule.signIn))
 		return
 	}
 	if err := q.Store.HoldShow(ctx, r.item.ShowID, r.job.Site); err != nil {
@@ -412,7 +444,7 @@ func (q *Queue) release(ctx context.Context, jobID int64) error {
 	if err != nil {
 		return err
 	}
-	delete(q.refusals, refuser{item.ShowID, job.Site})
+	delete(q.refusals, refuser{item.ShowID, job.Site, job.Kind})
 	if item.ShowID == 0 {
 		return nil
 	}

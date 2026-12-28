@@ -21,6 +21,8 @@ var (
 	ErrTombstone = errors.New("this video was removed from the archive and will not be downloaded again unless you ask")
 	// ErrJobOpen means a video still has a download that is not finished or cancelled.
 	ErrJobOpen = errors.New("this video has an unfinished download. Cancel it first")
+	// ErrDoomed means that someone agreed to delete a video, and its turn has not come.
+	ErrDoomed = errors.New("this video is about to be deleted")
 )
 
 // Route is where an item goes and why.

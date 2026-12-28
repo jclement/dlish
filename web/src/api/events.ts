@@ -50,7 +50,9 @@ function applyItem(client: QueryClient, item: Item) {
       .find((known) => known.id === item.id);
     const change = describeChange(before, item);
     if (change) announce(change);
-    if (item.state === "have" && before?.state !== "have") refreshShelves(client);
+    // Subtitles that came count as well, so a job that ends is news.
+    if (item.state === "have" && (before?.state !== "have" || (before.job && !item.job)))
+      refreshShelves(client);
     const placed = placeItem(home, item);
     client.setQueryData(keys.home, placed);
     if (isRunningLow(placed) || item.job?.held) client.invalidateQueries({ queryKey: keys.home });
@@ -95,7 +97,9 @@ function refreshAfterDeleting(client: QueryClient) {
 export function describeChange(before: Item | undefined, after: Item): string | undefined {
   const [from, to] = [before && placeOf(before), placeOf(after)];
   if (from === to) return undefined;
-  if (to === "downloading") return `Downloading ${after.media.title}`;
+  if (to === "downloading")
+    return `${after.job?.kind === "subtitles" ? "Getting subtitles for" : "Downloading"} ${after.media.title}`;
+  if (to === "arrived" && before?.state === "have") return undefined; // only its subtitles did
   if (to === "arrived") return `${after.media.title} has arrived`;
   if (to === "needs_you") return `${after.media.title} needs you`;
   return undefined;

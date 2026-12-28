@@ -25,11 +25,12 @@ func New(t testing.TB) *Fake { return &Fake{t, t.TempDir()} }
 const script = `#!/bin/sh
 D='{dir}'; V='{version}'; mode=download; cookies=none; type=mkv; before=
 for arg; do
-  case "$arg" in --dump-single-json) mode=probe ;; --extract-audio) type=m4a ;; --version) echo "$V"; exit 0 ;; esac
+  case "$arg" in --dump-single-json) mode=probe ;; --skip-download) mode=subs ;; --extract-audio) type=m4a ;; --version) echo "$V"; exit 0 ;; esac
   [ "$before" = --cookies ] && cookies=cookies
   before=$arg
 done
 name=${arg##*/}
+none() { echo '[info] There are no subtitles for the requested languages'; }
 fail() { echo "ERROR: [fake] $name: $1" >&2; exit 1; }
 progress() { echo "DLISH-DL {\"filename\": \"$1\", \"downloaded_bytes\": $2, \"total_bytes\": $3, \"speed\": 1000, \"eta\": 1}"; }
 echo "$mode $name $V $cookies" >> "$D/log"
@@ -37,6 +38,11 @@ echo "$mode $name $V $cookies" >> "$D/log"
 if [ $mode = probe ]; then
   [ -f "$D/$name.probe" ] && . "$D/$name.probe"
   cat "$D/$name.json"
+  exit 0
+fi
+if [ $mode = subs ]; then
+  args="$*"
+  if [ -f "$D/$name.subs" ]; then . "$D/$name.subs"; else none; fi
   exit 0
 fi
 [ -f "$D/$name.download" ] && . "$D/$name.download"
@@ -107,7 +113,11 @@ func (f *Fake) OnDownload(name, commands string) { f.write(name+".download", com
 // OnProbe does the same for lookups.
 func (f *Fake) OnProbe(name, commands string) { f.write(name+".probe", commands+"\n") }
 
-// Log returns one line for each run: "probe" or "download", the video, the version, and "cookies" or
+// OnSubs does the same for runs that fetch only subtitles, and can read their arguments in $args. A video without
+// it has none, which commands say by calling none. Files go to the working folder, such as media.en.srt.
+func (f *Fake) OnSubs(name, commands string) { f.write(name+".subs", commands+"\n") }
+
+// Log returns one line for each run: "probe", "download" or "subs", the video, the version, and "cookies" or
 // "none".
 func (f *Fake) Log() []string {
 	content, err := os.ReadFile(filepath.Join(f.Dir, "log"))

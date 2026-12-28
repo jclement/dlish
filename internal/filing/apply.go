@@ -110,6 +110,11 @@ func (f *filer) apply(ctx context.Context, job int64, req Request) (Result, erro
 			return Result{}, err
 		}
 	}
+	return f.carryOut(ctx, entry, resumed)
+}
+
+// carryOut does the moves of an entry that are not done yet, then deletes staging.
+func (f *filer) carryOut(ctx context.Context, entry journalEntry, resumed bool) (Result, error) {
 	for first := entry.Step; entry.Step < len(entry.Moves); entry.Step++ {
 		if err := f.save(ctx, entry); err != nil {
 			return Result{}, err
@@ -634,7 +639,7 @@ func (f *filer) isSameFile(a, b string, aInfo, bInfo fs.FileInfo) (bool, error) 
 // ErrFiled means the video itself is in the library, so the job must be finished and not undone.
 var ErrFiled = errors.New("the video is already in the library, so this can only be finished. Try again")
 
-// Undo takes back what an unfinished Apply put in the library, then deletes its staging folder.
+// Undo takes back what an unfinished Apply or AddSubtitles put in the library, then deletes its staging folder.
 // Call it only while no worker holds the job. It removes a file only when it is certain that this
 // job placed it and that it is unchanged; whatever is shared or in doubt stays. Without a journal
 // entry nothing was moved, and it does nothing.
@@ -653,7 +658,7 @@ func Undo(ctx context.Context, library model.Library, journal Journal) error {
 	video := entry.Moves[last]
 	// The journal alone does not prove it: a power cut may have taken the video out again.
 	placed, err := f.root.Lstat(video.To)
-	isPlaced := err == nil && placed.Mode().IsRegular() && placed.Size() == video.Size
+	isPlaced := err == nil && video.Kind == FileMedia && placed.Mode().IsRegular() && placed.Size() == video.Size
 	if isPlaced && (entry.Step > last || entry.Step == last && f.isGone(path.Join(entry.Staging, video.From))) {
 		return ErrFiled
 	}
@@ -678,7 +683,8 @@ func (f *filer) isGone(name string) bool {
 
 // placedHere reports whether the file at a move's destination is certainly this job's own work.
 func (f *filer) placedHere(staging string, move Move, finished bool) bool {
-	if move.Shared || move.KeepExisting || move.Found {
+	// Added subtitles always keep what exists. Found then says which are not ours.
+	if move.Shared || move.Found || move.KeepExisting && move.Kind != FileSubtitle {
 		return false
 	}
 	placed, err := f.root.Lstat(move.To)

@@ -641,6 +641,52 @@ describe("the rest", () => {
     expect(within(sheet).getByRole("link", { name: "Download again" })).toBeDefined();
   });
 
+  it("gets subtitles for a video that is on disk", async () => {
+    const { user, world, requests } = openApp("/?item=102");
+    const sheet = await screen.findByRole("dialog");
+    await user.click(await within(sheet).findByRole("button", { name: "Get subtitles" }));
+    const form = await within(sheet).findByRole("form", { name: "Get subtitles" });
+    const languages = within(form).getByLabelText<HTMLInputElement>("Languages");
+    expect(languages.value).toBe("en");
+    expect(document.activeElement).toBe(languages);
+    expect(within(form).getByText(/they contain mistakes/)).toBeDefined();
+    expect(within(form).getByLabelText<HTMLInputElement>("Machine-made ones will do").checked).toBe(false);
+    await user.click(within(form).getByRole("button", { name: "Get subtitles" }));
+    expect(await within(sheet).findByText("In the queue for subtitles")).toBeDefined();
+    expect(requests).toContain("POST /api/v1/items/102/subtitles");
+    // It can be watched and deleted all the while.
+    expect(within(sheet).getByRole("link", { name: "Watch" })).toBeDefined();
+    expect(within(sheet).getByRole("button", { name: "Delete the video" })).toBeDefined();
+    const read = () => request<Item>("GET", "/items/102");
+    for (let i = 0; i < 200 && (await read()).job; i++) act(() => world.tick());
+    expect(await within(sheet).findByText(/\.en\.srt$/)).toBeDefined();
+    expect(screen.queryByText(`${(await read()).media.title} has arrived`)).toBeNull();
+  });
+
+  it("says that a site had no subtitles, and lets a person ask again", async () => {
+    const { user, world } = openApp("/?item=102");
+    const sheet = await screen.findByRole("dialog");
+    act(() => world.setSpeechless(102, { no_subtitles: ["en"], lost_subtitles: ["fr", "de"] }));
+    expect(
+      await within(sheet).findByText("The site had no subtitles in en when dlish last asked."),
+    ).toBeDefined();
+    expect(within(sheet).getByText(/^Subtitles in fr, de did not come\./)).toBeDefined();
+    await user.click(await within(sheet).findByRole("button", { name: "Get subtitles" }));
+    expect(await within(sheet).findByLabelText("Languages")).toBeDefined();
+    await user.click(within(sheet).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(document.activeElement?.textContent).toBe("Get subtitles"));
+  });
+
+  it("gets the missing subtitles of a library", async () => {
+    const { user, requests } = openApp("/libraries");
+    const opener = (await screen.findAllByRole("button", { name: "Get missing subtitles", hidden: true }))[0];
+    await user.click(opener as HTMLElement);
+    const form = await screen.findByRole("form", { name: "Get subtitles", hidden: true });
+    await user.click(within(form).getByRole("button", { name: "Get subtitles", hidden: true }));
+    expect(await screen.findByText(/^(dlish looks for subtitles for|Nothing )/)).toBeDefined();
+    expect(requests.some((sent) => /^POST \/api\/v1\/libraries\/\d+\/subtitles$/.test(sent))).toBe(true);
+  });
+
   it("names the files that stay, before the answer", async () => {
     const { user, world } = openApp("/?item=102");
     const sheet = await screen.findByRole("dialog");

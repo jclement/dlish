@@ -7,6 +7,7 @@ import type {
   AddedShow,
   AddRequest,
   AddShowRequest,
+  AskedSubtitles,
   Cookies,
   Credentials,
   DeletedItem,
@@ -38,6 +39,7 @@ import type {
   Status,
   Subscription,
   SubscriptionChange,
+  SubtitlesRequest,
 } from "../src/api/gen/api";
 import {
   channelID,
@@ -109,7 +111,7 @@ const NO_SKIP: Skip = {
   longer_than_seconds: 0,
 };
 
-const jobPlace = (site: string) => ({ site, behind: false, noted: false });
+const jobPlace = (site: string) => ({ kind: "download", site, behind: false, noted: false });
 const ENTRIES_SHOWN = 20;
 
 /** A subscription without what is counted when it is asked for. */
@@ -125,6 +127,9 @@ const isIn = (shown: ShownVideo[], video: PlannedVideo) =>
   shown.some((one) => one.item_id === video.item_id && one.key === video.key);
 
 const NONE_LEFT = { kept: 0, unseen: 0, listed: 0, stopped: 0, stuck: 0 };
+
+/** Whether a video is still to be downloaded. One on disk can have a job too, for its subtitles. */
+const isAwaited = ({ job, state }: Item) => Boolean(job) && state !== "have";
 
 export class World {
   private readonly items = new Map<number, Item>();
@@ -336,6 +341,10 @@ export class World {
     for (const item of this.unfinished("running")) {
       const progress = item.job?.progress;
       if (!item.job || !progress) continue;
+      if (item.job.kind === "subtitles") {
+        this.finishSubtitles(item);
+        continue;
+      }
       if (item.media.kind === "live") progress.downloaded_bytes += 3e6;
       else if (progress.percent >= 100) this.finish(item);
       else item.job.progress = progressAt(item.media.size_bytes, Math.min(100, progress.percent + 1.5));
@@ -345,6 +354,7 @@ export class World {
     if (next?.job && this.unfinished("running").length < this.settings.max_downloads) {
       next.job.state = "running";
       next.job.progress = progressAt(next.media.size_bytes, 0);
+      if (next.job.kind === "subtitles") next.job.progress.stage = "subtitles";
       this.send({ type: "item", item: next });
     }
   }
@@ -354,6 +364,43 @@ export class World {
     item.state = "have";
     item.files = filesOf(item.media, [place.root, ...place.folders].join("/"), place.file_name);
     delete item.job;
+  }
+
+  // ---- Subtitles ----
+
+  /** Tests name a video here that lacks subtitles which dlish asked for. */
+  setSpeechless(id: number, missing: { no_subtitles?: string[]; lost_subtitles?: string[] }) {
+    const item = this.items.get(id) ?? fail(notFound("video"));
+    Object.assign(item, missing);
+    this.send({ type: "item", item });
+  }
+
+  private askSubtitles(item: Item, { languages }: SubtitlesRequest): Item {
+    if (!languages.length) throw invalid("Choose at least one language, such as en.");
+    const place = { ...jobPlace(item.media.site), kind: "subtitles" };
+    item.job = { id: ++this.lastID, item_id: item.id, state: "queued", attempt: 0, ...place };
+    this.send({ type: "item", item });
+    return item;
+  }
+
+  private askAllSubtitles(items: Item[], wishes: SubtitlesRequest): AskedSubtitles {
+    const bare = items.filter(
+      (item) =>
+        item.state === "have" &&
+        !item.job &&
+        (item.lost_subtitles || !item.files.some(({ kind }) => kind === "subtitle")),
+    );
+    const fresh = bare.filter((item) => !item.no_subtitles);
+    for (const item of fresh) this.askSubtitles(item, wishes);
+    return { queued_count: fresh.length, known_count: bare.length - fresh.length };
+  }
+
+  private finishSubtitles(item: Item) {
+    delete item.job;
+    delete item.lost_subtitles;
+    const path = item.files[0]?.path.replace(/\.[^.]+$/, ".en.srt") ?? "";
+    item.files = [...item.files, { path, kind: "subtitle", size_bytes: 24_000 }];
+    this.send({ type: "item", item });
   }
 
   // ---- Events ----
@@ -778,11 +825,11 @@ export class World {
       const video: PlannedVideo = {
         item_id: item.id,
         key: `${item.media.extractor} ${item.media.video_id}`,
-        has_files: !item.job && item.files.length > 0,
+        has_files: !isAwaited(item) && item.files.length > 0,
         title: item.media.title,
         published_at: item.media.published_at,
-        size_bytes: item.job ? 0 : item.media.size_bytes,
-        is_waiting: Boolean(item.job),
+        size_bytes: isAwaited(item) ? 0 : item.media.size_bytes,
+        is_waiting: isAwaited(item),
         wanted_by: this.shows
           .filter((show) => !ending.includes(show) && show !== this.subscriptionAt(item))
           .filter((show) => this.subscription(show, Number.POSITIVE_INFINITY).latest.includes(item))
@@ -814,13 +861,12 @@ export class World {
     const chosen = items.filter((item) =>
       [...agreed.goes, ...agreed.ticked].some((one) => one.item_id === item.id),
     );
-    this.doomed = chosen.filter((item) => !item.job);
+    this.doomed = chosen.filter((item) => !isAwaited(item));
     for (const item of this.doomed) item.is_doomed = true;
-    for (const item of chosen)
-      if (item.job) {
-        delete item.job;
-        this.bury(item);
-      }
+    for (const item of chosen) {
+      if (isAwaited(item)) this.bury(item);
+      delete item.job;
+    }
     this.status.deleting = this.doomed.length
       ? {
           total: chosen.length,
@@ -936,6 +982,19 @@ export class World {
         return { data: this.deletePreview(id) };
       case "POST /items/#/missing":
         return { data: this.takeOff(id) };
+      case "POST /items/#/subtitles":
+        return { data: this.askSubtitles(this.items.get(id) ?? fail(notFound("video")), await body()) };
+      case "POST /subscriptions/#/subtitles": {
+        const show = this.shows.find((candidate) => candidate.id === id) ?? fail(notFound("subscription"));
+        return { data: this.askAllSubtitles(this.have(show), await body()) };
+      }
+      case "POST /libraries/#/subtitles":
+        return {
+          data: this.askAllSubtitles(
+            [...this.items.values()].filter((item) => item.library_id === id),
+            await body(),
+          ),
+        };
       case "DELETE /items/#":
         return { data: this.remove(id) };
       case "POST /jobs/#/retry":
@@ -1081,10 +1140,18 @@ export class World {
     const item =
       [...this.items.values()].find((candidate) => candidate.job?.id === jobID) ?? fail(notFound("download"));
     if (isRetry) {
-      item.job = { id: jobID, item_id: item.id, state: "queued", attempt: 1, ...jobPlace(item.media.site) };
+      const kind = item.job?.kind ?? "download";
+      item.job = {
+        id: jobID,
+        item_id: item.id,
+        state: "queued",
+        attempt: 1,
+        ...jobPlace(item.media.site),
+        kind,
+      };
     } else {
+      if (item.job?.kind !== "subtitles") item.state = "ignored";
       delete item.job;
-      item.state = "ignored";
     }
     this.send({ type: "item", item });
     return item;

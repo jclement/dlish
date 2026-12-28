@@ -418,8 +418,13 @@ func TestOtherJobsAreNotDownloads(t *testing.T) {
 	if len(doom.Videos) != 1 || doom.Videos[0].IsQueued || !doom.Videos[0].IsRecorded {
 		t.Errorf("covers %+v", doom.Videos)
 	}
-	_, err = s.BeginDeletion(t.Context(), Scope{Items: tally.Added}, agreeToAll)
-	must(t, err)
+	// Such a job ends with the yes. One that is there all the same is not lost without a word: see queue.buryAgreed.
+	ended, err := s.BeginDeletion(t.Context(), Scope{Items: tally.Added}, agreeToAll)
+	if err != nil || len(ended) != 1 || ended[0].Kind != JobSubtitles {
+		t.Errorf("ended %+v, %v", ended, err)
+	}
+	wantState(t, s, ended[0].ID, model.JobCancelled)
+	change(t, s, "UPDATE job SET state = 'needs_user' WHERE item_id = ?", a)
 	_, err = s.DeleteAgreed(t.Context(), a)
 	wantErr(t, err, ErrJobOpen)
 	change(t, s, "UPDATE job SET state = 'done' WHERE item_id = ?", a)
@@ -486,6 +491,39 @@ func TestEndedShows(t *testing.T) {
 	_, err := s.BeginDeletion(ctx, Scope{Shows: []int64{other.ID}}, agreeToAll)
 	must(t, err)
 	want()
+}
+
+// While subtitles are put beside a video its turn waits, but that is no wish to keep it or its show.
+func TestSubtitlesDoNotKeepAShow(t *testing.T) {
+	s, _ := openTest(t)
+	ctx := t.Context()
+	show, tally := addShow(t, s, films, true, listed("a", "b"))
+	fileAsEpisodes(t, s, tally.Added...)
+	a, b := tally.Added[0], tally.Added[1]
+	change(t, s, "UPDATE job SET state = 'done'")
+	must(t, s.AskSubtitles(ctx, a, english, testSite))
+	job := claim(t, s)
+	must(t, s.FilingJournal(job).Save(ctx, []byte("{}")))
+	ended, err := s.BeginDeletion(ctx, Scope{Shows: []int64{show.ID}}, agreeToAll)
+	if err != nil || len(ended) != 0 {
+		t.Fatalf("ended %+v, %v", ended, err)
+	}
+	wantDoomed(t, s, a, b)
+	_, err = s.DeleteAgreed(ctx, a)
+	wantErr(t, err, ErrJobOpen)
+	if empty, err := s.EmptyShows(ctx); err != nil || len(empty) != 0 {
+		t.Errorf("empty %+v, %v", empty, err)
+	}
+	must(t, s.CompleteSubtitles(ctx, job, []File{{LibraryID: 2, Path: "a.en.srt", Kind: "subtitle", Size: 5}}, MissingSubtitles{}))
+	for _, id := range []int64{a, b} {
+		if isDeleted, err := s.DeleteAgreed(ctx, id); err != nil || !isDeleted {
+			t.Errorf("item %d: %v, %v", id, isDeleted, err)
+		}
+		must(t, s.ForgetFiles(ctx, id))
+	}
+	if empty, err := s.EmptyShows(ctx); err != nil || len(empty) != 1 {
+		t.Errorf("empty %+v, %v; want the show", empty, err)
+	}
 }
 
 func wantListed(t *testing.T, s *Store, want int) {

@@ -49,6 +49,7 @@ type held struct {
 
 // listHeld reads the videos of a show. One may go if nothing else wants it: it came from this
 // subscription, nobody asked for it, no other show does, and dlish itself wrote its files and noted when.
+// Subtitles that are only waited for do not keep it, but it stays while they are being fetched or filed.
 // One that nobody has watched stays too, unless the limits say otherwise. Those on a disk that is away
 // wait until it is back.
 //
@@ -65,7 +66,8 @@ func listHeld(ctx context.Context, q querier, show Show, now time.Time, away []i
 				AND (? OR EXISTS (SELECT 1 FROM watch WHERE item_id = item.id AND watched_at IS NOT NULL))
 				AND NOT EXISTS (SELECT 1 FROM watch WHERE item_id = item.id AND updated_at > ?)
 				AND NOT EXISTS (SELECT 1 FROM show_entry WHERE item_id = item.id AND show_id <> show.id AND wanted = 1)
-				AND NOT EXISTS (SELECT 1 FROM job WHERE item_id = item.id AND state IN ('queued', 'running', 'waiting', 'needs_user'))
+				AND NOT EXISTS (SELECT 1 FROM job WHERE item_id = item.id AND state IN ('queued', 'running', 'waiting', 'needs_user')
+					AND (kind = 'download' OR state = 'running' OR EXISTS (SELECT 1 FROM filing_journal WHERE job_id = job.id)))
 				AND NOT EXISTS (SELECT 1 FROM file WHERE item_id = item.id
 					AND (found <> 0 AND kind = 'media' OR modified_at IS NULL OR library_id IN (`+placeholders(len(away))+`))),
 			COALESCE(? > 0 AND item.arrived_at < ?

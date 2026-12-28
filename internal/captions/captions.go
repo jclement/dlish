@@ -56,6 +56,9 @@ func Read(from io.Reader) ([]Cue, error) {
 		if !ok {
 			continue
 		}
+		if startsBlank(lines[i+1:]) {
+			i++
+		}
 		var said []string
 		for i+1 < len(lines) && strings.TrimSpace(lines[i+1]) != "" {
 			i++
@@ -69,6 +72,20 @@ func Read(from io.Reader) ([]Cue, error) {
 	}
 	slices.SortStableFunc(cues, func(a, b Cue) int { return int(a.Start - b.Start) })
 	return withoutRepeats(cues), nil
+}
+
+// startsBlank reports whether the lines after a cue's time begin with a blank one and then its text. YouTube writes
+// that after each silence, although a blank line ends a cue. Where the next cue follows, this one is just empty.
+func startsBlank(lines []string) bool {
+	if len(lines) < 2 || strings.TrimSpace(lines[0]) != "" {
+		return false
+	}
+	for _, line := range lines[1:min(3, len(lines))] { // a cue may have a number or a name before its time
+		if timing.MatchString(line) {
+			return false
+		}
+	}
+	return true
 }
 
 func readTiming(line string) (start, end time.Duration, ok bool) {

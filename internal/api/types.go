@@ -432,8 +432,25 @@ type Item struct {
 	AddedAt     time.Time       `json:"added_at"`
 	Files       []File          `json:"files"`
 	Job         *Job            `json:"job,omitempty"`
+	// NoSubtitles are the languages its site had none in when dlish last asked.
+	NoSubtitles []string `json:"no_subtitles,omitempty"`
+	// LostSubtitles are those that did not come with the others, although there may be some.
+	LostSubtitles []string `json:"lost_subtitles,omitempty"`
 	// IsDoomed is set if someone agreed to delete it and its turn has not come. Adding it again keeps it.
 	IsDoomed bool `json:"is_doomed,omitempty"`
+}
+
+// SubtitlesRequest asks for the subtitles of videos that are on disk.
+type SubtitlesRequest struct {
+	Languages []string `json:"languages"` // as in Profile.SubLangs; at least one
+	Auto      bool     `json:"auto"`      // machine-made ones will do where there are no others
+}
+
+// AskedSubtitles is what came of asking for every video of a subscription or library.
+type AskedSubtitles struct {
+	QueuedCount int `json:"queued_count"`
+	// KnownCount is how many were passed over because their site had none before.
+	KnownCount int `json:"known_count"`
 }
 
 // DeletePreview says what deleting a video would do now, file by file. If no file goes, deleting is refused.
@@ -467,6 +484,7 @@ type File struct {
 type Job struct {
 	ID       int64            `json:"id"`
 	ItemID   int64            `json:"item_id"`
+	Kind     string           `json:"kind"` // download, or subtitles for a video that is on disk already
 	State    model.JobState   `json:"state"`
 	Attempt  int              `json:"attempt"`
 	RunAfter *time.Time       `json:"run_after,omitempty"`
@@ -495,7 +513,7 @@ type Hold struct {
 
 // Progress is live. It is not stored.
 type Progress struct {
-	Stage           string  `json:"stage"` // download, merge or file
+	Stage           string  `json:"stage"` // download, merge or file; or subtitles, which has no percentage
 	DownloadedBytes int64   `json:"downloaded_bytes"`
 	TotalBytes      int64   `json:"total_bytes"` // zero when unknown
 	Percent         float64 `json:"percent"`     // never goes backwards within one attempt

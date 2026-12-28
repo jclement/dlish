@@ -65,9 +65,14 @@ out, which is what makes taking over at once safe.
   A filing that finds one gone moves it again, or stops and keeps staging.
 - **A plain link's identity** is yt-dlp's ID and a hash of the page's address, because that ID is only
   the last part of it. A link whose address changes each time therefore counts as new each time.
-- **Waiting is not failing.** A rate limit, a full disk, a disk that is not mounted and a stream that
-  has not ended do not use up attempts. A rate limit pauses the site; a full disk pauses everything
-  until 1 GB more is free or someone asks for a retry.
+- **Waiting is not failing.** A full disk, a disk that is not mounted and a stream that has not ended do not use
+  up attempts. A full disk pauses everything until 1 GB more is free or someone asks for a retry.
+- **One refused video does not hold the rest.** A rate limit pauses the site for an hour. The job that met it
+  waits longer, 2 hours and then twice as long each time up to 16, so others go first. Refusals are counted apart
+  from failures. One is held against the job only if the site has served another since it last refused this one
+  (`store.AnsweredOthers`), and the fourth such ends it. So a site that refuses everything is waited for, however
+  long that takes. Until it serves something again, whoever was refused least goes first, so that a few videos
+  that are always refused cannot take every turn (`inTurn`).
 - **A library whose disk is away holds up only itself.** Its jobs are not claimed until a check, once a
   minute, finds it well again. No job is claimed before the first check after a start.
 - **Pause, stop and cancel** end yt-dlp but let filing finish, which takes moments. Cancelling a job
@@ -83,6 +88,38 @@ out, which is what makes taking over at once safe.
   its one retry from the version before. If that works it is a vote against the current version; two
   votes from one site, with no success of the current version there in between, roll it back. Update
   checks run first, so a newer version always gets its chance.
+
+## How subtitles come later
+
+A job of the kind `subtitles` (`queue/subtitles.go`, `store/subtitles.go`) fetches them for a video that is filed
+already. Profiles leave machine-made subtitles out, and most videos have no others.
+
+- **It is a job like a download**, so the same claims, leases, pauses, holds and refusals apply, and a site has
+  one at a time, one request to look at a video. For one video it runs just after pasted links; for many,
+  after new videos and before the back catalogue, since each takes moments and an old channel can take weeks.
+- **The video stays `have`**, whatever becomes of the job, and does not count as newly arrived. It can be
+  watched, and deleted: that ends the job, and so does anything else that takes the video off the disk. Limits
+  spare it only while the job runs or files. If the video turns out to be gone, the job ends by itself and the
+  video counts as missing, so that it can be downloaded again.
+- **Filing only adds** (`filing.AddSubtitles`). It uses the journal, names the files after the video and moves
+  nothing but subtitles. One that is there stays, and is recorded as found and not as dlish's own. Each run
+  starts from an empty staging folder, because yt-dlp takes half a file for a whole one.
+- **It never holds up downloads.** A refusal of a subtitle file alone pauses only the searches of that site
+  (`subtitles_pause`). A refusal of the whole site pauses everything there, and afterwards every download that can
+  run goes before the searches, however many wait, until one of them is answered. A search asked for by hand keeps
+  its place. A site that wants a signed-in
+  account for three in a row gets no searches for a day; the show's downloads go on.
+- **Many take their time.** After a search that was one of many, the next such one waits about 30 seconds.
+  Otherwise they would be faster than any download, and near the number of requests at which YouTube refuses.
+- **None is an answer, not a failure.** It counts only if yt-dlp says that the site lists none in these languages
+  and gave no warning about something it could not fetch (`ytdlp/subtitles.go`). An empty file, a missing one and
+  subtitles that the site holds back, if they were asked for, are failures. `no_subtitles` notes for which
+  languages, and whether machine-made ones would have done. Asking for many passes over a video only if that
+  covers the new wishes. If only some languages came, it notes the others, and whether the site has none or they
+  were lost; asking for many tries the lost ones again. When many were asked for, a video that is private, gone or for members counts as having
+  none, so that nobody has to dismiss hundreds.
+- **It says nothing about yt-dlp's health.** Neither success nor failure counts for or against the version in
+  use, because subtitles do not show whether it can download.
 
 ## How a whole show works
 
@@ -209,6 +246,10 @@ video goes the way above.
   again. As a second safeguard the list notes when the video had arrived. If it has arrived again since, it
   stays. A show that is added again keeps its own files. If no person asked, but a check found it in another
   subscription, it stays too, and the report says so (`listed`).
+- **A search for subtitles does not hold up a deletion, nor is it a wish to keep the video.** The yes ends one that
+  is open, and so does the video's turn, whatever state it is in. Only while it puts files beside the video does
+  the turn wait, for moments. What it had filed before is on record like any other file, so it counts in the
+  question and goes with the video. While a video waits to be deleted, no new search is accepted for it.
 - **Stop** (`StopDeletion`) keeps every video whose turn has not come. The one whose files are just going is
   finished. A subscription that ended with the deleting stays ended, and the report says so (`deletion_end`).
   What was only in the queue left it with the yes and counts as deleted. One whose old files had come back is

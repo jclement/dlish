@@ -505,6 +505,16 @@ func TestLibraryTotalsAndPreviews(t *testing.T) {
 	must(t, s.CompleteJob(ctx, claim(t, s), library, []File{{LibraryID: library, Path: "a", Size: 2}, {LibraryID: library, Path: "b", Size: 3}}))
 	totals, err := s.TotalsByLibrary(ctx)
 	must(t, err)
+	// A search for subtitles only counts while it runs.
+	must(t, s.AskSubtitles(ctx, item.ID, english, "example.test"))
+	if busy, _ := s.LibraryBusy(ctx, library); busy {
+		t.Error("busy with a search that waits")
+	}
+	search := claim(t, s)
+	if busy, _ := s.LibraryBusy(ctx, library); !busy {
+		t.Error("not busy with a search that runs")
+	}
+	must(t, s.DropJob(ctx, search))
 	if busy, _ := s.LibraryBusy(ctx, library); busy || totals[library] != (LibraryTotals{Items: 1, Bytes: 5}) {
 		t.Errorf("busy = %v, totals = %+v", busy, totals)
 	}

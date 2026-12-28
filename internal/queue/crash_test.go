@@ -36,7 +36,7 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// runUntilCrash returns nil if every job was done before the moment came.
+// runUntilCrash returns nil if no job was left before the moment came.
 func runUntilCrash(dir, bin, at string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -60,7 +60,7 @@ func runUntilCrash(dir, bin, at string) error {
 	}
 	go func() {
 		for ; ctx.Err() == nil; time.Sleep(20 * time.Millisecond) {
-			if done, err := db.ListJobs(ctx, 1, model.JobDone); err == nil && len(done) == 1 {
+			if left, err := db.ListJobs(ctx, 1, model.JobQueued, model.JobRunning, model.JobWaiting, model.JobNeedsUser); err == nil && len(left) == 0 {
 				cancel()
 			}
 		}

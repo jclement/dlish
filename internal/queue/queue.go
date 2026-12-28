@@ -85,11 +85,13 @@ type Queue struct {
 
 	mu       sync.Mutex // guards the fields below
 	runs     map[int64]*run
-	siteFree map[string]time.Time // when a site's next download may start
-	paused   bool
-	hold     *diskHold
-	stopping bool
-	checking int64 // the subscription being checked, or zero
+	siteFree map[string]time.Time // when a site's next job may start
+	// searchFree is when a site's next search for subtitles that is one of many may start.
+	searchFree map[string]time.Time
+	paused     bool
+	hold       *diskHold
+	stopping   bool
+	checking   int64 // the subscription being checked, or zero
 	// abandoned are cancelled jobs whose staging folders may still be there, and deleteProblem is why the deleting of
 	// many videos does not go on.
 	abandoned     []store.Job
@@ -112,7 +114,7 @@ func New(ctx context.Context, cfg Config) (*Queue, error) {
 	q := &Queue{
 		Config: cfg, Changes: newChanges(), wake: make(chan struct{}, 1), wakeChecks: make(chan struct{}, 1), wakeTidy: make(chan struct{}, 1),
 		wakeDelete: make(chan struct{}, 1),
-		refusals:   map[refuser]int{}, runs: map[int64]*run{}, siteFree: map[string]time.Time{},
+		refusals:   map[refuser]int{}, runs: map[int64]*run{}, siteFree: map[string]time.Time{}, searchFree: map[string]time.Time{},
 		crashAt: func(string) {}, schedule: defaultSchedule,
 	}
 	feeds, err := feed.New(cfg.Runner.ProxyURL)
@@ -201,12 +203,12 @@ func (q *Queue) fill(ctx context.Context) time.Duration {
 			return q.schedule.poll
 		}
 		limit := q.maxDownloads(ctx)
-		busy, next, running := q.busySites()
+		busy, searched, next, running := q.busySites()
 		if running >= limit {
 			return next
 		}
 		job, err := q.Store.ClaimJob(ctx, lease, q.Versions.Status().Current,
-			store.Skip{Sites: busy, Libraries: q.troubledLibraries()})
+			store.Skip{Sites: busy, Searches: searched, Libraries: q.troubledLibraries()})
 		if errors.Is(err, store.ErrNoJob) {
 			return next
 		}
@@ -236,31 +238,38 @@ func (q *Queue) begin(job store.Job) {
 func (q *Queue) finish(r *run) {
 	q.mu.Lock()
 	delete(q.runs, r.job.ID)
-	q.siteFree[r.job.Site] = time.Now().Add(q.Gap())
+	gap := q.Gap()
+	q.siteFree[r.job.Site] = time.Now().Add(gap)
+	if isOneOfMany(r.job) {
+		q.searchFree[r.job.Site] = time.Now().Add(time.Duration(q.schedule.searchGaps) * gap)
+	}
 	q.mu.Unlock()
 	q.Changes.Item(r.job.ItemID)
 	q.Wake()
 }
 
-// busySites lists the sites with a run or whose gap is not over, and when the first gap ends. The
-// runs matter although the store allows one job per site: a job is done there a moment before its run
-// ends and the gap begins.
-func (q *Queue) busySites() (sites []string, next time.Duration, running int) {
+// busySites lists the sites with a run or whose gap is not over, those that rest from many searches for
+// subtitles, and when the first gap ends. The runs matter although the store allows one job per site: a job is
+// done there a moment before its run ends and the gap begins.
+func (q *Queue) busySites() (sites, searched []string, next time.Duration, running int) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	next = q.schedule.poll
 	for _, r := range q.runs {
 		sites = append(sites, r.job.Site)
 	}
-	for site, free := range q.siteFree {
-		wait := time.Until(free)
-		if wait <= 0 {
-			delete(q.siteFree, site)
-			continue
+	resting := func(gaps map[string]time.Time) (sites []string) {
+		for site, free := range gaps {
+			wait := time.Until(free)
+			if wait <= 0 {
+				delete(gaps, site)
+				continue
+			}
+			sites, next = append(sites, site), min(next, wait)
 		}
-		sites, next = append(sites, site), min(next, wait)
+		return sites
 	}
-	return sites, next, len(q.runs)
+	return append(sites, resting(q.siteFree)...), resting(q.searchFree), next, len(q.runs)
 }
 
 func (q *Queue) isHeld(ctx context.Context) bool {
@@ -383,7 +392,7 @@ func (q *Queue) Cancel(ctx context.Context, jobID int64) error {
 	if err != nil {
 		return err
 	}
-	if job.State == model.JobNeedsUser {
+	if job.State == model.JobNeedsUser || job.Kind == store.JobSubtitles && job.State != model.JobRunning {
 		if err := q.undoFiling(ctx, job); err != nil {
 			return err
 		}

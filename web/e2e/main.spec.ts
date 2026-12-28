@@ -155,6 +155,26 @@ test("a limit says what it deletes, and a video goes only after a yes, by keyboa
   await expect(page.getByRole("link", { name: title })).toHaveCount(0);
 });
 
+test("asks which subtitles to get, by keyboard", async ({ page }) => {
+  await page.goto("/?mock=normal&item=102");
+  const sheet = page.getByRole("dialog");
+  await sheet.getByRole("button", { name: "Get subtitles" }).press("Enter");
+  await expect(sheet.getByLabel("Languages")).toBeFocused();
+  expect(await problems(page)).toEqual([]);
+  await sheet.getByLabel("Languages").press("Enter");
+  // It waits behind the mock's downloads. That the file then comes is in app.test.tsx.
+  await expect(sheet.getByText("In the queue for subtitles")).toBeVisible();
+  expect(await problems(page)).toEqual([]);
+  await expect(sheet.getByRole("link", { name: "Watch", exact: true })).toBeVisible();
+
+  await page.goto("/subscriptions?mock=normal&show=117");
+  await page.getByRole("button", { name: "Get missing subtitles" }).press("Enter");
+  await expect(page.getByLabel("Languages")).toBeFocused();
+  expect(await problems(page)).toEqual([]);
+  await page.getByRole("button", { name: "Cancel" }).press("Enter");
+  await expect(page.getByRole("button", { name: "Get missing subtitles" })).toBeFocused();
+});
+
 const SCREENS: Record<string, string> = {
   home: "/?mock=normal",
   failures: "/?mock=failures",
