@@ -162,8 +162,9 @@ test("asks which subtitles to get, by keyboard", async ({ page }) => {
   await expect(sheet.getByLabel("Languages")).toBeFocused();
   expect(await problems(page)).toEqual([]);
   await sheet.getByLabel("Languages").press("Enter");
-  // The mock answers within seconds.
-  await expect(sheet.getByText(/\.en\.srt$/)).toBeVisible({ timeout: 15_000 });
+  // It waits behind the mock's downloads. That the file then comes is in app.test.tsx.
+  await expect(sheet.getByText("In the queue for subtitles")).toBeVisible();
+  expect(await problems(page)).toEqual([]);
   await expect(sheet.getByRole("link", { name: "Watch", exact: true })).toBeVisible();
 
   await page.goto("/subscriptions?mock=normal&show=117");
