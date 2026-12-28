@@ -7,6 +7,7 @@ import type {
   ShowPlace,
   WatchCard,
   WatchedMark,
+  WatchFound,
   WatchFront,
   WatchShow,
 } from "../src/api/gen/api";
@@ -117,6 +118,31 @@ export class Watching {
     return {
       data: found.slice((page - 1) * PER_PAGE, page * PER_PAGE),
       meta: { total: found.length, page, per_page: PER_PAGE },
+    };
+  }
+
+  /** Finds words in titles and channels, and in one line that every invented video says. */
+  search(typed: string): WatchFound {
+    const words = typed.toLowerCase().trim();
+    const has = (text: string) => words !== "" && text.toLowerCase().includes(words);
+    const { data: cards } = this.cards(new URLSearchParams());
+    const said = "and that is how the kettle learned to sing";
+    const at = said.indexOf(words);
+    const text = [
+      { text: said.slice(0, at) },
+      { text: said.slice(at, at + words.length), is_match: true },
+      { text: said.slice(at + words.length) },
+    ].filter((part) => part.text);
+    const videos = this.newest().filter((item) => has(item.media.title) || has(said));
+    return {
+      shows: cards.filter((card) => card.episodes && has(card.title)),
+      videos: videos.slice(0, 8).map((item) => ({
+        video: this.card(item),
+        moments: has(said) ? [{ kind: "subtitle", start_seconds: 21.4, text }] : [],
+      })),
+      more: videos.length > 8,
+      unread: 0,
+      unreadable: 0,
     };
   }
 

@@ -39,6 +39,13 @@ const (
 // ErrUnplayable means ffmpeg could not make sense of the file.
 var ErrUnplayable = errors.New("ffmpeg cannot read this file")
 
+// ErrDamaged comes with ErrUnplayable if the file itself is at fault. Without it the disk may be, or time ran
+// out, and another try may work.
+var ErrDamaged = errors.New("it is damaged or not a video")
+
+// invalidData is what ffmpeg says of such a file.
+const invalidData = "Invalid data found when processing input"
+
 // Tools are the programs this package runs, as absolute paths.
 type Tools struct{ FFmpeg, FFprobe string }
 
@@ -98,7 +105,11 @@ func (s *said) Write(text []byte) (int, error) {
 }
 
 func (s *said) explain(err error) error {
-	if text := strings.TrimSpace(s.String()); text != "" {
+	text := strings.TrimSpace(s.String())
+	if strings.Contains(text, invalidData) {
+		return fmt.Errorf("%w: %w: %w: %s", ErrUnplayable, ErrDamaged, err, text)
+	}
+	if text != "" {
 		return fmt.Errorf("%w: %w: %s", ErrUnplayable, err, text)
 	}
 	return fmt.Errorf("%w: %w", ErrUnplayable, err)

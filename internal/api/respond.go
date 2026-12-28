@@ -2,6 +2,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -80,6 +81,9 @@ func asFailure(err error) *failure {
 		if errors.Is(err, reason) {
 			return asFailure(conflict(queue.Sentence(reason)))
 		}
+	}
+	if errors.Is(err, context.Canceled) { // nobody waits for the answer any more
+		return &failure{http.StatusServiceUnavailable, Error{Code: codeInternal, Message: "The request was given up."}}
 	}
 	slog.Error("answering a request", "error", err)
 	return &failure{http.StatusInternalServerError, Error{Code: codeInternal,

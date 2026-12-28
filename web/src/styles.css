@@ -299,6 +299,10 @@
       padding-inline: 4px;
     }
   }
+  mark {
+    background: var(--color-tape);
+    color: var(--color-tape-ink);
+  }
   .watched-line {
     position: absolute;
     inset: auto 0 0;

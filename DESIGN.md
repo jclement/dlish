@@ -16,6 +16,7 @@ someone changing the code. Keep it true: a change that moves a boundary edits th
 | `internal/filing` | Templates, safe names, sidecars, and moving files into place | `model` |
 | `internal/playback` | Read stored videos, and repackage or convert them for a browser with ffmpeg | nothing of ours |
 | `internal/captions` | Turn subtitle files into plain text with times | nothing of ours |
+| `internal/indexer` | Read chapters and subtitles from disk for the search, in the background | `store`, `filing`, `playback`, `captions` |
 | `internal/store` | SQLite and migrations. All SQL lives here | `model` |
 | `internal/queue` | Schedule and run jobs, retries, per-site limits, crash recovery | all above |
 | `internal/api` | HTTP, sign-in, server-sent events, embedded web UI | `queue`, `store`, `routing`, `filing`, `ytdlp`, `playback`, `captions` |
@@ -126,7 +127,7 @@ own browser about each, starts with the first it accepts, and steps down by itse
 2. **The same streams repackaged** as fragmented MP4 in an HLS playlist (`remux.go`). Nothing is
    kept: the key frame index of the Matroska file gives the pieces, and each request copies one. It goes
    through a nameless file under `/config/cache`, so that a viewer on a slow line does not hold one of the
-   four places for ffmpeg.
+   four places for ffmpeg. There are at most 32 of those files.
 3. **H.264 and AAC, up to 1080p** (`convert.go`), in pieces of 4 seconds under `/config/cache`.
 
 - **The playlist is complete from the start,** so the browser can seek anywhere. A seek to a piece that
@@ -140,9 +141,14 @@ own browser about each, starts with the first it accepts, and steps down by itse
   through `os.Root` and refuses anything but a regular file. The only protocol allowed is `fd` and
   the formats are limited, so a file cannot make ffmpeg open another one or an address.
 - **A lost connection is not a video that cannot play.** The page asks until dlish answers, for up to a
-  minute and a half, and then connects the same way at the same place. Only a way that fails while dlish
-  answers is given up. The page keeps the place itself: an element forgets it with every new source, and
-  Firefox takes a lost connection for the end of the video.
+  minute and a half, and then connects the same way at the same place. A way is given up only if it fails
+  while dlish answers and showed less than 5 seconds since it was last connected. The page keeps the place
+  itself: an element forgets it with every new source, and Firefox takes a lost connection for the end of
+  the video.
+- **Sound may outlast the picture.** A conversion repeats the last picture until the sound ends. One that
+  begins after the picture's end has none to repeat, and shows black. Only for such files does ffmpeg wait
+  for the slower of the two (`-max_interleave_delta 0`): where the sound ends first, it would convert all
+  the rest before it gave out another piece.
 - **Specials (season 0) are played last,** and never start by themselves after a regular episode.
 - **Subtitles are text.** They are parsed and written again with everything escaped; the page shows
   them as text and never as HTML.
@@ -169,6 +175,35 @@ source; full screen, picture in picture and the lock screen there.
 **Speed.** H.264 costs 0.55 seconds of processor time for each second of the VP9 file and 1.5 for the 4K AV1
 file, on an Apple laptop core. Half of a 10-core server is five cores, so a core there may be three times
 slower than that before the 4K file falls behind. It was not measured on such a server or a network share.
+
+## How the search works
+
+SQLite's FTS5, in two indexes. Titles, channels and descriptions are kept true by triggers. Chapters and
+subtitles come from the files: `internal/indexer` reads one video after another, the last one to arrive
+first, rests as long as it worked, and saves each in one short transaction. It asks for the next video each
+time, so a new arrival does not wait for the first run through a large library.
+
+- **What cannot be read is tried again.** A missing file, a disk fault or a slow share says nothing about the
+  video. It is due again after 10 minutes, then after twice as long each time, 8 times in 21 hours, and
+  what could be read is found meanwhile. The page says how many videos are still to be read, and how many
+  could not be. A file that ffprobe calls invalid is passed over at once, and other files start afresh.
+- **A library whose disk is away,** or whose share answers with an error, is asked once in 10 minutes, not once for each video. That is not a try.
+- **Stopping does not wait for a share that hangs:** 3 seconds, and then dlish ends without the indexer.
+- **A passage is up to 8 lines,** so words on either side of a line break are found together. It keeps the
+  time of each line. The video opens at the line whose different found words have the most letters, so
+  "kettle" counts for more than "the".
+- **Every beginning of a word finds it.** The indexes hold stems, so "universi" would find nothing between
+  "univers" and "university". `word_search` holds the words as written, without their places, and gives up to
+  30 that begin like the last one typed. In a test with 21 MB of subtitles the index of stems took 11 MB and
+  this one 7 MB, a third of the size of the text.
+- **No video hides the others.** If the best 600 passages come from few videos, the search is made again with 3
+  from each video. It shows 40 videos, and says when there are more.
+- **Two searches run at once.** The page gives up a search when its words change, and that ends the query.
+- **Names of chapters are cut** at 300 bytes, and a video has at most 1,000, since a stranger wrote them.
+- **Only letters, digits and accents reach FTS5,** each word in quotes, so nothing typed can be an operator.
+- **Lines are text.** The server sends a line in parts, some marked as found, and never as HTML.
+- **Not found:** words from the middle of a sentence in languages written without spaces, such as Japanese,
+  and words that are partly in the title and partly in what is said.
 
 ## What the API protects
 

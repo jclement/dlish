@@ -34,6 +34,8 @@ type Video struct {
 	Width, Height int
 	Rate          float64 // pictures a second
 	IsReordered   bool    // it has B-frames, so pictures are stored in another order than shown
+	// End is when the pictures end, which may be before the file does. Zero if it does not say.
+	End time.Duration
 }
 
 // Audio is a file's sound.
@@ -89,6 +91,9 @@ type probed struct {
 		Width       int
 		Height      int
 		FrameRate   string `json:"avg_frame_rate"`
+		Start       string `json:"start_time"`
+		Duration    string
+		Tags        struct{ Duration string } // where Matroska has it, as 01:02:03.456
 		Disposition struct {
 			AttachedPicture int `json:"attached_pic"`
 		}
@@ -99,6 +104,7 @@ type probed struct {
 	}
 	Format struct {
 		Name     string `json:"format_name"`
+		Start    string `json:"start_time"`
 		Duration string
 	}
 }
@@ -118,7 +124,7 @@ func (t Tools) Probe(ctx context.Context, file *os.File) (Info, error) {
 	}
 	info := found.info()
 	if info.Video == nil && info.Audio == nil {
-		return Info{}, fmt.Errorf("%w: it holds neither picture nor sound", ErrUnplayable)
+		return Info{}, fmt.Errorf("%w: %w: it holds neither picture nor sound", ErrUnplayable, ErrDamaged)
 	}
 	if info.Video != nil && info.container == "video/x-matroska" && fitsMP4[info.Video.Codec] &&
 		(info.Audio == nil || fitsMP4[info.Audio.Codec]) {
@@ -135,15 +141,32 @@ func (t Tools) Probe(ctx context.Context, file *os.File) (Info, error) {
 	return info, nil
 }
 
+// clockTime reads hours, minutes and seconds. It is zero for anything else.
+func clockTime(text string) time.Duration {
+	hours, rest, _ := strings.Cut(text, ":")
+	minutes, rest, _ := strings.Cut(rest, ":")
+	h, err1 := strconv.Atoi(hours)
+	m, err2 := strconv.Atoi(minutes)
+	if err1 != nil || err2 != nil || h < 0 || h > 1000 || m < 0 || m > 59 {
+		return 0
+	}
+	return time.Duration(h)*time.Hour + time.Duration(m)*time.Minute + seconds(rest)
+}
+
 func (p probed) info() Info {
 	info := Info{Duration: seconds(p.Format.Duration)}
 	for _, stream := range p.Streams {
 		switch {
 		case stream.Type == "video" && info.Video == nil && stream.Disposition.AttachedPicture == 0:
 			info.Video = &Video{Codec: stream.Codec, Width: stream.Width, Height: stream.Height, Rate: rate(stream.FrameRate),
-				IsReordered: stream.Reordered > 0,
+				IsReordered: stream.Reordered > 0, End: clockTime(stream.Tags.Duration),
 				Tag: videoTag(stream.Codec, stream.Profile, stream.Level, depth(stream.PixelFormat),
 					float64(stream.Width*stream.Height), rate(stream.FrameRate))}
+			// Matroska's tag is the end, and beside it ffprobe may give the length of the whole file. Others
+			// have only a length, which counts from the first picture.
+			if length := seconds(stream.Duration); info.Video.End == 0 && length > 0 {
+				info.Video.End = seconds(stream.Start) - seconds(p.Format.Start) + length
+			}
 		case stream.Type == "audio" && info.Audio == nil:
 			info.Audio = &Audio{Codec: stream.Codec, Tag: audioTags[stream.Codec]}
 		}

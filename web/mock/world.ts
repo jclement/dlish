@@ -660,6 +660,8 @@ export class World {
       }
       case "GET /watch":
         return { data: this.watching.front() };
+      case "GET /watch/search":
+        return { data: this.watching.search(query.get("q") ?? "") };
       case "GET /watch/cards":
         return this.watching.cards(query);
       case "PUT /watch/watched":

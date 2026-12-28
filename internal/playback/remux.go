@@ -15,6 +15,8 @@ const (
 	// shortestPiece joins key frames that are close together, so that a piece is worth a request.
 	shortestPiece = 4 * time.Second
 	remuxAtOnce   = 4
+	// maxSpools is how many viewers may be behind with their piece at once. Each keeps one on the disk.
+	maxSpools = 32
 	// seekMargin undoes what ffmpeg does for a video with B-frames: it aims 3/23 of a second before the
 	// place it was given, in case a file is indexed by decoding times. Ours are not, so that would land on
 	// the key frame before the one meant.
@@ -91,12 +93,13 @@ type Remuxer struct {
 	tools  Tools
 	dir    string
 	places chan struct{}
+	spools chan struct{}
 }
 
 // NewRemuxer returns a Remuxer that runs a few programs at a time at most. It uses dir for a moment, for
 // what a viewer does not take as fast as it is made.
 func NewRemuxer(tools Tools, dir string) *Remuxer {
-	return &Remuxer{tools: tools, dir: dir, places: make(chan struct{}, remuxAtOnce)}
+	return &Remuxer{tools: tools, dir: dir, places: make(chan struct{}, remuxAtOnce), spools: make(chan struct{}, maxSpools)}
 }
 
 // Header writes what a player needs before any piece.
@@ -126,6 +129,12 @@ func (r *Remuxer) Piece(ctx context.Context, source Source, n int, to io.Writer)
 	if checkRoom(r.dir) != nil {
 		return r.piece(ctx, source, n, to) // slower for others, but it plays
 	}
+	select {
+	case r.spools <- struct{}{}:
+		defer func() { <-r.spools }()
+	default: // ordinary viewers never come to this
+		return r.piece(ctx, source, n, to)
+	}
 	made, err := newSpool(r.dir)
 	if err != nil {
 		return fmt.Errorf("making room for a piece: %w", err)
@@ -147,7 +156,10 @@ func (r *Remuxer) Piece(ctx context.Context, source Source, n int, to io.Writer)
 
 func (r *Remuxer) piece(ctx context.Context, source Source, n int, to io.Writer) error {
 	return r.run(ctx, source, n, func(_ []byte, rest io.Reader) error {
-		_, err := io.Copy(to, rest)
+		sent, err := io.Copy(to, rest)
+		if err == nil && sent == 0 {
+			err = io.ErrUnexpectedEOF
+		}
 		return err
 	})
 }
@@ -179,6 +191,9 @@ func (r *Remuxer) run(ctx context.Context, source Source, n int, use func(header
 	header, err := boxes.header()
 	if err == nil {
 		err = use(header, boxes.from)
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) { // it ended by itself, too early
+		return stderr.explain(errors.Join(io.ErrUnexpectedEOF, cmd.Wait()))
 	}
 	if err != nil {
 		cancel()
