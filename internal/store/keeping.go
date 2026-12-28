@@ -269,6 +269,13 @@ func (s *Store) DeleteItem(ctx context.Context, id int64) error {
 
 // bury also forgets how far the video was watched, so that it starts afresh if someone asks for it again.
 func (s *Store) bury(ctx context.Context, tx *sql.Tx, id int64) error {
+	var pending bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM refile WHERE item_id=? AND started=1 AND outcome='')", id).Scan(&pending); err != nil {
+		return err
+	}
+	if pending {
+		return ErrJobOpen
+	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM watch WHERE item_id = ?", id); err != nil {
 		return err
 	}

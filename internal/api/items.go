@@ -452,7 +452,7 @@ func (s *Server) status(ctx context.Context) (Status, error) {
 		return Status{}, err
 	}
 	if report.Total > 0 {
-		status.Moving = &Moving{Total: report.Total, Moved: report.Moved, Waiting: report.Waiting, Problems: orEmpty(report.Problems)}
+		status.Moving = &Moving{Deferred: report.Deferred, Total: report.Total, Moved: report.Moved, Waiting: report.Waiting, Problems: orEmpty(report.Problems)}
 		if report.Waiting > 0 {
 			status.Moving.Problem = s.Queue.MoveProblem()
 		}

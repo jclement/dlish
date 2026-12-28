@@ -776,8 +776,11 @@ export interface MoveVideo {
   from: string;
   to: string;
   why: string;
+  files?: string[];
+  removes?: boolean;
 }
 export interface Moving {
+  deferred?: number /* int */;
   total: number /* int */;
   waiting: number /* int */;
   moved: number /* int */;

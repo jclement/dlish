@@ -82,6 +82,7 @@ function Question({
       <div className="grid gap-4 p-4 md:p-6">
         <h2 id="move-title">Move videos</h2>
         <p>Other players, including Jellyfin, may forget what you watched. Your place in dlish stays.</p>
+        <p>Stop finishes videos already in progress. Completed moves stay in place.</p>
         <label className="grid min-w-0 gap-1">
           Move action
           <select
@@ -100,8 +101,8 @@ function Question({
         </label>
         {mode === "rules" && (
           <p>
-            Episodes go to the library chosen for their subscription. Other videos follow the first matching
-            rule or go to the default library.
+            Videos from a show use its saved library, even if you downloaded once or unsubscribed. Individual
+            links follow the first matching rule or go to the default library.
           </p>
         )}
         {mode === "another" && (
@@ -158,6 +159,9 @@ function Paths({ plan }: { plan: MovePlan }) {
       <p role="status">
         <b>{plan.videos.length - blocked} to move</b> · {plan.stay} already in place · {blocked} cannot move
       </p>
+      {plan.videos.some((v) => v.removes && !v.why) && (
+        <p>For moves between libraries, we compare each copy byte for byte before we remove the originals.</p>
+      )}
       <ul className="min-w-0 divide-y divide-line">
         {plan.videos.map((video) => (
           <li key={video.id} className="grid min-w-0 gap-1 py-3 [overflow-wrap:anywhere]">
@@ -174,6 +178,18 @@ function Paths({ plan }: { plan: MovePlan }) {
                 <span className="sr-only">To </span>
                 {video.to}
               </code>
+            )}
+            {!video.why && !!video.files?.length && (
+              <details>
+                <summary>All file changes ({video.files.length})</summary>
+                <ul>
+                  {video.files.map((file) => (
+                    <li className="py-1 text-sm" key={file}>
+                      {file}
+                    </li>
+                  ))}
+                </ul>
+              </details>
             )}
           </li>
         ))}
@@ -200,8 +216,10 @@ export function Moving() {
   const client = useQueryClient();
   const moving = useStatus().data?.moving;
   const action = useMutation({
-    mutationFn: (stop: boolean) =>
-      stop ? request<Status>("POST", "/moves/stop") : request<Status>("DELETE", "/moves"),
+    mutationFn: (action: "retry" | "stop" | "dismiss") =>
+      action === "dismiss"
+        ? request<Status>("DELETE", "/moves")
+        : request<Status>("POST", `/moves/${action}`),
     onSuccess: (status) => client.setQueryData(keys.status, status),
     onError: toastError,
   });
@@ -213,13 +231,13 @@ export function Moving() {
             <>
               <b>Moving videos</b>
               <span>
-                {moving.total - moving.waiting} of {moving.total} done
+                {moving.total - moving.waiting - (moving.deferred ?? 0)} of {moving.total} done
               </span>
               <progress
                 aria-label="Videos processed"
                 className="deleting"
                 max={moving.total}
-                value={moving.total - moving.waiting}
+                value={moving.total - moving.waiting - (moving.deferred ?? 0)}
               />
             </>
           ) : (
@@ -227,18 +245,33 @@ export function Moving() {
               Moved {moving.moved} of {count(moving.total, "video")}.
             </b>
           )}
-          <button
-            type="button"
-            className="btn"
-            disabled={action.isPending}
-            onClick={() => action.mutate(!!moving.waiting)}
-          >
-            {moving.waiting ? "Stop moving" : "Dismiss move report"}
-          </button>
+          {!!moving.deferred && (
+            <>
+              <span>{moving.deferred} paused. We’ll try again automatically.</span>
+              <button
+                type="button"
+                className="btn"
+                disabled={action.isPending}
+                onClick={() => action.mutate("retry")}
+              >
+                Retry paused moves
+              </button>
+            </>
+          )}
+          {(!!moving.waiting || !moving.deferred) && (
+            <button
+              type="button"
+              className="btn"
+              disabled={action.isPending}
+              onClick={() => action.mutate(moving.waiting ? "stop" : "dismiss")}
+            >
+              {moving.waiting ? "Stop moving" : "Dismiss move report"}
+            </button>
+          )}
           {moving.problem && <p className="basis-full">Waiting. {moving.problem}</p>}
           {moving.problems.length > 0 && (
             <details className="basis-full [overflow-wrap:anywhere]">
-              <summary>What stayed ({moving.problems.length})</summary>
+              <summary>Move problems ({moving.problems.length})</summary>
               <ul>
                 {moving.problems.map((problem) => (
                   <li key={problem}>{problem}</li>

@@ -259,7 +259,7 @@ func (s *Store) IgnoreItem(ctx context.Context, id int64) error {
 // MarkMissing records that a filed video is gone from disk. Check that its library is mounted
 // first. An item in any other state is left as it is.
 func (s *Store) MarkMissing(ctx context.Context, id int64) error {
-	if _, err := s.db.ExecContext(ctx, "UPDATE item SET state = 'missing', updated_at = ? WHERE id = ? AND state = 'have'",
+	if _, err := s.db.ExecContext(ctx, "UPDATE item SET state = 'missing', updated_at = ? WHERE id = ? AND state = 'have' AND NOT EXISTS (SELECT 1 FROM refile WHERE item_id=item.id AND started=1 AND outcome='')",
 		s.now().UnixMilli(), id); err != nil {
 		return fmt.Errorf("marking item %d missing: %w", id, err)
 	}

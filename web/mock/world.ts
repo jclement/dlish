@@ -861,7 +861,18 @@ export class World {
         continue;
       }
       const why = item.job || item.is_doomed ? "This video is busy." : "";
-      plan.videos.push({ id: item.id, title: media.title, from, to: why ? "" : to, why });
+      const files = [`${from} → ${to}`];
+      if (scope.selection?.subscription_ids?.length)
+        files.push(`Move poster.jpg and tvshow.nfo to ${dest.root}`);
+      plan.videos.push({
+        id: item.id,
+        title: media.title,
+        from,
+        to: why ? "" : to,
+        why,
+        files,
+        removes: library !== item.library_id,
+      });
       if (!why) work.push({ id: item.id, to, library });
     }
     plan.token = JSON.stringify(plan);
@@ -947,7 +958,12 @@ export class World {
     return this.statusChanged();
   }
 
-  /** Tests say here how far deleting is. */
+  /** Tests can report progress without waiting for a tick. */
+  reportMove(moving: Status["moving"]) {
+    this.status.moving = moving;
+    this.statusChanged();
+  }
+
   reportDeletion(deleting: Status["deleting"]) {
     this.status.deleting = deleting;
     this.statusChanged();
@@ -1113,6 +1129,13 @@ export class World {
         this.status.moving = { total: work.length, waiting: work.length, moved: 0, problems: [] };
         return { data: this.statusChanged() };
       }
+      case "POST /moves/retry":
+        if (this.status.moving) {
+          this.status.moving.waiting += this.status.moving.deferred ?? 0;
+          this.status.moving.deferred = 0;
+          this.status.moving.problems = [];
+        }
+        return { data: this.status };
       case "POST /moves/stop":
         this.moves = [];
         if (this.status.moving) this.status.moving.waiting = 0;

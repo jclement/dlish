@@ -1,8 +1,10 @@
 package filing
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -62,7 +64,7 @@ func TestRefileSidecars(t *testing.T) {
 		t.Fatal(linked)
 	}
 	must(t, (MoveFS{}).VerifyTransfer(ctx, lib, lib, plan, j))
-	must(t, (MoveFS{}).FinishRefile(ctx, lib, j, true))
+	must(t, (MoveFS{}).FinishRefile(ctx, lib, lib, plan, j, true))
 	for _, f := range filed {
 		if f.Kind == FileSubtitle {
 			data, e := os.ReadFile(filepath.Join(lib.Path, f.Path))
@@ -119,7 +121,7 @@ func TestRefileCapitals(t *testing.T) {
 	j := &memoryJournal{}
 	_, err = (MoveFS{}).Refile(ctx, req.Library, req.Library, plan, j, func(string) {})
 	must(t, err)
-	must(t, (MoveFS{}).FinishRefile(ctx, req.Library, j, true))
+	must(t, (MoveFS{}).FinishRefile(ctx, req.Library, req.Library, plan, j, true))
 	for _, m := range plan {
 		entries, err := os.ReadDir(filepath.Dir(filepath.Join(req.Library.Path, m.To)))
 		must(t, err)
@@ -159,19 +161,20 @@ func TestRefileAmbiguous(t *testing.T) {
 			j := &memoryJournal{}
 			entry := journalEntry{LibraryID: 1, Staging: ".dlish/move-test", Pending: true}
 			entry.Moves = operations(true, transfers, entry.Staging)
+			entry.Moves[0].Digest = fmt.Sprintf("%x", sha256.Sum256(data))
 			j.entry, _ = json.Marshal(entry)
 			before := string(j.entry)
 			disk := MoveFS{}
 			_, err := disk.Refile(ctx, lib, lib, transfers, j, func(string) {})
 			if which == "clock correction" {
 				must(t, err)
-				must(t, disk.FinishRefile(ctx, lib, j, true))
+				must(t, disk.FinishRefile(ctx, lib, lib, transfers, j, true))
 				return
 			}
 			if err == nil || !strings.Contains(err.Error(), "both old and new") {
 				t.Fatal(err)
 			}
-			if err = disk.FinishRefile(ctx, lib, j, false); err == nil || string(j.entry) != before {
+			if err = disk.FinishRefile(ctx, lib, lib, transfers, j, false); err == nil || string(j.entry) != before {
 				t.Fatal("lost ambiguous journal", err)
 			}
 			for _, name := range []string{old, newName} {

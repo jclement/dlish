@@ -89,7 +89,8 @@ type Queue struct {
 	mu            sync.Mutex // guards the fields below
 	deletingMoves map[int64]int
 	viewers       map[int64]int
-	moving        int64
+	moving        map[int64]chan struct{}
+	rechecking    map[int64]bool
 	moveProblem   string
 	runs          map[int64]*run
 	siteFree      map[string]time.Time // when a site's next job may start

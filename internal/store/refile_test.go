@@ -62,3 +62,35 @@ func TestRefileEpisodePreview(t *testing.T) {
 		}
 	}
 }
+
+func TestRefileDeferred(t *testing.T) {
+	s, c := openTest(t)
+	ctx := t.Context()
+	first := MoveWork{ID: 1, Title: "Lost disk", Plan: []byte("both paths")}
+	next := MoveWork{ID: 2, Title: "Healthy disk", Plan: []byte("ready")}
+	must(t, s.BeginMove(ctx, []MoveWork{first, next}))
+	w, err := s.NextMove(ctx)
+	must(t, err)
+	must(t, (MoveJournal{Store: s, Seq: w.Seq}).Save(ctx, []byte("private paths")))
+	must(t, s.DeferMove(ctx, w.Seq, "Disk away."))
+	other, err := s.NextMove(ctx)
+	must(t, err)
+	if other.ID != next.ID {
+		t.Fatal(other)
+	}
+	must(t, s.FinishMove(ctx, other.Seq, "moved"))
+	must(t, s.BeginMove(ctx, []MoveWork{next}))
+	must(t, s.StopMove(ctx))
+	must(t, s.ForgetMove(ctx))
+	must(t, s.RetryMoves(ctx, false))
+	if _, err = s.NextMove(ctx); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+	c.advance(11 * time.Minute)
+	must(t, s.RetryMoves(ctx, false))
+	w, err = s.NextMove(ctx)
+	must(t, err)
+	if string(w.Plan) != "both paths" || string(w.Journal) != "private paths" {
+		t.Fatal(w)
+	}
+}

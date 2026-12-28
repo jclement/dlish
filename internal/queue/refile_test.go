@@ -47,11 +47,14 @@ func TestRefile(t *testing.T) {
 	}
 }
 
-func TestRefileCrash(t *testing.T) { onMoveDisks(t, testRefileCrash) }
+func TestRefileCrash(t *testing.T) {
+	onMoveDisks(t, testRefileCrash)
+	t.Run("links", func(t *testing.T) { t.Setenv(moveWorld, "links"); testRefileCrash(t) })
+}
 func testRefileCrash(t *testing.T) {
 	stages := []string{"move journal", "move renamed", "move filed", "move recorded", "move removed"}
-	if os.Getenv(moveWorld) == "limited" {
-		stages = append(stages, "move claimed")
+	if os.Getenv(moveWorld) == "links" {
+		stages = append(stages, "move linked")
 	}
 	for _, stage := range stages {
 		t.Run(stage, func(t *testing.T) {
@@ -100,6 +103,15 @@ func TestRefileShow(t *testing.T) {
 	scope := MoveScope{Library: w.library.ID}
 	plan, err := w.queue.PlanMove(ctx, scope)
 	w.must(err)
+	var details []string
+	for _, video := range plan.Videos {
+		details = append(details, video.Files...)
+	}
+	for _, name := range []string{"poster.png", "tvshow.nfo"} {
+		if !strings.Contains(strings.Join(details, " "), name) {
+			t.Fatal(name, details)
+		}
+	}
 	if len(plan.work) != 2 {
 		t.Fatal(plan.Videos)
 	}
@@ -416,6 +428,9 @@ func onMoveDisks(t *testing.T, test func(*testing.T)) {
 
 func (q *Queue) useMoveTestDisk(world string) {
 	disk := &q.moveDisk
+	if world == "links" {
+		disk.Rename = func(int, string, int, string) error { return syscall.EOPNOTSUPP }
+	}
 	if world != "share" && world != "limited" {
 		return
 	}
@@ -443,7 +458,7 @@ func (q *Queue) useMoveTestDisk(world string) {
 		return nil, err
 	}
 	if world == "limited" {
-		disk.Rename = func(int, string, int, string) error { return syscall.EOPNOTSUPP }
+		disk.Link = func(*os.Root, string, string) error { return syscall.EOPNOTSUPP }
 		disk.SyncDir = func(*os.Root, string) error { return syscall.EOPNOTSUPP }
 	}
 }
@@ -498,6 +513,16 @@ func checkJournalCopies(t *testing.T, w *world, id int64) {
 					whole++
 				}
 			}
+		}
+		if os.Getenv(moveWorld) == "links" && whole == 2 {
+			a, e := os.Stat(filepath.Join(w.library.Path, names[0]))
+			w.must(e)
+			b, e := os.Stat(filepath.Join(w.library.Path, names[1]))
+			w.must(e)
+			if !os.SameFile(a, b) {
+				t.Fatal("two independent copies after link")
+			}
+			continue
 		}
 		if whole != 1 {
 			t.Fatalf("%d whole copies of %s at %v", whole, file.Path, names)
@@ -643,24 +668,22 @@ func testRefileDoesNotEraseLastCopy(t *testing.T) {
 
 func TestRefileAliasCleanup(t *testing.T) {
 	onMoveDisks(t, func(t *testing.T) {
-		w := newWorld(t)
-		alias := w.library
-		alias.ID++
-		alias.Path = filepath.Join(w.dir, "linked")
-		w.must(os.Symlink(w.library.Path, alias.Path))
-		file := filepath.Join(w.library.Path, "Video")
-		w.must(os.WriteFile(file, []byte("one"), 0644))
-		info, err := os.Stat(file)
+		w, n, v := copySetup(t)
+		if !w.crash("move recorded 1") {
+			t.Fatal("missed record")
+		}
+		ctx := t.Context()
+		n, err := w.store.MoveBySeq(ctx, n.Seq)
 		w.must(err)
-		transfer := filing.Transfer{Source: filing.File{Path: "Video", Size: info.Size(), ModifiedAt: info.ModTime()}, To: "Video"}
-		if os.Getenv(moveWorld) != "disk" {
-			transfer.To = "VIDEO"
+		w.must(os.Rename(w.library.Path, w.library.Path+"-away"))
+		w.must(os.Symlink(filepath.Join(w.dir, "Elsewhere"), w.library.Path))
+		if err = w.queue.moveOne(ctx, n); err == nil {
+			t.Fatal("removed alias")
 		}
-		if err = w.queue.moveDisk.RemoveOriginal(w.library, alias, transfer, w.queue.sameFile); err == nil {
-			t.Fatal("deleted an alias")
-		}
-		if !w.isThere("Video") {
-			t.Fatal("deleted destination")
+		for _, name := range []string{v.From, v.To} {
+			if _, err = os.Stat(name); err != nil {
+				t.Fatal(err)
+			}
 		}
 	})
 }

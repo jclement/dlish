@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"slices"
 	"strings"
+	"time"
 )
 
 // MoveWork holds a confirmed plan. Only the queue interprets its contents.
@@ -16,33 +17,39 @@ type MoveWork struct {
 }
 
 type MoveReport struct {
-	Total, Moved, Waiting int
-	Problems              []string
+	Total, Moved, Waiting, Deferred int
+	Problems                        []string
 }
 
 func (s *Store) MoveReport(ctx context.Context) (r MoveReport, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT count(*), count(*) FILTER (WHERE recorded=1 AND outcome<>''), count(*) FILTER (WHERE outcome='') FROM refile`).Scan(&r.Total, &r.Moved, &r.Waiting)
+	err = s.db.QueryRowContext(ctx, `SELECT count(*), count(*) FILTER (WHERE outcome='moved'), count(*) FILTER (WHERE outcome='' AND retry_at=0),count(*) FILTER (WHERE retry_at>0) FROM refile`).Scan(&r.Total, &r.Moved, &r.Waiting, &r.Deferred)
 	if err != nil {
 		return r, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT title || ': ' || outcome FROM refile WHERE outcome NOT IN ('','moved') ORDER BY seq`)
+	rows, err := s.db.QueryContext(ctx, `SELECT title || ': ' || CASE WHEN problem<>'' THEN problem ELSE outcome END FROM refile WHERE problem<>'' OR outcome NOT IN ('','moved') ORDER BY seq`)
 	r.Problems, err = collect(rows, err, func(row scanner) (p string, e error) { e = row.Scan(&p); return })
 	return r, err
 }
 
 func (s *Store) BeginMove(ctx context.Context, list []MoveWork) error {
 	return s.inTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM refile WHERE NOT EXISTS (SELECT 1 FROM refile WHERE outcome='')"); err != nil {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM refile WHERE outcome<>'' AND NOT EXISTS (SELECT 1 FROM refile WHERE outcome='' AND retry_at=0)"); err != nil {
 			return err
 		}
 		var busy bool
-		if err := tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM refile)").Scan(&busy); err != nil {
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM refile WHERE retry_at=0)").Scan(&busy); err != nil {
 			return err
 		}
 		if busy {
 			return ErrJobOpen
 		}
 		for _, w := range list {
+			if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM refile WHERE item_id=?)", w.ID).Scan(&busy); err != nil {
+				return err
+			}
+			if busy {
+				return ErrJobOpen
+			}
 			if _, err := tx.ExecContext(ctx, "INSERT INTO refile(item_id,title,plan,source,target) VALUES(?,?,?,?,?)", w.ID, w.Title, w.Plan, nullID(w.Source), nullID(w.Target)); err != nil {
 				return err
 			}
@@ -52,17 +59,17 @@ func (s *Store) BeginMove(ctx context.Context, list []MoveWork) error {
 }
 
 func (s *Store) NextMove(ctx context.Context) (w MoveWork, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT seq,item_id,title,plan,journal,recorded FROM refile WHERE outcome='' ORDER BY seq LIMIT 1`).Scan(&w.Seq, &w.ID, &w.Title, &w.Plan, &w.Journal, &w.Recorded)
+	err = s.db.QueryRowContext(ctx, `SELECT seq,item_id,title,plan,journal,recorded FROM refile WHERE outcome='' AND retry_at=0 ORDER BY seq LIMIT 1`).Scan(&w.Seq, &w.ID, &w.Title, &w.Plan, &w.Journal, &w.Recorded)
 	return w, translate(err)
 }
 
 func (s *Store) StopMove(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE refile SET source=NULL,target=NULL,plan=x'',outcome='Stopped before this video.' WHERE outcome='' AND journal IS NULL`)
+	_, err := s.db.ExecContext(ctx, `UPDATE refile SET source=NULL,target=NULL,plan=x'',outcome='Stopped before this video.' WHERE outcome='' AND journal IS NULL AND started=0`)
 	return err
 }
 
 func (s *Store) FinishMove(ctx context.Context, seq int64, outcome string) error {
-	return execOne(ctx, s.db, "UPDATE refile SET source=NULL,target=NULL,outcome=?,journal=NULL,plan=x'' WHERE seq=? AND outcome=''", outcome, seq)
+	return execOne(ctx, s.db, "UPDATE refile SET source=NULL,target=NULL,started=0,retry_at=0,problem='',outcome=?,journal=NULL,plan=x'' WHERE seq=? AND outcome=''", outcome, seq)
 }
 
 type MoveJournal struct {
@@ -76,7 +83,7 @@ func (j MoveJournal) Load(ctx context.Context) (b []byte, err error) {
 }
 
 func (j MoveJournal) Save(ctx context.Context, b []byte) error {
-	return execOne(ctx, j.Store.db, "UPDATE refile SET journal=? WHERE seq=? AND outcome='' AND recorded=0", b, j.Seq)
+	return execOne(ctx, j.Store.db, "UPDATE refile SET journal=?,started=1 WHERE seq=? AND outcome=''", b, j.Seq)
 }
 
 func (s *Store) MoveBusy(ctx context.Context, id int64) (bool, error) { return moveBusy(ctx, s.db, id) }
@@ -142,7 +149,7 @@ func (s *Store) RecordMove(ctx context.Context, r Replacement) error {
 }
 
 func (s *Store) ForgetMove(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, "DELETE FROM refile WHERE NOT EXISTS (SELECT 1 FROM refile WHERE outcome='')")
+	_, err := s.db.ExecContext(ctx, "DELETE FROM refile WHERE outcome<>'' AND NOT EXISTS (SELECT 1 FROM refile WHERE outcome='' AND retry_at=0)")
 	return err
 }
 
@@ -188,14 +195,8 @@ func recordMoveShow(ctx context.Context, tx *sql.Tx, r Replacement) error {
 	// Do not take shared artwork away from a new arrival, or from an
 	// episode that could not move after the preview.
 	if len(r.OldShared) > 0 || r.Folder != "" && r.OldFolder != "" && r.Folder != r.OldFolder {
-		var left bool
-		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM item i JOIN file f ON f.item_id=i.id
- WHERE i.series_key=? AND i.id<>? AND i.state='have' AND f.kind='media' AND f.library_id=?
- AND (?<>f.library_id OR substr(f.rel_path,1,length(?)+1)<>?||'/'))`, r.Key, id, r.Before[0].LibraryID, r.Route.LibraryID, r.Folder, r.Folder).Scan(&left); err != nil {
+		if err = showReady(ctx, tx, r.Key, id, r.Before[0].LibraryID, r.Route.LibraryID, r.Folder); err != nil {
 			return err
-		}
-		if left {
-			return ErrJobOpen
 		}
 	}
 	if r.Folder != "" {
@@ -222,9 +223,55 @@ func recordMoveShow(ctx context.Context, tx *sql.Tx, r Replacement) error {
 }
 
 // PendingRename protects files whose only current name may be in the journal
-// until crash recovery has either recorded or undone the move.
+// until recovery has finished checking and cleaning up both libraries.
 func (s *Store) PendingRename(ctx context.Context, id int64) (bool, error) {
 	var pending bool
-	err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM refile WHERE item_id=? AND journal IS NOT NULL AND recorded=0 AND outcome='')", id).Scan(&pending)
+	err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM refile WHERE item_id=? AND (started=1 OR journal IS NOT NULL) AND outcome='')", id).Scan(&pending)
 	return pending, err
+}
+
+// A parked row keeps both library references, the plan and the journal.
+// It survives Stop, dismissal and the next batch.
+func (s *Store) DeferMove(ctx context.Context, seq int64, why string) error {
+	return execOne(ctx, s.db, "UPDATE refile SET started=1,retry_at=?,problem=? WHERE seq=? AND outcome=''", s.now().Add(10*time.Minute).UnixMilli(), why, seq)
+}
+
+func (s *Store) RetryMoves(ctx context.Context, all bool) error {
+	_, err := s.db.ExecContext(ctx, "UPDATE refile SET retry_at=0,problem='' WHERE retry_at>0 AND (? OR retry_at<=?)", all, s.now().UnixMilli())
+	return err
+}
+
+func (s *Store) StartMoveItem(ctx context.Context, seq int64) error {
+	return execOne(ctx, s.db, "UPDATE refile SET started=1,retry_at=0,problem='' WHERE seq=? AND outcome=''", seq)
+}
+
+func (s *Store) MoveBySeq(ctx context.Context, seq int64) (w MoveWork, err error) {
+	err = s.db.QueryRowContext(ctx, "SELECT seq,item_id,title,plan,journal,recorded FROM refile WHERE seq=? AND outcome=''", seq).Scan(&w.Seq, &w.ID, &w.Title, &w.Plan, &w.Journal, &w.Recorded)
+	return w, translate(err)
+}
+
+// ReadyMoves returns only identifiers. A large batch can contain many NFOs.
+func (s *Store) ReadyMoves(ctx context.Context) ([]MoveWork, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT seq,item_id,source,target FROM refile WHERE outcome='' AND retry_at=0 ORDER BY seq")
+	return collect(rows, err, func(row scanner) (w MoveWork, e error) { e = row.Scan(&w.Seq, &w.ID, &w.Source, &w.Target); return })
+}
+
+// ShowReady runs before moving shared files and again in the record transaction.
+// A previous episode may have been set aside since the preview.
+func (s *Store) ShowReady(ctx context.Context, key string, id, from, to int64, folder string) error {
+	return showReady(ctx, s.db, key, id, from, to, folder)
+}
+
+func showReady(ctx context.Context, q querier, key string, id, from, to int64, folder string) error {
+	var left bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM item i JOIN file f ON f.item_id=i.id
+ WHERE i.series_key=? AND i.id<>? AND i.state IN ('have','wanted') AND f.kind='media' AND f.library_id=?
+ AND (?<>f.library_id OR substr(f.rel_path,1,length(?)+1)<>?||'/'))`, key, id, from, to, folder, folder).Scan(&left)
+	if err != nil {
+		return err
+	}
+	if left {
+		return ErrJobOpen
+	}
+	return nil
 }

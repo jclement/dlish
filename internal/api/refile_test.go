@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -22,6 +23,16 @@ func TestRefileAgreement(t *testing.T) {
 	if len(plan.Videos) != 2 || plan.Videos[0].To == "" || plan.Token == "" {
 		t.Fatal(plan)
 	}
+	var paths []string
+	for _, v := range plan.Videos {
+		paths = append(paths, v.Files...)
+	}
+	for _, name := range []string{"tvshow.nfo", ".jpg", ".info.json", ".mkv"} {
+		if !strings.Contains(strings.Join(paths, " "), name) {
+			t.Fatal(name, paths)
+		}
+	}
+	b.want(200, "POST", "/moves/retry", nil, nil)
 	if stale := b.want(409, "POST", "/moves", MoveRequest{Scope: scope, Token: "different"}, nil); stale.Move == nil || stale.Move.Token != plan.Token {
 		t.Fatal(stale)
 	}

@@ -629,13 +629,16 @@ type MovePlan struct {
 	Token  string      `json:"token"`
 }
 type MoveVideo struct {
-	ID    int64  `json:"id"`
-	Title string `json:"title"`
-	From  string `json:"from"`
-	To    string `json:"to"`
-	Why   string `json:"why"`
+	ID      int64    `json:"id"`
+	Title   string   `json:"title"`
+	From    string   `json:"from"`
+	To      string   `json:"to"`
+	Why     string   `json:"why"`
+	Files   []string `json:"files,omitempty"`
+	Removes bool     `json:"removes,omitempty"`
 }
 type Moving struct {
+	Deferred int      `json:"deferred,omitempty"`
 	Total    int      `json:"total"`
 	Waiting  int      `json:"waiting"`
 	Moved    int      `json:"moved"`

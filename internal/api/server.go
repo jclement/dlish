@@ -149,6 +149,7 @@ func (s *Server) routes() []route {
 
 		{method: "POST", path: "/move-preview", answer: s.postMovePreview},
 		{method: "POST", path: "/moves", answer: s.postMove},
+		{method: "POST", path: "/moves/retry", answer: s.retryMoves},
 		{method: "POST", path: "/moves/stop", answer: s.stopMove},
 		{method: "DELETE", path: "/moves", answer: s.forgetMove},
 		{method: "POST", path: "/delete-preview", answer: s.postDeletePreview},

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/jclement/dlish/internal/filing"
@@ -30,6 +31,8 @@ type MoveScope struct {
 type MoveVideo struct {
 	ID                   int64
 	Title, From, To, Why string
+	Files                []string
+	Removes              bool
 }
 
 type MovePlan struct {
@@ -43,7 +46,7 @@ type moveSpec struct {
 	From, To                         model.Library
 	Identity, Key, Folder, OldFolder string
 	Season, Episode                  int
-	SiteNumbers, Last                bool
+	SiteNumbers, CompleteShow        bool
 	Route                            store.Route
 	Files, Shared                    []store.File
 	Transfers                        []filing.Transfer
@@ -53,7 +56,7 @@ type moveSpec struct {
 func (q *Queue) Playing(id int64) (func(), bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.moving == id {
+	if q.moving[id] != nil {
 		return nil, false
 	}
 	if q.viewers == nil {
@@ -225,17 +228,17 @@ func (q *Queue) PlanMove(ctx context.Context, s MoveScope) (MovePlan, error) {
 	if err != nil {
 		return plan, err
 	}
-	last := map[store.ShowPlace]int{}
+
 	selected := map[store.ShowPlace]int{}
 	group := map[int64]store.ShowPlace{}
 	rename := map[store.ShowPlace]bool{}
-	for i, item := range items {
+	for _, item := range items {
 		place := store.ShowPlace{LibraryID: item.Route.LibraryID, SeriesKey: item.SeriesKey}
-		last[place] = i
+
 		selected[place]++
 		group[item.ID] = place
 	}
-	if len(s.Subscriptions) > 0 {
+	if len(s.Subscriptions) > 0 || len(s.Items) > 0 {
 		for place, n := range selected {
 			if place.SeriesKey == "" {
 				continue
@@ -252,6 +255,31 @@ func (q *Queue) PlanMove(ctx context.Context, s MoveScope) (MovePlan, error) {
 
 	blocked := map[store.ShowPlace]bool{}
 
+	// Plan episodes first. The show can finish with the last outstanding
+	// transfer, even if the selection order changed after a stop. If only
+	// the reservation and artwork remain, plan them on their own.
+	problems := make([]error, len(items))
+	finish := map[store.ShowPlace]int{}
+	for i, item := range items {
+		place := group[item.ID]
+		whole := item.SeriesKey != "" && (s.Library != 0 || slices.Contains(s.Places, place))
+		p := &specs[i]
+		problems[i] = q.planMoveVideo(ctx, item, p, whole, folders)
+		if !whole || p.From.Layout != model.LayoutShow || p.To.Layout != model.LayoutShow || p.From.ID == p.To.ID && p.Folder == p.OldFolder {
+			continue
+		}
+		rename[place] = true
+		if _, exists := finish[place]; !exists || len(p.Transfers) > 0 {
+			finish[place] = i
+		}
+	}
+	for _, i := range finish {
+		if problems[i] != nil {
+			continue
+		}
+		specs[i].CompleteShow = true
+		problems[i] = q.planMoveVideo(ctx, items[i], &specs[i], true, folders)
+	}
 	hash := sha256.New()
 	enc := json.NewEncoder(hash)
 	for i, item := range items {
@@ -261,12 +289,7 @@ func (q *Queue) PlanMove(ctx context.Context, s MoveScope) (MovePlan, error) {
 		place := store.ShowPlace{LibraryID: item.Route.LibraryID, SeriesKey: item.SeriesKey}
 		one := MoveVideo{ID: item.ID, Title: item.Media.Title}
 		spec := specs[i]
-		whole := item.SeriesKey != "" && (s.Library != 0 || slices.Contains(s.Places, place))
-		spec.Last = whole && i == last[place]
-		err = q.planMoveVideo(ctx, item, &spec, whole, folders)
-		if whole && (spec.OldFolder != "" && spec.Folder != spec.OldFolder || spec.From.ID != spec.To.ID && spec.From.Layout == model.LayoutShow && spec.To.Layout == model.LayoutShow) {
-			rename[place] = true
-		}
+		err = problems[i]
 		for _, file := range spec.Files {
 			if file.Kind == string(filing.FileMedia) {
 				one.From = filepath.Join(spec.From.Path, file.Path)
@@ -279,6 +302,29 @@ func (q *Queue) PlanMove(ctx context.Context, s MoveScope) (MovePlan, error) {
 			plan.Stay++
 		} else {
 			one.To = filepath.Join(spec.To.Path, spec.Transfers[len(spec.Transfers)-1].To)
+			for _, transfer := range spec.Transfers {
+				old := transfer.Source.Path
+				if old != "" {
+					old = filepath.Join(spec.From.Path, old)
+				}
+				next := filepath.Join(spec.To.Path, transfer.To)
+				switch {
+				case transfer.Content != nil && old != "":
+					kept := old
+					if transfer.Backup != "" {
+						kept = filepath.Join(spec.From.Path, transfer.Backup)
+					}
+					one.Files = append(one.Files, "Rewrite "+next+". Keep the previous version at "+kept)
+				case transfer.Content != nil:
+					one.Files = append(one.Files, "Create "+next)
+				case old != next:
+					one.Files = append(one.Files, old+" → "+next)
+					one.Removes = one.Removes || spec.From.ID != spec.To.ID
+				}
+			}
+			if spec.CompleteShow && spec.OldFolder != "" && spec.Folder != spec.OldFolder {
+				one.Files = append(one.Files, "Change the show folder from "+spec.OldFolder+" to "+spec.Folder)
+			}
 			target := strings.ToLower(one.To)
 			if previous, ok := targets[target]; ok {
 				clashes[item.ID] = true
@@ -335,6 +381,11 @@ func (q *Queue) planMoveVideo(ctx context.Context, item store.Item, p *moveSpec,
 	if item.State == model.ItemWanted && len(p.Files) > 0 {
 		return errors.New("this video still has files from an earlier download")
 	}
+	if pending, e := q.Store.PendingRename(ctx, item.ID); e != nil {
+		return e
+	} else if pending {
+		return errors.New("this video has an unfinished move")
+	}
 	if err = q.canMove(ctx, item.ID); err != nil {
 		return err
 	}
@@ -370,7 +421,7 @@ func (q *Queue) planMoveVideo(ctx context.Context, item store.Item, p *moveSpec,
 		p.Folder = cmp.Or(folders[dest], req.ShowFolder)
 		req.ShowFolder = p.Folder
 		folders[dest] = p.Folder
-		if p.Last && p.From.Layout == model.LayoutShow && (p.From.ID != p.To.ID || p.Folder != p.OldFolder) {
+		if p.CompleteShow && p.From.Layout == model.LayoutShow && (p.From.ID != p.To.ID || p.Folder != p.OldFolder) {
 			p.Shared, err = q.Store.ListShowFiles(ctx, store.ShowPlace{LibraryID: p.From.ID, SeriesKey: p.Key})
 			if err != nil {
 				return err
@@ -389,6 +440,7 @@ func (q *Queue) planMoveVideo(ctx context.Context, item store.Item, p *moveSpec,
 		file.Shared = i >= len(p.Files)
 		files = append(files, file)
 	}
+	req.CompleteFolder = p.CompleteShow
 	p.Transfers, err = q.moveDisk.RefilePlan(p.From, req, files, newShow)
 	return err
 }
@@ -443,56 +495,100 @@ func (q *Queue) StartMove(ctx context.Context, s MoveScope, token string) error 
 	return q.Store.BeginMove(ctx, plan.work)
 }
 
+// Separate libraries can make progress even if one mount stops responding.
+// A pair of libraries has at most one move in flight at a time.
 func (q *Queue) keepMoving(ctx context.Context) {
+	active := map[int64]bool{}
+	done := make(chan store.MoveWork)
 	for ctx.Err() == nil {
-		delay := time.Second
-		w, err := q.Store.NextMove(ctx)
+		_ = q.Store.RetryMoves(ctx, false)
+		rows, err := q.Store.ReadyMoves(ctx)
 		if err == nil {
-			if err = q.moveOne(ctx, w); err == nil {
-				delay = 50 * time.Millisecond
+			for _, row := range rows {
+				if active[row.Source] || active[row.Target] {
+					continue
+				}
+				active[row.Source], active[row.Target] = true, true
+				q.workers.Go(func() {
+					work, err := q.Store.MoveBySeq(ctx, row.Seq)
+					if err == nil {
+						err = q.moveOne(ctx, work)
+					}
+					q.mu.Lock()
+					q.moveProblem = ""
+					if err != nil && !errors.Is(err, store.ErrNotFound) {
+						q.moveProblem = Sentence(err)
+					}
+					q.mu.Unlock()
+					q.Changes.Status()
+					select {
+					case done <- row:
+					case <-ctx.Done():
+					}
+				})
 			}
-			q.mu.Lock()
-			q.moveProblem = ""
-			if err != nil {
-				q.moveProblem = Sentence(err)
-			}
-			q.mu.Unlock()
-			q.Changes.Status()
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(delay):
+		case row := <-done:
+			delete(active, row.Source)
+			delete(active, row.Target)
+		case <-time.After(time.Second):
 		}
 	}
 }
 
-func (q *Queue) moveOne(ctx context.Context, w store.MoveWork) error {
-	q.shelves.Lock()
-	defer q.shelves.Unlock()
+func (q *Queue) moveOne(ctx context.Context, w store.MoveWork) (err error) {
+	q.mu.Lock()
+	if q.moving == nil {
+		q.moving = map[int64]chan struct{}{}
+	}
+	if q.moving[w.ID] != nil {
+		q.mu.Unlock()
+		return store.ErrJobOpen
+	}
+	q.moving[w.ID] = make(chan struct{})
+	q.mu.Unlock()
+	defer func() { q.mu.Lock(); close(q.moving[w.ID]); delete(q.moving, w.ID); q.mu.Unlock() }()
+	if err = q.Store.StartMoveItem(ctx, w.Seq); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil && ctx.Err() == nil {
+			reason := "Move paused. Both paths are still on record. " + Sentence(err)
+			err = errors.Join(err, q.Store.DeferMove(ctx, w.Seq, reason))
+		}
+	}()
 	var p moveSpec
-	if err := json.Unmarshal(w.Plan, &p); err != nil {
+	if err = json.Unmarshal(w.Plan, &p); err != nil {
 		return err
 	}
 	j := store.MoveJournal{Store: q.Store, Seq: w.Seq}
 	for _, lib := range []model.Library{p.From, p.To} {
-		if err := filing.CheckMounted(lib.Path); err != nil {
+		if err = filing.CheckMounted(lib.Path); err != nil {
 			return err
 		}
 	}
-	q.mu.Lock()
-	q.moving = w.ID
-	q.mu.Unlock()
-	defer func() { q.mu.Lock(); q.moving = 0; q.mu.Unlock() }()
+	disk := q.moveDisk
+	disk.Identity = q.sameFile
+	// Per-item ownership, the durable journal and exclusive publication
+	// protect names even if a filesystem call stalls. Only the catalog
+	// switch needs the global shelves lock.
 	if !w.Recorded {
-		err := q.publish(ctx, w, p, j)
+		if p.CompleteShow && w.Journal == nil {
+			if err = q.Store.ShowReady(ctx, p.Key, w.ID, p.From.ID, p.To.ID, p.Folder); err != nil {
+				return fmt.Errorf("waiting for the other episodes to move: %w", err)
+			}
+		}
+		err := q.publish(ctx, w, p, j, disk)
 		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, filing.ErrNotMounted) || errors.Is(err, filing.ErrUnclearMove) {
+			if ctx.Err() != nil || errors.Is(err, filing.ErrNotMounted) || errors.Is(err, filing.ErrUnclearMove) || errors.Is(err, syscall.EIO) || errors.Is(err, syscall.ENOSPC) {
 				return err
 			}
 			// A failed commit can have an uncertain outcome. Consult the durable
 			// phase before taking back any new name.
-			latest, e := q.Store.NextMove(ctx)
+			latest, e := q.Store.MoveBySeq(ctx, w.Seq)
 			if e != nil {
 				return e
 			}
@@ -500,24 +596,20 @@ func (q *Queue) moveOne(ctx context.Context, w store.MoveWork) error {
 				return nil
 			}
 			if latest.Journal != nil {
-				if e := q.moveDisk.CheckOriginals(p.From, p.To, p.Transfers); e != nil {
+				if e := disk.CheckOriginals(p.From, p.To, p.Transfers); e != nil {
 					return fmt.Errorf("kept the copy and its journal: %w", e)
 				}
 			}
-			if e := q.moveDisk.FinishRefile(ctx, p.To, j, false); e != nil {
+			if e := disk.FinishRefile(ctx, p.From, p.To, p.Transfers, j, false); e != nil {
 				return e
 			}
 			return q.Store.FinishMove(ctx, w.Seq, Sentence(err))
 		}
 		q.crashAt("move recorded")
 	}
-	if err := q.moveDisk.FinishRefile(ctx, p.To, j, true); err != nil {
-		if errors.Is(err, filing.ErrNotMounted) || ctx.Err() != nil {
-			return err
-		}
-		return q.Store.FinishMove(ctx, w.Seq, "Kept the originals. "+Sentence(err))
+	if err := disk.FinishRefile(ctx, p.From, p.To, p.Transfers, j, true); err != nil {
+		return err
 	}
-	outcome := "moved"
 	for _, f := range slices.Concat(p.Files, p.Shared) {
 		i := slices.IndexFunc(p.Transfers, func(t filing.Transfer) bool { return t.Source.Path == f.Path })
 		if i < 0 {
@@ -530,29 +622,22 @@ func (q *Queue) moveOne(ctx context.Context, w store.MoveWork) error {
 			continue
 		}
 		if err := q.unshared(ctx, p.From, f, filing.Place{Library: p.To, Path: transfer.To}); err != nil {
-			if errors.Is(err, filing.ErrNotMounted) {
-				return err
-			}
-			outcome = Sentence(err)
-			continue
-		}
-		if err := filing.CheckMounted(p.To.Path); err != nil {
 			return err
 		}
-		if err := q.moveDisk.RemoveOriginal(p.From, p.To, transfer, q.sameFile); err != nil {
-			if errors.Is(err, filing.ErrNotMounted) {
-				return err
-			}
-			outcome = "An original stayed. " + Sentence(err)
+		if err := disk.RemoveOriginal(ctx, p.From, p.To, transfer, j, q.crashAt); err != nil {
+			return err
 		}
 		q.prune(ctx, p.From, f.Path)
 		q.crashAt("move removed")
 	}
 	q.Changes.Reload()
-	return q.Store.FinishMove(ctx, w.Seq, outcome)
+	if err := disk.FinishRefile(ctx, p.From, p.To, p.Transfers, j, true); err != nil {
+		return err
+	}
+	return q.Store.FinishMove(ctx, w.Seq, "moved")
 }
 
-func (q *Queue) publish(ctx context.Context, w store.MoveWork, p moveSpec, j store.MoveJournal) error {
+func (q *Queue) publish(ctx context.Context, w store.MoveWork, p moveSpec, j store.MoveJournal, disk filing.MoveFS) error {
 	if err := q.canMove(ctx, w.ID); err != nil {
 		return err
 	}
@@ -577,16 +662,16 @@ func (q *Queue) publish(ctx context.Context, w store.MoveWork, p moveSpec, j sto
 			return err
 		}
 	}
-	files, err := q.moveDisk.Refile(ctx, p.From, p.To, p.Transfers, q.noteFolders(ctx, p.To, j), q.crashAt)
+	files, err := disk.Refile(ctx, p.From, p.To, p.Transfers, q.noteFolders(ctx, p.To, j), q.crashAt)
 	if err != nil {
 		return err
 	}
 	q.crashAt("move filed")
-	if err := q.moveDisk.VerifyTransfer(ctx, p.From, p.To, p.Transfers, j); err != nil {
+	if err := disk.VerifyTransfer(ctx, p.From, p.To, p.Transfers, j); err != nil {
 		return err
 	}
 	r := store.Replacement{Work: w, Before: p.Files, OldShared: p.Shared, Route: p.Route, Key: p.Key, Folder: p.Folder, OldFolder: p.OldFolder, Season: p.Season, Episode: p.Episode, SiteNumbers: p.SiteNumbers}
-	if p.OldFolder != "" && p.Folder != p.OldFolder && !p.Last {
+	if p.OldFolder != "" && p.Folder != p.OldFolder && !p.CompleteShow {
 		// Until the last episode is safe, new downloads still use the old folder.
 		r.Folder = ""
 	}
@@ -601,6 +686,20 @@ func (q *Queue) publish(ctx context.Context, w store.MoveWork, p moveSpec, j sto
 			r.Shared = append(r.Shared, f)
 		} else {
 			r.After = append(r.After, f)
+		}
+	}
+	if err := q.canMove(ctx, w.ID); err != nil {
+		return err
+	}
+	q.shelves.Lock()
+	defer q.shelves.Unlock()
+	for _, lib := range []model.Library{p.From, p.To} {
+		now, err := q.Store.GetLibrary(ctx, lib.ID)
+		if err != nil {
+			return err
+		}
+		if now != lib {
+			return errors.New("the library changed during the move")
 		}
 	}
 	if err := q.canMove(ctx, w.ID); err != nil {

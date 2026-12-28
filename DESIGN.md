@@ -46,7 +46,7 @@ someone changing the code. Keep it true: a change that moves a boundary edits th
    Sidecars move first and the video last.
 4. **Never overwrite, never delete without being asked.** A library whose `.dlish-library` marker is
    absent is treated as unmounted: change nothing. `filing.Remove` handles deletion. After an agreed
-   move, `filing.RemoveOriginal` removes the earlier copy. See "How a video is deleted" and "How a show is deleted".
+   move, `filing.MoveFS.RemoveOriginal` checks the new copy before removing the earlier one. See "How a video is deleted" and "How a show is deleted".
 5. **Routing explains itself.** Evaluation returns a verdict for every rule, not only the winner.
 6. **Secrets** (cookies, API keys) never appear in logs, API responses, exports, `info.json` or media
    files.
@@ -175,28 +175,36 @@ nobody wanted, because that is how a check knows what is new.
 
 ## How an existing video moves
 
-- **Preview and agreement.** `queue.PlanMove` resolves a library, a show or a selection against
-  current rules or an explicit library. A subscription keeps its own choice. The answer carries a
-  digest of the ordered list, including file records, generated metadata and reasons to stay.
-  A yes repeats the preview. A different digest returns a fresh question and starts nothing.
-  The ordinary episode allocator previews batches in a transaction that rolls back.
-- **One video at a time.** `refile` holds the confirmed plans, journal and results. Stop leaves
-  unstarted rows alone on disk. The worker takes the shelves lock, checks both markers, checks
-  for playback and open jobs, and verifies ownership, size and time down to the stored millisecond
-  (allowing two seconds for SMB clock corrections).
-  File and piece requests hold a playback claim while serving and for 30 seconds afterwards. Progress reports renew it. A pending deletion or new
-  job prevents the transaction from switching the file records.
-- **Publish before switching.** Every rename has both paths, size and time in the journal
-  before it starts. A case-only change goes through a private name. Use an exclusive rename
-  or claim the name first. Between libraries, sync and compare the staged copy byte for byte.
-  Only a different or new NFO needs writing. The video goes last.
-- **The switch is one transaction.** The item, its arrival time and watch row survive. On restart,
-  a pending rename needs exactly one matching end (within two seconds). A recorded move checks its destinations before
-  cleaning up the old names. A file with another owner stays. An empty folder goes only with a
-  matching device and inode from a successful mkdir since migration 0008.
-- **A whole show** can change its frozen folder. The last episode takes the show's recorded
-  artwork and NFO and switches the reservation. If stopped midway, already moved episodes
-  stay at their new paths. Run the preview again to finish the rest.
+- **Preview and agreement.** `queue.PlanMove` lists the paths, sidecars, shared files, NFO
+  rewrites and refusals. A saved show keeps its library even after a one-time download or
+  unsubscribe. Individual links use the first matching rule. An explicit target overrides both.
+  A yes repeats the preview and checks a digest of the ordered plan and answer. A change
+  returns a fresh question. Episode allocation during preview rolls back.
+- **One worker per pair of free libraries.** Moves that share either library wait their turn.
+  Stop skips unstarted videos. An item claim excludes playback, and a durable started flag
+  protects it against deletion and missing-file checks. A missed shelves check runs again
+  after the lock clears. File operations run outside the global lock, even publication on a
+  slow mount. The short catalog switch takes it and checks settings, playback, jobs, deletion
+  and the old records again. The item, arrival time and watch row survive.
+- **Publish without replacing.** Probe for exclusive rename or a hard link with provable
+  identity before changing public names. Log both names, size, time and a content digest.
+  A case change takes two hops. A pending rename normally needs one matching end. Two
+  names require a logged link attempt and proof of identity. Between libraries, log an
+  incomplete private copy before writing, then flush and compare it byte for byte. The video
+  goes last. Only unsupported directory sync errors are tolerated.
+- **Cleanup and recovery.** Verify the destination after the switch. Compare the two files
+  again before retiring an original to its own private name and again before unlinking it.
+  Undo checks the surviving original before reversing publication and before discarding
+  the staged copy. Require single links and check for aliased parent folders when the names
+  could match. Generated NFO bytes live in the plan and a different earlier version stays.
+  Prune only empty directories with a recorded identity from a successful mkdir.
+- **Paused moves** keep the plan, journal, phase, library references and reason in `refile`.
+  They count separately from successes and waiting work, survive dismissal and new batches,
+  and retry after ten minutes or on request.
+- **Whole shows.** Plan episodes first. Put artwork and the folder reservation on the last
+  outstanding transfer, or finish the folder alone if the episodes are already in place.
+  Check the other episodes before starting that work and in the switch transaction.
+  After a stop, a new preview can finish the show in a different order.
 
 ## How a video is deleted
 

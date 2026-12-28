@@ -16,8 +16,9 @@ import (
 
 // Request is what filing needs to know about one video.
 type Request struct {
-	Library model.Library
-	Media   model.Media
+	CompleteFolder bool // the episode may already be in place while its show still needs moving
+	Library        model.Library
+	Media          model.Media
 	// Playlist is set when the video belongs to a playlist or channel listing. In a show library a
 	// playlist becomes the series, in place of the video's channel. A channel listing names the series
 	// too, so that a video made with someone else stays in the show it was listed in.
@@ -47,11 +48,16 @@ const (
 // staging folder, To to the library.
 type Move struct {
 	// During a library move, a temporary name can hold the old NFO or a case-only rename.
-	Temporary bool     `json:"temporary,omitempty"`
-	Copy      bool     `json:"copy,omitempty"`
-	From      string   `json:"from"`
-	To        string   `json:"to"`
-	Kind      FileKind `json:"kind"`
+	Index      int      `json:"transfer,omitempty"`
+	Retire     string   `json:"retire,omitempty"`
+	Incomplete bool     `json:"incomplete,omitempty"`
+	Digest     string   `json:"digest,omitempty"`
+	Linked     bool     `json:"linked,omitempty"`
+	Temporary  bool     `json:"temporary,omitempty"`
+	Copy       bool     `json:"copy,omitempty"`
+	From       string   `json:"from"`
+	To         string   `json:"to"`
+	Kind       FileKind `json:"kind"`
 	// Shared files belong to the whole show. Whichever video arrives first supplies them.
 	Shared bool `json:"shared,omitempty"`
 	// KeepExisting leaves a file that is already at To alone instead of failing.

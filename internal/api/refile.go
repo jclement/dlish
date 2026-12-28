@@ -101,3 +101,9 @@ func (s *Server) forgetMove(_ http.ResponseWriter, r *http.Request) (any, error)
 	s.Queue.Changes.Status()
 	return s.thenStatus(r.Context(), err)
 }
+
+func (s *Server) retryMoves(_ http.ResponseWriter, r *http.Request) (any, error) {
+	err := s.Store.RetryMoves(r.Context(), true)
+	s.Queue.Changes.Status()
+	return s.thenStatus(r.Context(), err)
+}

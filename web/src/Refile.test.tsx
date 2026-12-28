@@ -9,8 +9,12 @@ it("asks before moving a show and reports the result", async () => {
   expect(await sheet.findByText(/other players/i)).toBeDefined();
   await user.selectOptions(sheet.getByLabelText("Move action"), "rules");
   expect(sheet.getByText(/first matching rule/)).toBeDefined();
+  expect(sheet.getByText(/downloaded once/i)).toBeDefined();
+  expect(sheet.getByText(/Stop finishes/i)).toBeDefined();
   await user.selectOptions(sheet.getByLabelText("Move action"), "another");
   await user.selectOptions(sheet.getByLabelText("Target library"), "2");
+  expect(await sheet.findByText(/remove the originals/i)).toBeDefined();
+  expect((await sheet.findAllByText(/tvshow.nfo/)).length).toBeGreaterThan(0);
   const yes = await sheet.findByRole("button", { name: "Move" });
   expect(requests).not.toContain("POST /api/v1/moves");
   await waitFor(() => expect((yes as HTMLButtonElement).disabled).toBe(false), { timeout: 2000 });
@@ -51,4 +55,20 @@ it("replaces a stale Watch preview and waits for a new answer", async () => {
   expect((sheet.getByRole("button", { name: "Move" }) as HTMLButtonElement).disabled).toBe(true);
   await user.click(sheet.getByRole("button", { name: "Go back" }));
   expect(requests.filter((request) => request === "POST /api/v1/moves")).toHaveLength(1);
+});
+
+it("keeps paused moves on the page and retries them", async () => {
+  const { user, world, requests } = openApp("/watch");
+  world.reportMove({
+    total: 1,
+    waiting: 0,
+    moved: 0,
+    deferred: 1,
+    problems: ["Both paths are still on record."],
+  });
+  const retry = await screen.findByRole("button", { name: "Retry paused moves" });
+  expect(screen.queryByRole("button", { name: "Dismiss move report" })).toBeNull();
+  await user.click(retry);
+  await waitFor(() => expect(requests).toContain("POST /api/v1/moves/retry"));
+  await waitFor(() => expect(screen.queryByText("Retry paused moves")).toBeNull());
 });

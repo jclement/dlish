@@ -35,6 +35,16 @@ func (q *Queue) Delete(ctx context.Context, itemID int64) (Deleted, error) {
 	// Signal before waiting for shelves. A move can then restore the old
 	// names before deletion examines them. Release before deleteNow locks.
 	defer q.requestDeletion(itemID)()
+	q.mu.Lock()
+	done := q.moving[itemID]
+	q.mu.Unlock()
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return Deleted{}, ctx.Err()
+		}
+	}
 	q.shelves.RLock()
 	recoveryErr := q.awaitingRecovery(ctx, itemID)
 	q.shelves.RUnlock()
