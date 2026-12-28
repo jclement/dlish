@@ -147,6 +147,11 @@ func (q *Queue) recordStream(r *run, lib model.Library) error {
 	if err = q.Store.UpdateItemMedia(r.ctx, r.item.ID, r.item.Media); err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(r.ctx, 30*time.Second)
+	defer cancel()
+	_, _ = withCookies(ctx, q, r.item.Media.URL, func(cookies string) (struct{}, error) {
+		return struct{}{}, runner.LiveSidecars(ctx, dir, r.item.Media, cookies)
+	})
 	return os.Rename(filepath.Join(parts, "media.mkv"), joined)
 }
 
@@ -220,7 +225,7 @@ func (q *Queue) collectLive(r *run, lib model.Library, runner ytdlp.Runner, dir 
 			return err
 		}
 	}
-	if err = q.liveProgress(r, dir, size); err != nil {
+	if err = q.liveProgress(r, dir, size, *tracks); err != nil {
 		if size > 0 && explain(err).class == model.ErrDiskFull {
 			return nil
 		}
@@ -258,7 +263,7 @@ func (q *Queue) captureTracks(r *run, runner ytdlp.Runner, req ytdlp.Request, fr
 		case <-ticker.C:
 			size, err := tracks.Size(dir)
 			if err == nil {
-				err = q.liveProgress(r, dir, size)
+				err = q.liveProgress(r, dir, size, tracks)
 			}
 			if err != nil {
 				cancel()
@@ -274,7 +279,7 @@ func (q *Queue) captureTracks(r *run, runner ytdlp.Runner, req ytdlp.Request, fr
 	}
 }
 
-func (q *Queue) liveProgress(r *run, dir string, size int64) error {
+func (q *Queue) liveProgress(r *run, dir string, size int64, tracks ytdlp.Tracks) error {
 	free, _, err := q.space(dir)
 	if err != nil {
 		return err
@@ -282,9 +287,11 @@ func (q *Queue) liveProgress(r *run, dir string, size int64) error {
 	if free < max(5_000_000_000, size+size/10) {
 		return &ytdlp.Error{Class: model.ErrDiskFull, Message: "Free at least 5 GB and enough room to join the recording."}
 	}
+	age := time.Since(r.item.Media.StartsAt)
+	recorded := tracks.Recorded(dir, age)
 	r.meter.mu.Lock()
 	r.meter.started = true
-	r.meter.progress = Progress{Stage: "recording", Downloaded: size, Elapsed: time.Since(r.item.Media.StartsAt)}
+	r.meter.progress = Progress{Stage: "recording", Downloaded: size, Elapsed: recorded, LiveAge: age}
 	r.meter.mu.Unlock()
 	q.Changes.Item(r.item.ID)
 	return nil

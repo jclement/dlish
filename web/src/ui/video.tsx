@@ -2,7 +2,7 @@
 import { Link } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import type { Item } from "../api/gen/api";
-import { bytes, clock, timeLeft } from "../lib/format";
+import { bytes, recordingProgress, timeLeft } from "../lib/format";
 import { Tape, Thumb } from "./parts";
 
 /** Opens a video's sheet over whatever page this is on. */
@@ -142,7 +142,7 @@ export function ProgressLine({ item, isPaused }: { item: Item; isPaused: boolean
         <b className="rec">{(progress && STAGES[progress.stage]) || "Recording"}</b>
         {progress?.stage === "recording" && (
           <span>
-            {clock(progress.elapsed_seconds ?? 0)} · {bytes(progress.downloaded_bytes)}
+            {recordingProgress(progress.downloaded_bytes, progress.elapsed_seconds, progress.live_seconds)}
           </span>
         )}
       </>

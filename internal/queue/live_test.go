@@ -94,7 +94,7 @@ for id in 134 140; do
   f=media.f$id.mp4
   head -c 128 "$D/$id.mp4" > "$f.part"
   tail -c +129 "$D/$id.mp4" >> "$f.part"
-  echo '{"downloader":{"current_fragment":{"index":3}}}' > "$f.ytdl"
+  echo '{"downloader":{"current_fragment":{"index":3},"fragment_count":12}}' > "$f.ytdl"
 done
 touch "$D/growing"
 `
@@ -108,7 +108,14 @@ func TestRecordStopAndRestart(t *testing.T) {
 	w := newWorld(t)
 	w.fragments()
 	w.must(w.store.SetSetting(t.Context(), SettingMaxDownloads, "1"))
-	w.fake.OnDownload("a", writeParts+blockLive)
+	w.fake.OnDownload("a", writeParts+`
+echo old > media.f140.mp4.part-Frag144.part
+echo old > media.f134.mp4.part-Frag2
+echo keep > media.f999.mp4.part-Frag2
+mkdir media.f140.mp4.part-Frag3
+ln -s media.f134.mp4.part media.f140.mp4.part-Frag4
+echo '{"downloader":{"current_fragment":{"index":4},"fragment_count":8}}' > media.f140.mp4.ytdl
+`+blockLive)
 	item := w.record(w.stream("a", "is_live", dashLive, time.Now().Add(-time.Minute)))
 	w.start()
 	w.until("both tracks", func() bool { _, err := os.Stat(filepath.Join(w.fake.Dir, "growing")); return err == nil })
@@ -125,12 +132,25 @@ func TestRecordStopAndRestart(t *testing.T) {
 for id in 134 140; do
  test -s "media.f$id.mp4.part" && test -s "media.f$id.mp4.ytdl" || fail "missing files"
 done
+test ! -e media.f140.mp4.part-Frag144.part && test ! -e media.f134.mp4.part-Frag2 &&
+test -s media.f999.mp4.part-Frag2 && test -d media.f140.mp4.part-Frag3 && test -L media.f140.mp4.part-Frag4 && touch "$D/clean"
 touch "$D/resumed"
 `+blockLive)
 	w.start()
 	w.until("resumed", func() bool { _, err := os.Stat(filepath.Join(w.fake.Dir, "resumed")); return err == nil })
+	if _, err := os.Stat(filepath.Join(w.fake.Dir, "clean")); err != nil {
+		t.Error("fragment cleanup missed a file or touched another entry")
+	}
 	job := w.job(item)
 	w.until("progress", func() bool { p, ok := w.queue.Progress(job.ID); return ok && p.Downloaded > 0 && p.Elapsed > 0 })
+	if p, _ := w.queue.Progress(job.ID); p.LiveAge < time.Minute || p.Elapsed != p.LiveAge/4 {
+		t.Errorf("expected a quarter of the stream, got %+v", p)
+	}
+	w.fake.OnSubs("a", `
+case "$args" in *--write-info-json*--write-thumbnail*--convert-thumbnails*jpg*) ;; *) fail 'no thumbnail requested';; esac
+printf 'picture' >media.jpg
+echo '{"id":"a","cookies":"private","http_headers":{"secret":"private"}}' >media.info.json
+`)
 	w.must(w.queue.StopAndKeep(t.Context(), job.ID))
 	w.untilJob(item, model.JobDone)
 	got, err := w.store.GetItem(t.Context(), item.ID)
@@ -140,14 +160,25 @@ touch "$D/resumed"
 	}
 	files, err := w.store.ListFiles(t.Context(), item.ID)
 	w.must(err)
-	decoded := false
+	decoded, picture, info := false, false, false
 	for _, f := range files {
+		if strings.HasSuffix(f.Path, ".jpg") {
+			picture = true
+		}
+		if strings.HasSuffix(f.Path, ".info.json") {
+			data, err := os.ReadFile(filepath.Join(w.library.Path, f.Path))
+			w.must(err)
+			info = strings.Contains(string(data), `"id":"a"`) && !strings.Contains(string(data), "private")
+		}
 		if strings.HasSuffix(f.Path, ".mkv") {
 			if out, err := exec.Command("ffmpeg", "-v", "error", "-xerror", "-i", filepath.Join(w.library.Path, f.Path), "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-").CombinedOutput(); err != nil {
 				t.Fatal(err, string(out))
 			}
 			decoded = true
 		}
+	}
+	if !picture || !info {
+		t.Errorf("missing picture or scrubbed metadata: %+v", files)
 	}
 	if !decoded {
 		t.Fatal("no joined recording")
@@ -170,10 +201,21 @@ func TestRecordLowDisk(t *testing.T) {
 		}
 		return 10_000_000_000, 0, nil
 	}
+	w.fake.OnSubs("disk", `echo '{"cookies":"private"}' >media.info.json; fail "server returned 503"`)
 	w.fake.OnDownload("disk", writeParts+blockLive)
 	item := w.record(w.stream("disk", "is_live", dashLive, time.Now()))
 	w.start()
 	w.untilJob(item, model.JobDone)
+	files, err := w.store.ListFiles(t.Context(), item.ID)
+	w.must(err)
+	if w.fake.Count("subs disk") != 1 {
+		t.Error("no attempt to get sidecars")
+	}
+	for _, f := range files {
+		if strings.HasSuffix(f.Path, ".info.json") {
+			t.Fatal("filed a failed attempt")
+		}
+	}
 	if checks.Load() < 2 {
 		t.Fatal("never checked while recording")
 	}

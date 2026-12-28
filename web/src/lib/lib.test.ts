@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import * as model from "../api/gen/model";
 import { explain, explainLookup } from "./failures";
-import { bytes, clock, count, dayName, timeLeft, timeOfDay, versionAge } from "./format";
+import { bytes, clock, count, dayName, recordingProgress, timeLeft, timeOfDay, versionAge } from "./format";
 import { readLink, siteOf } from "./link";
 import { conditionsOf, matchOf, moved, phrases, placedBefore, problemWith, settle } from "./rules";
 
@@ -20,6 +20,12 @@ describe("format", () => {
     expect([422, 4328].map(clock)).toEqual(["7:02", "1:12:08"]);
     expect([45, 100, 250, 8040].map(timeLeft)).toEqual(["45 s", "1 min 40 s", "4 min", "2 h 14 min"]);
     expect([count(1, "video"), count(1284, "video")]).toEqual(["1 video", "1,284 videos"]);
+  });
+
+  it("shows how much has both picture and sound while catching up", () => {
+    expect(recordingProgress(950, 890, 26940)).toBe("0:14:50 of 7:29:00, catching up · 950 bytes");
+    expect(recordingProgress(950, 890, 1010)).toBe("0:14:50 · 950 bytes");
+    expect(recordingProgress(950, undefined, 26940)).toBe("950 bytes");
   });
 
   it("names days and times as seen from now", () => {

@@ -12,7 +12,8 @@ that Jellyfin reads without a plugin.
   records one stream alongside normal downloads, from the beginning where yt-dlp offers
   native DASH picture and sound. It stops at 12 hours from the stream’s start or when free
   space falls below 5 GB or the space needed to join the tracks. Choose Stop and keep to
-  finish sooner. A restart can leave gaps. Subscriptions still wait for the replay.
+  finish sooner. While catching up, the queue estimates how much has both picture and
+  sound. The saved video ends with the shorter track. A restart can leave gaps. Subscriptions still wait for the replay.
 - **Whole shows.** Paste a channel or playlist and take all of it, the newest few, everything since a
   date, or the ones you tick. Subscribe, and dlish checks it for new videos. A subscription can skip
   Shorts, replays, members-only videos, words in the title or lengths, and keep only the newest.

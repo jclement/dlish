@@ -293,6 +293,7 @@ export class World {
       item.job.kind = "recording";
       item.job.progress.stage = "recording";
       item.job.progress.elapsed_seconds = 300;
+      item.job.progress.live_seconds = 900;
     }
     this.items.set(id, item);
     return item;

@@ -518,6 +518,7 @@ type Hold struct {
 
 // Progress is live. It is not stored.
 type Progress struct {
+	LiveSeconds     int64   `json:"live_seconds,omitempty"`
 	ElapsedSeconds  int64   `json:"elapsed_seconds,omitempty"`
 	Stage           string  `json:"stage"` // download, merge or file; or subtitles, which has no percentage
 	DownloadedBytes int64   `json:"downloaded_bytes"`

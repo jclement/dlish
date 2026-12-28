@@ -11,9 +11,19 @@ export function bytes(size: number): string {
 
 /** "1:12:08", as on a thumbnail. */
 export function clock(seconds: number): string {
+  return timestamp(seconds, false);
+}
+
+export function recordingProgress(size: number, elapsed?: number, age?: number): string {
+  if (!elapsed) return bytes(size);
+  const behind = age && age - elapsed > 120 ? ` of ${timestamp(age, true)}, catching up` : "";
+  return `${timestamp(elapsed, true)}${behind} · ${bytes(size)}`;
+}
+
+function timestamp(seconds: number, alwaysHours: boolean): string {
   const pad = (value: number) => String(value).padStart(2, "0");
   const [h, m, s] = [Math.floor(seconds / 3600), Math.floor((seconds % 3600) / 60), Math.floor(seconds % 60)];
-  return h ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+  return h || alwaysHours ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
 }
 
 /** "1 min 40 s", "4 min" or "2 h 14 min": two parts at most, and seconds only when it is close. */

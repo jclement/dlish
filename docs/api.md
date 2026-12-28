@@ -52,7 +52,7 @@ same-origin and carry `Content-Type: application/json`, also when they have no b
 | `POST /items/{id}/subtitles` | `SubtitlesRequest` → `Item` | Queues a search for the subtitles of a video on disk, also if an earlier one found none. The item stays `have`, and its `job` has the `kind` `subtitles`. `CONFLICT` if it is not on disk |
 | `POST /subscriptions/{id}/subtitles`, `POST /libraries/{id}/subtitles` | `SubtitlesRequest` → `AskedSubtitles` | The same for every video there that has no subtitles and no unfinished job, and for languages that did not come before (`Item.lost_subtitles`). `known_count` were passed over, as their site had none in these languages before |
 | `DELETE /items/{id}` | → `DeletedItem` | Deletes the files that dlish wrote and leaves a tombstone. `CONFLICT`, with nothing deleted, if none of its files would go, it is being downloaded again, or its library is away. A deleted item that still has `files` waits for them to be deleted |
-| `POST /jobs/{id}/stop` | → `Item` | Stop and keep a running recording. Its job has `kind=recording` and reports elapsed seconds and bytes. A gap sets `media.partial` |
+| `POST /jobs/{id}/stop` | → `Item` | Stop and keep a running recording. Its job has `kind=recording` and reports bytes, estimated playable `elapsed_seconds` when known and stream age in `live_seconds`. A gap sets `media.partial` |
 | `POST /jobs/{id}/retry`, `POST /jobs/{id}/cancel` | → `Item` | |
 | `POST /sites/{site}/retry` | | Tries again what stopped because the site wants someone signed in, and lets the shows go on that wait for it |
 | `POST /queue/pause`, `POST /queue/resume` | → `Status` | Running downloads stop and resume |

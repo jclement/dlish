@@ -656,6 +656,7 @@ export interface Hold {
  * Progress is live. It is not stored.
  */
 export interface Progress {
+  live_seconds?: number /* int64 */;
   elapsed_seconds?: number /* int64 */;
   stage: string; // download, merge or file; or subtitles, which has no percentage
   downloaded_bytes: number /* int64 */;

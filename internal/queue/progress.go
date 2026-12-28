@@ -18,7 +18,8 @@ const (
 
 // Progress is where one download is now.
 type Progress struct {
-	Elapsed        time.Duration
+	Elapsed        time.Duration // estimated playable recording, zero until both checkpoints are known
+	LiveAge        time.Duration
 	Stage          string
 	Downloaded     int64
 	Total          int64   // zero when unknown

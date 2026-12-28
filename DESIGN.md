@@ -42,8 +42,11 @@ someone changing the code. Keep it true: a change that moves a boundary edits th
    Those fail with a message that says so.
    Explicit recordings use separate arguments in `internal/ytdlp/live.go`. Each selected track
    must use generated DASH, or native static DASH for the same formats just after the end.
-   yt-dlp sees no ffmpeg installation. Only dlish joins the local MP4 tracks, with the fd
-   protocol and mov demuxer. It checks the Matroska result for timestamp gaps before filing.
+   Capture runs without ffmpeg. On resume only loose fragments are cleared, preserving
+   the tracks and their checkpoints. dlish joins local MP4 tracks with the fd protocol and
+   mov demuxer. It drops repeated decode timestamps, ends at the shorter track and checks
+   for internal gaps. A separate metadata request can convert a local thumbnail to JPEG.
+   Only scrubbed JSON and the picture leave its temporary directory.
 2. **yt-dlp never chooses a path.** It writes `media.%(ext)s` in a job folder. `filing` names the
    result and writes only through `os.Root`.
 3. **Staging is `<library>/.dlish/<job>-<video hash>/`,** so the final rename stays on one filesystem.

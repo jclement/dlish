@@ -99,6 +99,9 @@ func (r Runner) Capture(ctx context.Context, req Request, media model.Media, tra
 	if !tracks.Valid() || !formatID.MatchString(media.ID) {
 		return unsupportedLive()
 	}
+	if err := tracks.clearFragments(req.Dir); err != nil {
+		return err
+	}
 	protocol, join, output := generated, "+", "media.mp4"
 	if media.LiveStatus == model.LivePost {
 		protocol, join, output = static, ",", "media.f%(format_id)s.mp4"
@@ -143,6 +146,63 @@ func (t Tracks) Size(dir string) (int64, error) {
 	return total, nil
 }
 
+// A Range request for the tail of an interrupted fragment can fail even
+// when the whole fragment is available. Leave the track and its count alone.
+func (t Tracks) clearFragments(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		for _, name := range t.names() {
+			if !strings.HasPrefix(entry.Name(), name+".part-Frag") {
+				continue
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			if info.Mode().IsRegular() {
+				if err = os.Remove(filepath.Join(dir, entry.Name())); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func checkpoint(path string) (int64, int64) {
+	var state struct {
+		Downloader struct {
+			Current struct{ Index int64 } `json:"current_fragment"`
+			Count   int64                 `json:"fragment_count"`
+		}
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || json.Unmarshal(data, &state) != nil {
+		return 0, 0
+	}
+	return state.Downloader.Current.Index, state.Downloader.Count
+}
+
+// Recorded estimates how much can be played with both picture and sound.
+// The live generator reports the last known count separately for each track.
+func (t Tracks) Recorded(dir string, age time.Duration) time.Duration {
+	if age <= 0 {
+		return 0
+	}
+	recorded := age
+	for _, name := range t.names() {
+		index, count := checkpoint(filepath.Join(dir, name+".ytdl"))
+		if index <= 0 || count < index {
+			return 0
+		}
+		recorded = min(recorded, time.Duration(float64(age)*float64(index)/float64(count)))
+	}
+	return recorded
+}
+
 // Resumable guards against FragmentFD resetting its count to zero and
 // appending the beginning again after a torn or missing checkpoint.
 func (t Tracks) Resumable(dir string) bool {
@@ -156,13 +216,8 @@ func (t Tracks) Resumable(dir string) bool {
 		if errors.Is(err, os.ErrNotExist) || err == nil && part.Size() == 0 {
 			continue
 		}
-		data, readErr := os.ReadFile(filepath.Join(dir, name+".ytdl"))
-		var state struct {
-			Downloader struct {
-				Current struct{ Index int } `json:"current_fragment"`
-			}
-		}
-		if err != nil || readErr != nil || json.Unmarshal(data, &state) != nil || state.Downloader.Current.Index <= 0 {
+		index, _ := checkpoint(filepath.Join(dir, name+".ytdl"))
+		if err != nil || index <= 0 {
 			return false
 		}
 	}
@@ -192,7 +247,11 @@ func (r Runner) Join(ctx context.Context, dir string, t Tracks) (time.Duration, 
 		return 0, false, err
 	}
 	defer func() { _ = os.Remove(out.Name()) }()
-	cmd := exec.CommandContext(ctx, bin, append(args, "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-f", "matroska", "fd:")...)
+	// A kill between flushing a fragment and updating its checkpoint can
+	// repeat it. Keep the highest decode timestamp in register zero per
+	// stream and drop packets already seen. Presentation order can differ.
+	const deduplicate = "noise=drop='if(isnan(dts),0,if(n*lte(dts,ld(0)),1,0*st(0,dts)))'"
+	cmd := exec.CommandContext(ctx, bin, append(args, "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-bsf", deduplicate, "-shortest", "-f", "matroska", "fd:")...)
 	cmd.Stdout = out
 	cmd.Dir, cmd.ExtraFiles = dir, files
 	err = cmd.Run()
@@ -217,13 +276,20 @@ func inspectRecording(ctx context.Context, dir string) (time.Duration, bool, err
 		return 0, false, err
 	}
 	defer func() { _ = file.Close() }()
-	cmd := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-protocol_whitelist", "fd", "-format_whitelist", "matroska", "-fd", "3", "-i", "fd:", "-show_entries", "packet=stream_index,dts_time", "-of", "csv=p=0")
+	cmd := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-protocol_whitelist", "fd", "-format_whitelist", "matroska", "-fd", "3", "-i", "fd:", "-show_entries", "packet=stream_index,dts_time:format=duration", "-of", "csv")
 	cmd.ExtraFiles = []*os.File{file}
 	var last [2]float64
 	var seen [2]bool
+	var duration time.Duration
 	gap := false
 	cmd.Stdout = &lineWriter{handle: func(line string) {
-		index, stamp, _ := strings.Cut(line, ",")
+		kind, fields, _ := strings.Cut(line, ",")
+		if kind == "format" {
+			seconds, _ := strconv.ParseFloat(fields, 64)
+			duration = time.Duration(seconds * float64(time.Second))
+			return
+		}
+		index, stamp, _ := strings.Cut(fields, ",")
 		i, err := strconv.Atoi(index)
 		if err != nil || i < 0 || i > 1 {
 			return
@@ -243,5 +309,42 @@ func inspectRecording(ctx context.Context, dir string) (time.Duration, bool, err
 	if !seen[0] || !seen[1] {
 		return 0, false, errors.New("the recording is missing picture or sound")
 	}
-	return time.Duration(max(last[0], last[1]) * float64(time.Second)), gap || max(last[0], last[1])-min(last[0], last[1]) > .5, nil
+	if duration <= 0 {
+		return 0, false, errors.New("cannot read the duration of the joined recording")
+	}
+	return duration, gap, nil
+}
+
+// LiveSidecars keeps the unsanitized JSON out of filing, even across a
+// crash. Only a local image may be passed to the thumbnail converter.
+func (r Runner) LiveSidecars(ctx context.Context, dir string, m model.Media, cookies string) error {
+	link, err := ParseURL(m.URL)
+	if err != nil {
+		return err
+	}
+	if !formatID.MatchString(m.ID) {
+		return unsupportedLive()
+	}
+	tmp, err := os.MkdirTemp(dir, "sidecars-")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(tmp) }()
+	args := append(r.commonArgs(), "--skip-download", "--no-check-formats", "--ignore-no-formats-error", "--playlist-items", "1",
+		"--match-filters", "id ~= '^"+m.ID+"$'", "--output", outputTemplate, "--write-info-json", "--no-write-playlist-metafiles",
+		"--write-thumbnail", "--convert-thumbnails", "jpg", "--postprocessor-args", "ffmpeg_i:-protocol_whitelist file -format_whitelist image2,gif", "--", link.String())
+	if err = r.run(ctx, invocation{args: args, cookies: cookies, dir: tmp, stdout: io.Discard}); err != nil {
+		return err
+	}
+	for _, name := range []string{infoName, "media.jpg"} {
+		src := filepath.Join(tmp, name)
+		if f, err := os.Lstat(src); err != nil || !f.Mode().IsRegular() || f.Size() == 0 {
+			continue
+		}
+		if name == infoName && scrubInfoFile(src) != nil {
+			continue
+		}
+		_ = os.Rename(src, filepath.Join(dir, name))
+	}
+	return nil
 }

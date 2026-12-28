@@ -116,7 +116,7 @@ func (v *view) job(job store.Job, item store.Item) *Job {
 	}
 	if progress, running := v.server.Queue.Progress(job.ID); running && job.State == model.JobRunning {
 		shown.Progress = &Progress{
-			ElapsedSeconds: int64(progress.Elapsed.Seconds()), Stage: progress.Stage, DownloadedBytes: progress.Downloaded, TotalBytes: progress.Total, Percent: progress.Percent,
+			LiveSeconds: int64(progress.LiveAge.Seconds()), ElapsedSeconds: int64(progress.Elapsed.Seconds()), Stage: progress.Stage, DownloadedBytes: progress.Downloaded, TotalBytes: progress.Total, Percent: progress.Percent,
 			BytesPerSecond: progress.BytesPerSecond, ETASeconds: int64(progress.ETA.Seconds()),
 		}
 	}
