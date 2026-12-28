@@ -91,6 +91,8 @@ test("a show goes with its files, and every page says how far that is", async ({
   await expect(go).toBeEnabled();
   await go.press("Enter");
   await expect(page.getByText(/^Deleting \d+ videos$/)).toBeVisible();
+  const stop = await boxOf(page.getByRole("button", { name: "Stop deleting" }));
+  expect(Math.min(stop.width, stop.height)).toBeGreaterThanOrEqual(44);
   expect(await problems(page)).toEqual([]);
   await page.getByRole("link", { name: "Watch", exact: true }).click();
   await expect(page.getByText(/^Deleting \d+ videos$/)).toBeHidden({ timeout: 15_000 });

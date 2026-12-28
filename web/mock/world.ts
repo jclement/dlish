@@ -33,6 +33,7 @@ import type {
   Rule,
   RuleOrder,
   Settings,
+  ShownVideo,
   Skip,
   Status,
   Subscription,
@@ -118,6 +119,12 @@ interface Found {
   subject: Subject;
   video?: Video;
 }
+
+/** Whether an answer names a video as the question did. */
+const isIn = (shown: ShownVideo[], video: PlannedVideo) =>
+  shown.some((one) => one.item_id === video.item_id && one.key === video.key);
+
+const NONE_LEFT = { kept: 0, unseen: 0, stopped: 0, stuck: 0 };
 
 export class World {
   private readonly items = new Map<number, Item>();
@@ -457,6 +464,17 @@ export class World {
       this.send({ type: "item", item: existing });
       return existing;
     }
+    if (existing?.is_doomed) {
+      this.doomed = this.doomed.filter((item) => item !== existing);
+      delete existing.is_doomed;
+      if (this.status.deleting) {
+        this.status.deleting.total--;
+        this.status.deleting.waiting--;
+      }
+      this.endDeletion();
+      this.send({ type: "item", item: existing });
+      return existing;
+    }
     if (existing && (existing.state === "have" || existing.job || !request.again))
       throw new Failure(409, "CONFLICT", "You already have this video.");
     const item = this.put(found.video, "wanted", 0, {
@@ -759,6 +777,8 @@ export class World {
     for (const item of items) {
       const video: PlannedVideo = {
         item_id: item.id,
+        key: `${item.media.extractor} ${item.media.video_id}`,
+        has_files: !item.job && item.files.length > 0,
         title: item.media.title,
         published_at: item.media.published_at,
         size_bytes: item.job ? 0 : item.media.size_bytes,
@@ -781,25 +801,33 @@ export class World {
 
   private startDeletion({ scope, agreed }: DeleteRequest): Status {
     const plan = this.deletePlan(scope);
-    const stays = [...plan.stays, ...plan.choose].filter((video) => !agreed.ticked.includes(video.item_id));
+    const stays = [...plan.stays, ...plan.choose].filter((video) => !isIn(agreed.ticked, video));
     if (
-      plan.goes.some((video) => !agreed.goes.includes(video.item_id)) ||
-      stays.some((video) => !agreed.stays.includes(video.item_id))
+      plan.goes.some((video) => !isIn(agreed.goes, video)) ||
+      stays.some((video) => !isIn(agreed.stays, video))
     )
       throw new Failure(409, "CONFLICT", "Something has changed since you were asked. Nothing was deleted.", {
         delete: plan,
       });
     const { items, ending } = this.covered(scope);
     this.shows = this.shows.filter((show) => !ending.includes(show));
-    const chosen = items.filter((item) => [...agreed.goes, ...agreed.ticked].includes(item.id));
+    const chosen = items.filter((item) =>
+      [...agreed.goes, ...agreed.ticked].some((one) => one.item_id === item.id),
+    );
     this.doomed = chosen.filter((item) => !item.job);
+    for (const item of this.doomed) item.is_doomed = true;
     for (const item of chosen)
       if (item.job) {
         delete item.job;
         this.bury(item);
       }
     this.status.deleting = this.doomed.length
-      ? { total: this.doomed.length, waiting: this.doomed.length, kept: 0, stuck: 0 }
+      ? {
+          total: this.doomed.length,
+          waiting: this.doomed.length,
+          unsubscribed: ending.map((show) => show.title),
+          ...NONE_LEFT,
+        }
       : undefined;
     this.send({ type: "resync" });
     return this.statusChanged();
@@ -817,10 +845,29 @@ export class World {
     const { deleting } = this.status;
     if (!item || !deleting) return;
     deleting.waiting--;
+    delete item.is_doomed;
     if (item.files.some((file) => this.changed.has(file.path))) deleting.kept++;
     else this.bury(item);
-    if (!deleting.waiting && !deleting.kept) delete this.status.deleting;
+    this.endDeletion();
+  }
+
+  /** Drops a report that has nothing to explain. */
+  private endDeletion() {
+    const { deleting } = this.status;
+    if (deleting && !deleting.waiting && !deleting.kept && !deleting.stopped) delete this.status.deleting;
     this.statusChanged();
+  }
+
+  private stopDeletion(): Status {
+    const { deleting } = this.status;
+    if (deleting) {
+      deleting.stopped += deleting.waiting;
+      deleting.waiting = 0;
+    }
+    for (const item of this.doomed) delete item.is_doomed;
+    this.doomed = [];
+    this.send({ type: "resync" });
+    return this.statusChanged();
   }
 
   // ---- HTTP ----
@@ -932,6 +979,8 @@ export class World {
         return { data: this.deletePlan(await body()) };
       case "POST /deletions":
         return { data: this.startDeletion(await body()) };
+      case "POST /deletions/stop":
+        return { data: this.stopDeletion() };
       case "DELETE /deletions":
         delete this.status.deleting;
         return { data: this.statusChanged() };

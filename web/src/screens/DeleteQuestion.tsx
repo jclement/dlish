@@ -3,7 +3,15 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { ApiError, request } from "../api/client";
-import type { DeletePlan, DeleteRequest, DeleteScope, PlannedVideo, ShowFile, Status } from "../api/gen/api";
+import type {
+  DeletePlan,
+  DeleteRequest,
+  DeleteScope,
+  PlannedVideo,
+  ShowFile,
+  ShownVideo,
+  Status,
+} from "../api/gen/api";
 import { keys } from "../api/queries";
 import { watchKey } from "../api/watch";
 import { bytes, count, published } from "../lib/format";
@@ -137,12 +145,11 @@ function Answer({
   const also = plan.choose.filter((video) => ticked.has(video.item_id));
   const number = plan.goes.length + also.length;
   const isPossible = number > 0 || plan.choose.length > 0 || plan.subscriptions.length > 0;
-  const ids = (videos: PlannedVideo[]) => videos.map((video) => video.item_id);
   const send = () =>
     agree({
-      goes: ids(plan.goes),
-      ticked: ids(also),
-      stays: ids([...plan.stays, ...plan.choose.filter((video) => !ticked.has(video.item_id))]),
+      goes: asShown(plan.goes),
+      ticked: asShown(also),
+      stays: asShown([...plan.stays, ...plan.choose.filter((video) => !ticked.has(video.item_id))]),
     });
   return (
     <>
@@ -153,7 +160,8 @@ function Answer({
         <Choices videos={plan.choose} ticked={ticked} setTicked={setTicked} />
         <Staying videos={plan.stays} />
         <Files paths={plan.left_files}>
-          These files stay, because dlish did not write them or someone has changed them:
+          These files stay. dlish did not write them, or someone has changed or moved some of the video’s
+          files:
         </Files>
         <ShowFiles files={plan.show_files} />
         {plan.is_unsure && (
@@ -185,6 +193,10 @@ function Answer({
   );
 }
 
+/** Names videos for the answer, and says what was said of them. */
+const asShown = (videos: PlannedVideo[]): ShownVideo[] =>
+  videos.map(({ item_id, key, has_files }) => ({ item_id, key, has_files }));
+
 /** False for a moment after something appeared. */
 function useRest(): boolean {
   const [isReady, setReady] = useState(false);
@@ -197,7 +209,7 @@ function useRest(): boolean {
 
 function Summary({ plan, also }: { plan: DeletePlan; also: PlannedVideo[] }) {
   const going = [...plan.goes, ...also];
-  const waiting = going.filter((video) => video.is_waiting).length;
+  const waiting = going.filter((video) => video.is_waiting && !video.has_files).length;
   const size = going.reduce((sum, video) => sum + video.size_bytes, 0);
   return (
     <div role="status" className="grid gap-2">
@@ -231,7 +243,9 @@ const listed = (names: string[]) => new Intl.ListFormat("en-GB").format(names);
 const about = (video: PlannedVideo) =>
   [
     video.published_at && published(video.published_at),
-    video.is_waiting ? "Not downloaded yet" : video.size_bytes > 0 && bytes(video.size_bytes),
+    video.is_waiting &&
+      (video.has_files ? "Waits to be downloaded again. Its old files go" : "Not downloaded yet"),
+    video.has_files && bytes(video.size_bytes),
   ]
     .filter(Boolean)
     .join(", ");
@@ -324,6 +338,7 @@ function Choices({
 const STAYS: Record<string, string> = {
   changed: "Its file is not as dlish left it: someone changed or replaced it",
   missing: "Its file is not where dlish put it",
+  unseen: "dlish cannot look at its files. They may be in a folder it may not read",
   filing: "It is being put into the library, or that stopped half way",
 };
 
@@ -366,8 +381,8 @@ function ShowFiles({ files }: { files: ShowFile[] }) {
     <>
       <Files paths={paths(true)}>These go as well, but only if no video of their show is left:</Files>
       <Files paths={paths(false)}>
-        These files of the show stay. dlish did not write them, does not know who did, or someone has changed
-        them:
+        These files of the show stay. dlish did not write them, does not know who did, cannot look at them, or
+        someone has changed them:
       </Files>
     </>
   );

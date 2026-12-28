@@ -121,6 +121,9 @@ it("lets go of what a filter takes off the screen", async () => {
   await press(user, /^All \d+$/);
   await user.type(screen.getByRole("searchbox"), "soup");
   expect(await screen.findByText("1 selected")).toBeDefined();
+  await user.clear(screen.getByRole("searchbox"));
+  await waitFor(() => expect(screen.getAllByRole("checkbox").length).toBeGreaterThan(1));
+  expect(screen.getByText("1 selected")).toBeDefined(); // the others do not come back
 });
 
 it("deletes shows and single videos together from Watch, and a whole season", async () => {
@@ -146,8 +149,10 @@ it("deletes shows and single videos together from Watch, and a whole season", as
 it("reports what was kept until someone has read it", async () => {
   const { world, user } = openApp("/settings");
   await screen.findByRole("heading", { name: "Settings" });
-  world.reportDeletion({ total: 5, waiting: 0, kept: 1, stuck: 0 });
+  world.reportDeletion({ total: 5, waiting: 0, kept: 1, unseen: 2, stopped: 0, stuck: 0, unsubscribed: [] });
   expect(await screen.findByText(/1 video stayed, because someone changed or moved its file/)).toBeDefined();
+  expect(screen.getByText(/2 videos stayed, because dlish cannot look at their files/)).toBeDefined();
+  expect(screen.getByText("Deleted 2 videos.")).toBeDefined();
   await press(user, "All right");
   await waitFor(() => expect(screen.queryByText(/1 video stayed/)).toBeNull());
 });
@@ -158,10 +163,9 @@ it("leaves deleted videos out of a show that is added again, unless ticked", asy
   const post = (path: string, body: unknown, method = "POST") =>
     world.handle(new Request(`http://mock/api/v1${path}`, { method, body: JSON.stringify(body) }));
   const plan = (await (await post("/delete-preview", { subscription_ids: [117] })).json()).data;
-  const ids = (videos: { item_id: number }[]) => videos.map((video) => video.item_id);
   await post("/deletions", {
     scope: { subscription_ids: [117] },
-    agreed: { goes: ids(plan.goes), ticked: ids(plan.choose), stays: ids(plan.stays) },
+    agreed: { goes: plan.goes, ticked: plan.choose, stays: plan.stays },
   });
   for (let i = 0; i < 10; i++) act(() => world.tick());
   await user.click(screen.getByRole("link", { name: "Home" }));
@@ -227,4 +231,68 @@ it("leaves a show's page once its last video is gone", async () => {
 it("still says so when a link leads to a subscription that is not there", async () => {
   openApp("/subscriptions?show=999");
   expect(await screen.findByRole("button", { name: "Try again" })).toBeDefined();
+});
+
+it("stops half way, and says how many went, how many stayed and what ended", async () => {
+  const { user, world } = openApp("/subscriptions?show=117");
+  await press(user, "Delete the show and its files");
+  await yes(user, /^Delete \d+ videos$/);
+  const total = Number((await screen.findByText(/^Deleting \d+ videos$/)).textContent?.match(/\d+/)?.[0]);
+  act(() => world.tick());
+  await screen.findByText(`1 of ${total} done`);
+  await press(user, "Stop deleting");
+  expect(await screen.findByText("Deleted 1 video.")).toBeDefined();
+  expect(
+    screen.getByText(new RegExp(`${total - 1} videos? stayed, because the deleting was stopped`)),
+  ).toBeDefined();
+  expect(screen.getByText(/The subscription to Otter & Bean has ended all the same/)).toBeDefined();
+  for (let i = 0; i < total; i++) act(() => world.tick());
+  expect(screen.getByText("Deleted 1 video.")).toBeDefined();
+  await press(user, "All right");
+  await waitFor(() => expect(screen.queryByText("Deleted 1 video.")).toBeNull());
+});
+
+it("names the video in its answer, and says when old files go with one that waits", async () => {
+  const { user, world } = openApp("/videos?state=have");
+  await press(user, "Select");
+  await user.click((await screen.findAllByRole("checkbox"))[0] as HTMLElement);
+  const sent: string[] = [];
+  const handle = world.handle.bind(world);
+  world.handle = async (request) => {
+    if (request.method === "POST") sent.push(await request.clone().text());
+    const answer = await handle(request);
+    if (!request.url.endsWith("/delete-preview")) return answer;
+    const { data } = await answer.json();
+    data.goes[0].is_waiting = true;
+    return Response.json({ data });
+  };
+  await press(user, "Delete");
+  expect(await screen.findByText(/Waits to be downloaded again. Its old files go, /)).toBeDefined();
+  expect(screen.queryByText(/only leaves the queue/)).toBeNull();
+  await yes(user, /^Delete 1 video$/);
+  await screen.findByText("Deleting 1 video");
+  const { agreed } = JSON.parse(sent.at(-1) ?? "{}");
+  expect(agreed.goes[0]).toMatchObject({ has_files: true, key: expect.stringMatching(/^\S+ \S+$/) });
+});
+
+it("keeps a video that is about to be deleted if someone adds it again", async () => {
+  const { user, world, router } = openApp("/videos?state=have");
+  await press(user, "Select");
+  await press(user, /^All \d+$/);
+  await press(user, "Delete");
+  await yes(user, /^Delete \d+ videos$/);
+  const items = await world.handle(new Request("http://mock/api/v1/items?state=have"));
+  const { data } = (await items.json()) as {
+    data: { id: number; is_doomed?: boolean; media: { url: string } }[];
+  };
+  const last = data.filter((item) => item.is_doomed).at(-1);
+  await router.navigate({ to: "/add", search: { url: last?.media.url ?? "" } });
+  expect(await screen.findByText("You have this, but it is about to be deleted")).toBeDefined();
+  await press(user, "Keep it");
+  expect(await screen.findByText("It stays.")).toBeDefined();
+  for (let i = 0; i < data.length; i++) act(() => world.tick());
+  const left = await world.handle(new Request("http://mock/api/v1/items?state=have"));
+  expect(((await left.json()) as typeof items & { data: { id: number }[] }).data.map(({ id }) => id)).toEqual(
+    [last?.id],
+  );
 });

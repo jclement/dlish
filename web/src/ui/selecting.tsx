@@ -25,6 +25,8 @@ export function useSelection<T>(shown: T[], keyOf: (one: T) => string | number):
   const last = useRef<string | number>(undefined);
   const opener = useRef<HTMLButtonElement>(null);
   const picked = shown.filter((one) => keys.has(keyOf(one)));
+  // What left the screen does not come back selected.
+  if (picked.length < keys.size) setKeys(new Set(picked.map(keyOf)));
   const stop = () => {
     setOn(false);
     setKeys(new Set());
