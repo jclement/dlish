@@ -229,7 +229,7 @@ func TestWhatStaysOfAnEarlierCopy(t *testing.T) {
 			w.must(os.WriteFile(video, []byte("another cut"), 0o644))
 		}, true},
 		"a file that was touched": {func(w *world, _ int64, video string) {
-			w.must(os.Chtimes(video, time.Now(), time.Now().Add(-time.Hour)))
+			w.must(os.Chtimes(video, time.Now(), time.Now().Add(-2*time.Hour)))
 		}, true},
 		// As on a disk that takes two names for one.
 		"another name of the new video": {func(w *world, id int64, video string) {
