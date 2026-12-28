@@ -52,7 +52,7 @@ func (f *moveFixture) run(ctx context.Context, d MoveFS, checkpoint func(string)
 			return err
 		}
 		checkpoint("move filed")
-		if err := d.VerifyTransfer(ctx, f.from, f.to, f.plan, f); err != nil {
+		if _, err := d.VerifyTransfer(ctx, f.from, f.to, f.plan, f); err != nil {
 			return err
 		}
 		f.recorded = true
@@ -290,5 +290,37 @@ func TestRefileReleaseProbes(t *testing.T) {
 		if len(entries) != 1 || entries[0].Name() != filepath.Base(j.Staging)+"-probe-neighbor" {
 			t.Fatal(entries)
 		}
+	}
+}
+
+func TestRefileShareTimeProof(t *testing.T) {
+	for _, which := range []string{"copy", "edited", "no digest", "original"} {
+		t.Run(which, func(t *testing.T) {
+			f := newMoveFixture(t)
+			ctx := t.Context()
+			d := MoveFS{}
+			_, err := d.Refile(ctx, f.from, f.to, f.plan, f, func(string) {})
+			must(t, err)
+			name := f.names(t)[2]
+			switch which {
+			case "edited":
+				must(t, os.WriteFile(name, []byte("a wrong video"), fileMode))
+			case "no digest":
+				var j journalEntry
+				must(t, json.Unmarshal(f.entry, &j))
+				j.Moves[0].Digest = ""
+				f.entry, err = json.Marshal(j)
+				must(t, err)
+			case "original":
+				name = f.names(t)[0]
+			}
+			stamp := time.Now().Add(-time.Hour)
+			must(t, os.Chtimes(name, stamp, stamp))
+			_, err = d.VerifyTransfer(ctx, f.from, f.to, f.plan, f)
+			if (err == nil) != (which == "copy") {
+				t.Fatal(which, err)
+			}
+			f.check(t)
+		})
 	}
 }

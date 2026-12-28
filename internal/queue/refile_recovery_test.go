@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -24,6 +25,7 @@ func copySetup(t *testing.T) (*world, store.MoveWork, MoveVideo) {
 }
 func copyLayout(t *testing.T, layout model.Layout) (*world, store.MoveWork, MoveVideo) {
 	w := newWorld(t)
+	w.oldMoveFiles()
 	w.library.Layout = layout
 	w.must(w.store.UpdateLibrary(t.Context(), w.library))
 	ctx := t.Context()
@@ -452,8 +454,7 @@ func TestRefileRecoveryWriter(t *testing.T) {
 // Kill the real worker repeatedly during the same transfer. Check the actual
 // bytes at durable names before allowing any recovery code to run.
 func TestRefileRecoveryEachStep(t *testing.T) {
-	onMoveDisks(t, crashCopy)
-	t.Run("links", func(t *testing.T) { t.Setenv(moveWorld, "links"); crashCopy(t) })
+	onAllMoveDisks(t, crashCopy)
 }
 
 func crashCopy(t *testing.T) {
@@ -516,4 +517,107 @@ func crashCopy(t *testing.T) {
 	settledBatch(t, w)
 	emptyStage(t, spec.From)
 	emptyStage(t, spec.To)
+}
+
+// Older workers saved Undo before the first reverse rename failed on
+// the share's write time. A retry must still publish the verified copy.
+func TestRefileShareTimeRetry(t *testing.T) {
+	for _, phase := range []string{"pending", "filed", "undo", "retry", "late", "sync"} {
+		t.Run(phase, func(t *testing.T) {
+			w, n, v := copySetup(t)
+			ctx := t.Context()
+			reset := func() {
+				now := time.Now()
+				w.must(os.Chtimes(v.To, now, now))
+			}
+			switch phase {
+			case "sync":
+				// Force the old read-only sync to test a correction at rename.
+				w.queue.useMoveTestDisk("share")
+				disk := &w.queue.moveDisk
+				set := disk.Times
+				disk.Times = func(root *os.Root, name string, a, b time.Time) error {
+					w.must(set(root, name, a, b))
+					f, err := root.Open(name)
+					w.must(err)
+					return errors.Join(disk.SyncFile(f), f.Close())
+				}
+			case "late":
+				w.at("move filed", reset)
+			default:
+				stage := "move filed 1"
+				if phase == "pending" {
+					var p moveSpec
+					w.must(json.Unmarshal(n.Plan, &p))
+					stage = fmt.Sprintf("move renamed %d", len(p.Transfers))
+				}
+				if !w.crash(stage) {
+					t.Fatal("missed", stage)
+				}
+				reset()
+				if phase == "retry" {
+					j := store.MoveJournal{Store: w.store, Seq: n.Seq}
+					data, err := j.Load(ctx)
+					w.must(err)
+					var entry map[string]json.RawMessage
+					w.must(json.Unmarshal(data, &entry))
+					entry["undo"] = json.RawMessage("true")
+					data, err = json.Marshal(entry)
+					w.must(err)
+					w.must(j.Save(ctx, data))
+				}
+				w.must(w.store.DeferMove(ctx, n.Seq, "changed during the move"))
+				w.open(w.dir)
+				if phase == "undo" {
+					w.must(w.store.GiveUpMoves(ctx))
+				} else {
+					w.must(w.store.RetryMoves(ctx, true))
+				}
+				var err error
+				n, err = w.store.NextMove(ctx)
+				w.must(err)
+			}
+			at := w.queue.crashAt
+			w.queue.crashAt = func(stage string) {
+				at(stage)
+				if stage == "move recorded" {
+					row, err := w.store.MoveBySeq(ctx, n.Seq)
+					w.must(err)
+					var j struct{ Moves []filing.Move }
+					w.must(json.Unmarshal(row.Journal, &j))
+					info, err := os.Stat(v.To)
+					w.must(err)
+					if !j.Moves[len(j.Moves)-1].PlacedAt.Equal(info.ModTime()) {
+						t.Fatal("journal kept the old time")
+					}
+				}
+			}
+			w.must(w.queue.moveOne(ctx, n))
+			released(t, w, n.ID)
+			want, gone := v.To, v.From
+			if phase == "undo" {
+				want, gone = gone, want
+			}
+			info, err := os.Stat(want)
+			w.must(err)
+			if phase == "sync" && time.Since(info.ModTime()) > time.Hour {
+				t.Fatal("share did not restore the write time")
+			}
+			if _, err = os.Stat(gone); !os.IsNotExist(err) {
+				t.Fatal("left copy", gone, err)
+			}
+			files, err := w.store.ListFiles(ctx, n.ID)
+			w.must(err)
+			for _, f := range files {
+				if f.Kind == string(filing.FileMedia) && info.ModTime().UnixMilli() != f.ModifiedAt.UnixMilli() {
+					t.Fatal("recorded stale time", f, info.ModTime())
+				}
+			}
+			_, err = w.queue.Delete(ctx, n.ID)
+			w.must(err)
+			if _, err = os.Stat(want); !os.IsNotExist(err) {
+				t.Fatal("delete left the video", err)
+			}
+		})
+	}
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"syscall"
 
 	"math/rand/v2"
@@ -47,9 +48,17 @@ func TestRefile(t *testing.T) {
 	}
 }
 
+func (w *world) oldMoveFiles() {
+	now := time.Now()
+	w.queue.crashAt = func(stage string) {
+		if stage == "downloaded" {
+			w.dateStaged(now.AddDate(-1, 0, 0), now.Add(-time.Hour))
+		}
+	}
+}
+
 func TestRefileCrash(t *testing.T) {
-	onMoveDisks(t, testRefileCrash)
-	t.Run("links", func(t *testing.T) { t.Setenv(moveWorld, "links"); testRefileCrash(t) })
+	onAllMoveDisks(t, testRefileCrash)
 }
 func testRefileCrash(t *testing.T) {
 	stages := []string{"move journal", "move renamed", "move filed", "move recorded", "move removed"}
@@ -59,6 +68,7 @@ func testRefileCrash(t *testing.T) {
 	for _, stage := range stages {
 		t.Run(stage, func(t *testing.T) {
 			w := newWorld(t)
+			w.oldMoveFiles()
 			w.start()
 			item := w.add(w.fake.Video("example.test", "one", nil))
 			w.untilJob(item, model.JobDone)
@@ -180,9 +190,12 @@ func testRefileRefusals(t *testing.T) {
 	t.Fatal("no sidecar")
 }
 
-func TestRefileRounds(t *testing.T) { onMoveDisks(t, testRefileRounds) }
+func TestRefileRounds(t *testing.T) {
+	onAllMoveDisks(t, testRefileRounds)
+}
 func testRefileRounds(t *testing.T) {
 	w := newWorld(t)
+	w.oldMoveFiles()
 	ctx := t.Context()
 	libs := []model.Library{w.library}
 	for _, name := range []string{"East", "West"} {
@@ -240,12 +253,20 @@ func testRefileRounds(t *testing.T) {
 			if card.Card.Position != time.Minute || card.Card.LibraryID != home[one] {
 				t.Fatal(card.Card, home)
 			}
-			lib, file, err := w.store.MediaFile(ctx, one)
+			files, err := w.store.ListFiles(ctx, one)
 			w.must(err)
-			for _, l := range libs {
-				_, err = os.Stat(filepath.Join(l.Path, file.Path))
-				if (err == nil) != (l.ID == lib.ID) {
-					t.Fatal(l, file, err)
+			if len(files) == 0 {
+				t.Fatal("lost file records")
+			}
+			for _, file := range files {
+				for _, l := range libs {
+					info, err := os.Stat(filepath.Join(l.Path, file.Path))
+					if (err == nil) != (l.ID == file.LibraryID) {
+						t.Fatal(l, file, err)
+					}
+					if err == nil && (info.ModTime().UnixMilli() != file.ModifiedAt.UnixMilli() || time.Since(info.ModTime()) < time.Hour) {
+						t.Fatal("lost the original timestamp", info.ModTime(), file)
+					}
 				}
 			}
 		}
@@ -371,6 +392,7 @@ func TestRefileAcrossLibrariesCrashAtEachRename(t *testing.T) {
 }
 func testRefileAcrossLibrariesCrashAtEachRename(t *testing.T) {
 	w := newWorld(t)
+	w.oldMoveFiles()
 	ctx := t.Context()
 	w.start()
 	item := w.add(w.fake.Video("example.test", "one", nil))
@@ -430,6 +452,11 @@ func testRefileAcrossLibrariesCrashAtEachRename(t *testing.T) {
 // The crash subprocess inherits the same disk behaviour as its parent.
 const moveWorld = "DLISH_TEST_MOVE_DISK"
 
+func onAllMoveDisks(t *testing.T, test func(*testing.T)) {
+	onMoveDisks(t, test)
+	t.Run("links", func(t *testing.T) { t.Setenv(moveWorld, "links"); test(t) })
+}
+
 func onMoveDisks(t *testing.T, test func(*testing.T)) {
 	for _, world := range []string{"disk", "share", "limited"} {
 		t.Run(world, func(t *testing.T) {
@@ -447,10 +474,53 @@ func (q *Queue) useMoveTestDisk(world string) {
 	if world != "share" && world != "limited" {
 		return
 	}
+	// A second file sync after setting an old time can make the share
+	// restore the write time at the next rename, even on a read-only handle.
+	type write struct {
+		name   string
+		stamp  time.Time
+		synced bool
+	}
+	var writes sync.Map
+	disk.Times = func(root *os.Root, name string, atime, mtime time.Time) error {
+		info, err := root.Lstat(name)
+		if err != nil {
+			return err
+		}
+		writes.Store(info.Sys().(*syscall.Stat_t).Ino, write{name: name, stamp: info.ModTime()})
+		return root.Chtimes(name, atime, mtime)
+	}
+	disk.SyncFile = func(file *os.File) error {
+		info, err := file.Stat()
+		if err != nil {
+			return err
+		}
+		ino := info.Sys().(*syscall.Stat_t).Ino
+		if value, ok := writes.Load(ino); ok {
+			w := value.(write)
+			w.synced = true
+			writes.Store(ino, w)
+		}
+		return file.Sync()
+	}
 	disk.ShareClock = func(int) bool { return true }
 	q.sameFile = func(os.FileInfo, os.FileInfo) bool { return false }
 	disk.Stat = func(root *os.Root, name string) (os.FileInfo, error) {
 		info, err := root.Lstat(name)
+		if err == nil && info.Mode().IsRegular() {
+			ino := info.Sys().(*syscall.Stat_t).Ino
+			if value, ok := writes.Load(ino); ok && value.(write).name != name {
+				writes.Delete(ino)
+				w := value.(write)
+				if !w.synced {
+					return info, nil
+				}
+				if err = root.Chtimes(name, w.stamp, w.stamp); err != nil {
+					return nil, err
+				}
+				return root.Lstat(name)
+			}
+		}
 		if !errors.Is(err, os.ErrNotExist) {
 			return info, err
 		}
