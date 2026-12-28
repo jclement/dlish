@@ -171,6 +171,8 @@ type Lookup struct {
 
 // Media is one video or track.
 type Media struct {
+	StartsAt        *time.Time       `json:"starts_at,omitempty"`
+	Partial         bool             `json:"partial,omitempty"`
 	Extractor       string           `json:"extractor"`
 	VideoID         string           `json:"video_id"`
 	URL             string           `json:"url"`
@@ -238,6 +240,7 @@ type Destination struct {
 
 // AddRequest downloads a lookup.
 type AddRequest struct {
+	Record    bool   `json:"record,omitempty"`
 	LookupID  string `json:"lookup_id"`
 	LibraryID int64  `json:"library_id,omitempty"` // zero follows the rules
 	ProfileID int64  `json:"profile_id,omitempty"` // zero uses the library's
@@ -486,7 +489,7 @@ type File struct {
 type Job struct {
 	ID       int64            `json:"id"`
 	ItemID   int64            `json:"item_id"`
-	Kind     string           `json:"kind"` // download, or subtitles for a video that is on disk already
+	Kind     string           `json:"kind"` // download, recording, or subtitles for a video that is on disk already
 	State    model.JobState   `json:"state"`
 	Attempt  int              `json:"attempt"`
 	RunAfter *time.Time       `json:"run_after,omitempty"`
@@ -515,6 +518,7 @@ type Hold struct {
 
 // Progress is live. It is not stored.
 type Progress struct {
+	ElapsedSeconds  int64   `json:"elapsed_seconds,omitempty"`
 	Stage           string  `json:"stage"` // download, merge or file; or subtitles, which has no percentage
 	DownloadedBytes int64   `json:"downloaded_bytes"`
 	TotalBytes      int64   `json:"total_bytes"` // zero when unknown

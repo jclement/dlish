@@ -218,6 +218,8 @@ export interface Lookup {
  * Media is one video or track.
  */
 export interface Media {
+  starts_at?: string;
+  partial?: boolean;
   extractor: string;
   video_id: string;
   url: string;
@@ -297,6 +299,7 @@ export interface Destination {
  * AddRequest downloads a lookup.
  */
 export interface AddRequest {
+  record?: boolean;
   lookup_id: string;
   library_id?: number /* int64 */; // zero follows the rules
   profile_id?: number /* int64 */; // zero uses the library's
@@ -614,7 +617,7 @@ export interface File {
 export interface Job {
   id: number /* int64 */;
   item_id: number /* int64 */;
-  kind: string; // download, or subtitles for a video that is on disk already
+  kind: string; // download, recording, or subtitles for a video that is on disk already
   state: model.JobState;
   attempt: number /* int */;
   run_after?: string;
@@ -653,6 +656,7 @@ export interface Hold {
  * Progress is live. It is not stored.
  */
 export interface Progress {
+  elapsed_seconds?: number /* int64 */;
   stage: string; // download, merge or file; or subtitles, which has no percentage
   downloaded_bytes: number /* int64 */;
   total_bytes: number /* int64 */; // zero when unknown

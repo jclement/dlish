@@ -19,7 +19,7 @@ export const explainItem = ({ job, media }: Item) =>
     attempt: job?.attempt,
   });
 
-async function changeJob(client: QueryClient, item: Item, change: "retry" | "cancel") {
+async function changeJob(client: QueryClient, item: Item, change: "retry" | "cancel" | "stop") {
   const changed = await request<Item>("POST", `/jobs/${item.job?.id}/${change}`);
   applyEvent(client, { type: "item", item: changed });
 }
@@ -28,8 +28,9 @@ async function changeJob(client: QueryClient, item: Item, change: "retry" | "can
 export function useJobChange(item: Item) {
   const client = useQueryClient();
   return useMutation({
-    mutationFn: (change: "retry" | "cancel") => changeJob(client, item, change),
+    mutationFn: (change: "retry" | "cancel" | "stop") => changeJob(client, item, change),
     onSuccess: (_, change) => {
+      if (change === "stop") return toast("Saving the recording.");
       if (change === "retry") return toast("It will try again now.");
       if (!isGettingSubtitles(item)) return toast("Skipped. Nothing was filed.");
       client.invalidateQueries({ queryKey: keys.home });

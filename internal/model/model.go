@@ -67,12 +67,13 @@ type Media struct {
 	PublishedAt time.Time     // UTC; zero when the site gives no date
 	Kind        Kind
 	LiveStatus  LiveStatus
-	StartsAt    time.Time // scheduled start of an upcoming stream; zero otherwise
+	StartsAt    time.Time // announced or actual stream start
 	Thumbnail   string
 	SizeBytes   int64 // estimate; zero when unknown
 	IsShort     bool  // one of YouTube's Shorts
 	// IsMembersOnly is set for a video only paying members may watch, whether or not dlish may.
 	IsMembersOnly bool
+	Partial       bool // a gap was found in the recording
 	// AudioExt is the file type an audio-only download would have, such as "opus". Empty when unknown.
 	AudioExt string
 }

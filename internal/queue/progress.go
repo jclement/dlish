@@ -18,6 +18,7 @@ const (
 
 // Progress is where one download is now.
 type Progress struct {
+	Elapsed        time.Duration
 	Stage          string
 	Downloaded     int64
 	Total          int64   // zero when unknown

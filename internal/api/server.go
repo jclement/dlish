@@ -125,6 +125,7 @@ func (s *Server) routes() []route {
 		{method: "POST", path: "/items/{id}/missing", answer: s.postMissing},
 		{method: "POST", path: "/items/{id}/subtitles", answer: s.postSubtitles},
 		{method: "POST", path: "/jobs/{id}/retry", answer: s.postRetry},
+		{method: "POST", path: "/jobs/{id}/stop", answer: s.postStop},
 		{method: "POST", path: "/jobs/{id}/cancel", answer: s.postCancel},
 		{method: "POST", path: "/sites/{site}/retry", answer: s.postSignInRetry},
 		{method: "POST", path: "/queue/pause", answer: s.postPause},

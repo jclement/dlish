@@ -113,6 +113,7 @@ type Queue struct {
 	health      health
 	sameFile    filing.SameFile
 	crashAt     func(stage string) // replaced in tests, to die at a chosen moment
+	space       func(string) (int64, int64, error)
 	schedule    schedule
 }
 
@@ -125,7 +126,7 @@ func New(ctx context.Context, cfg Config) (*Queue, error) {
 		Config: cfg, Changes: newChanges(), wake: make(chan struct{}, 1), wakeChecks: make(chan struct{}, 1), wakeTidy: make(chan struct{}, 1),
 		wakeDelete: make(chan struct{}, 1),
 		refusals:   map[refuser]int{}, runs: map[int64]*run{}, siteFree: map[string]time.Time{}, searchFree: map[string]time.Time{},
-		sameFile: os.SameFile, crashAt: func(string) {}, schedule: defaultSchedule,
+		space: filing.DiskSpace, sameFile: os.SameFile, crashAt: func(string) {}, schedule: defaultSchedule,
 	}
 	feeds, err := feed.New(cfg.Runner.ProxyURL)
 	if err != nil {
@@ -215,11 +216,13 @@ func (q *Queue) fill(ctx context.Context) time.Duration {
 		}
 		limit := q.maxDownloads(ctx)
 		busy, searched, next, running := q.busySites()
-		if running >= limit {
-			return next
+		skip := store.Skip{Sites: busy, Searches: searched, Libraries: q.troubledLibraries(), RecordingsOnly: true}
+		version := q.Versions.Status().Current
+		job, err := q.Store.ClaimJob(ctx, lease, version, skip)
+		if errors.Is(err, store.ErrNoJob) && running < limit {
+			skip.RecordingsOnly = false
+			job, err = q.Store.ClaimJob(ctx, lease, version, skip)
 		}
-		job, err := q.Store.ClaimJob(ctx, lease, q.Versions.Status().Current,
-			store.Skip{Sites: busy, Searches: searched, Libraries: q.troubledLibraries()})
 		if errors.Is(err, store.ErrNoJob) {
 			return next
 		}
@@ -239,6 +242,9 @@ func (q *Queue) begin(job store.Job) {
 	// Not a child of Run's context: stopping goes through interrupt, which says why.
 	ctx, cancel := context.WithCancelCause(context.Background())
 	r := &run{job: job, ctx: ctx, cancel: cancel}
+	if job.Site == store.RecordingSite {
+		r.capture, r.stopCapture = context.WithCancel(ctx)
+	}
 	q.mu.Lock()
 	q.runs[job.ID] = r
 	q.mu.Unlock()
@@ -268,6 +274,9 @@ func (q *Queue) busySites() (sites, searched []string, next time.Duration, runni
 	next = q.schedule.poll
 	for _, r := range q.runs {
 		sites = append(sites, r.job.Site)
+		if r.job.Site != store.RecordingSite {
+			running++
+		}
 	}
 	resting := func(gaps map[string]time.Time) (sites []string) {
 		for site, free := range gaps {
@@ -280,7 +289,7 @@ func (q *Queue) busySites() (sites, searched []string, next time.Duration, runni
 		}
 		return sites
 	}
-	return append(sites, resting(q.siteFree)...), resting(q.searchFree), next, len(q.runs)
+	return append(sites, resting(q.siteFree)...), resting(q.searchFree), next, running
 }
 
 func (q *Queue) isHeld(ctx context.Context) bool {
@@ -402,6 +411,9 @@ func (q *Queue) Cancel(ctx context.Context, jobID int64) error {
 	job, err := q.Store.GetJob(ctx, jobID)
 	if err != nil {
 		return err
+	}
+	if job.Site == store.RecordingSite && job.State == model.JobRunning {
+		return store.ErrFiling
 	}
 	if job.State == model.JobNeedsUser || job.Kind == store.JobSubtitles && job.State != model.JobRunning {
 		if err := q.undoFiling(ctx, job); err != nil {

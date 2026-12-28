@@ -34,12 +34,16 @@ someone changing the code. Keep it true: a change that moves a boundary edits th
    minimal environment and the egress proxy. The proxy's address carries a credential, so it goes in
    through standard input, never the arguments, which every local user can read. ffmpeg uses the
    proxy only for `http` and `https`, so yt-dlp gives it a list of allowed protocols, takes only
-   formats with such an address, and refuses live streams (`guardArgs` in `internal/ytdlp`).
+   formats with such an address, and refuses live streams for ordinary downloads (`guardArgs` in `internal/ytdlp`).
    ffmpeg may not fetch `https` either: it would need its `httpproxy` protocol, with which a playlist
    can reach any address. The formats it may read are limited too, because some, such as IMF, open
    addresses unchecked. yt-dlp reads playlists itself, so this costs only what it leaves to ffmpeg:
    clips cut from a longer video, as on YouTube, and playlists with encryption that it cannot read.
    Those fail with a message that says so.
+   Explicit recordings use separate arguments in `internal/ytdlp/live.go`. Each selected track
+   must use generated DASH, or native static DASH for the same formats just after the end.
+   yt-dlp sees no ffmpeg installation. Only dlish joins the local MP4 tracks, with the fd
+   protocol and mov demuxer. It checks the Matroska result for timestamp gaps before filing.
 2. **yt-dlp never chooses a path.** It writes `media.%(ext)s` in a job folder. `filing` names the
    result and writes only through `os.Root`.
 3. **Staging is `<library>/.dlish/<job>-<video hash>/`,** so the final rename stays on one filesystem.

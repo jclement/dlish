@@ -29,8 +29,11 @@ var (
 
 // Kinds of job.
 const (
-	JobDownload  = "download"
-	JobSubtitles = "subtitles" // for a video that is filed already: see AskSubtitles
+	// RecordingSite reserves the existing one-per-site slot across all streams.
+	// It cannot be a web host. The actual host stays on the item.
+	RecordingSite = ":recording"
+	JobDownload   = "download"
+	JobSubtitles  = "subtitles" // for a video that is filed already: see AskSubtitles
 )
 
 // Priorities. Whatever a person pasted goes first, and nothing waits for an old channel to be fetched.
@@ -141,6 +144,12 @@ func (s *Store) EnqueueJob(ctx context.Context, request NewJob) (job Job, create
 		id, err := insertJob(ctx, tx, request, runAfter.UnixMilli(), now.UnixMilli())
 		if err != nil {
 			return err
+		}
+		if request.Site == RecordingSite && item.Media.LiveStatus == model.LiveUpcoming && item.Media.StartsAt.After(now) {
+			if err := execOne(ctx, tx, `UPDATE job SET state='waiting',run_after=?,error_class=?,error_text=? WHERE id=?`,
+				item.Media.StartsAt.UnixMilli(), model.ErrNotLiveYet, "Waiting for the stream to start.", id); err != nil {
+				return err
+			}
 		}
 		created = true
 		job, err = getJob(ctx, tx, id)
@@ -260,8 +269,9 @@ func (s *Store) CountWaiting(ctx context.Context) ([]Queued, error) {
 
 // Skip names jobs that must not start now.
 type Skip struct {
-	Sites     []string
-	Libraries []int64 // such as those whose disk is not there
+	RecordingsOnly bool
+	Sites          []string
+	Libraries      []int64 // such as those whose disk is not there
 	// Searches are sites where no search for subtitles that is one of many may start.
 	Searches []string
 }
@@ -283,7 +293,7 @@ func (s *Store) ClaimJob(ctx context.Context, lease time.Duration, ytdlpVersion 
 			return err
 		}
 		var id int64
-		args := []any{now.UnixMilli(), now.UnixMilli(), now.UnixMilli()}
+		args := []any{now.UnixMilli(), RecordingSite, skip.RecordingsOnly, now.UnixMilli(), now.UnixMilli()}
 		for _, site := range skip.Sites {
 			args = append(args, site)
 		}
@@ -295,7 +305,7 @@ func (s *Store) ClaimJob(ctx context.Context, lease time.Duration, ytdlpVersion 
 			args = append(args, library)
 		}
 		err := tx.QueryRowContext(ctx, `SELECT id FROM job
-			WHERE state IN ('queued', 'waiting') AND run_after <= ?
+			WHERE state IN ('queued', 'waiting') AND run_after <= ? AND (site = ?) = ?
 				AND site NOT IN (SELECT site FROM job WHERE state = 'running')
 				AND site NOT IN (SELECT site FROM site_pause WHERE until > ?)
 				AND NOT (kind = 'subtitles' AND site IN (SELECT site FROM subtitles_pause WHERE until > ?))
@@ -370,8 +380,8 @@ func (s *Store) SetJobVersion(ctx context.Context, job Job, ytdlpVersion string)
 // recoverJobs counts the lost run as an attempt, so a download that crashes dlish every time
 // stops being retried by whoever reads Attempt.
 func recoverJobs(ctx context.Context, tx *sql.Tx, now time.Time) (int, error) {
-	result, err := tx.ExecContext(ctx, `UPDATE job SET state = 'queued', attempt = attempt + 1, lease_token = NULL, lease_until = NULL,
-		updated_at = ? WHERE state = 'running' AND lease_until <= ?`, now.UnixMilli(), now.UnixMilli())
+	result, err := tx.ExecContext(ctx, `UPDATE job SET state = 'queued', attempt = attempt + (site <> ?), lease_token = NULL, lease_until = NULL,
+		updated_at = ? WHERE state = 'running' AND lease_until <= ?`, RecordingSite, now.UnixMilli(), now.UnixMilli())
 	if err != nil {
 		return 0, err
 	}

@@ -95,6 +95,10 @@ func (v *view) job(job store.Job, item store.Item) *Job {
 	shown := &Job{ID: job.ID, ItemID: job.ItemID, Kind: job.Kind, State: job.State, Attempt: job.Attempt,
 		Class: job.ErrorClass, Error: job.ErrorText, Detail: job.ErrorDetail,
 		Site: job.Site, Behind: job.Priority < store.PriorityPasted, Noted: job.IsNoted}
+	if job.Site == store.RecordingSite {
+		shown.Kind = "recording"
+		shown.Site = item.Media.Site
+	}
 	if job.State == model.JobQueued || job.State == model.JobWaiting {
 		if shown.Held = v.health[item.Route.LibraryID].Problem; shown.Held == "" && shown.Behind && v.held[item.ShowID] == job.Site {
 			shown.Held = job.Site + " shows the videos of this list only to people who are signed in."
@@ -112,7 +116,7 @@ func (v *view) job(job store.Job, item store.Item) *Job {
 	}
 	if progress, running := v.server.Queue.Progress(job.ID); running && job.State == model.JobRunning {
 		shown.Progress = &Progress{
-			Stage: progress.Stage, DownloadedBytes: progress.Downloaded, TotalBytes: progress.Total, Percent: progress.Percent,
+			ElapsedSeconds: int64(progress.Elapsed.Seconds()), Stage: progress.Stage, DownloadedBytes: progress.Downloaded, TotalBytes: progress.Total, Percent: progress.Percent,
 			BytesPerSecond: progress.BytesPerSecond, ETASeconds: int64(progress.ETA.Seconds()),
 		}
 	}
@@ -140,6 +144,10 @@ func showMedia(media model.Media, thumbnail string) Media {
 		Extractor: media.Extractor, VideoID: media.ID, URL: media.URL, Site: media.Site, Title: media.Title,
 		Description: media.Description, Channel: media.Channel, ChannelID: media.ChannelID,
 		DurationSeconds: int64(media.Duration.Seconds()), Kind: media.Kind, LiveStatus: media.LiveStatus, SizeBytes: media.SizeBytes,
+	}
+	shown.Partial = media.Partial
+	if !media.StartsAt.IsZero() {
+		shown.StartsAt = &media.StartsAt
 	}
 	if !media.PublishedAt.IsZero() {
 		shown.PublishedAt = &media.PublishedAt
@@ -372,7 +380,11 @@ func (s *Server) postItem(_ http.ResponseWriter, r *http.Request) (any, error) {
 		return nil, err
 	}
 	route := store.Route{LibraryID: decision.LibraryID, RuleID: decision.RuleID, Reason: decision.Text}
-	item, err := s.Queue.Add(r.Context(), *found.probe.Media, route, wanted.ProfileID, wanted.Again)
+	add := s.Queue.Add
+	if wanted.Record {
+		add = s.Queue.Record
+	}
+	item, err := add(r.Context(), *found.probe.Media, route, wanted.ProfileID, wanted.Again)
 	if err != nil {
 		return nil, err
 	}
@@ -400,6 +412,10 @@ func (s *Server) postSignInRetry(_ http.ResponseWriter, r *http.Request) (any, e
 	// Any name will do, also one without a dot: it is only compared.
 	site := strings.ToLower(strings.TrimSpace(r.PathValue("site")))
 	return nil, s.Queue.RetrySignIn(context.WithoutCancel(r.Context()), site, false)
+}
+
+func (s *Server) postStop(_ http.ResponseWriter, r *http.Request) (any, error) {
+	return s.changeJob(r, s.Queue.StopAndKeep)
 }
 
 func (s *Server) postCancel(_ http.ResponseWriter, r *http.Request) (any, error) {

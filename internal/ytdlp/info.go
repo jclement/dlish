@@ -168,7 +168,7 @@ func (i info) media(asked *url.URL) model.Media {
 			media.PublishedAt = start
 		}
 	}
-	if status == model.LiveUpcoming {
+	if status == model.LiveUpcoming || status == model.LiveNow {
 		media.StartsAt = i.timeOf("release_timestamp")
 	}
 	return media

@@ -25,10 +25,12 @@ const progressEvery = time.Second
 
 // run is one job at work.
 type run struct {
-	job    store.Job
-	ctx    context.Context // ends early on pause, shutdown, cancel or a lost lease; the cause says which
-	cancel context.CancelCauseFunc
-	meter  meter
+	capture     context.Context
+	stopCapture context.CancelFunc
+	job         store.Job
+	ctx         context.Context // ends early on pause, shutdown, cancel or a lost lease; the cause says which
+	cancel      context.CancelCauseFunc
+	meter       meter
 
 	item    store.Item
 	version string // yt-dlp used; empty if none ran
@@ -101,7 +103,11 @@ func (q *Queue) process(r *run) (err error) {
 		return q.subtitles(r, library, begun != nil)
 	}
 	if begun == nil {
-		if err := q.download(r, library); err != nil {
+		download := q.download
+		if r.capture != nil {
+			download = q.recordStream
+		}
+		if err := download(r, library); err != nil {
 			return err
 		}
 		q.crashAt("downloaded")
@@ -158,7 +164,7 @@ func (q *Queue) download(r *run, library model.Library) error {
 // already failed on this video. See trial, which is about downloads only.
 func (q *Queue) runnerFor(r *run) (ytdlp.Runner, func()) {
 	bin, release := q.Versions.Use()
-	if r.job.Kind == store.JobDownload && q.trial.wantsSecondOpinion(bin.Version, r.item.ID) {
+	if r.capture == nil && r.job.Kind == store.JobDownload && q.trial.wantsSecondOpinion(bin.Version, r.item.ID) {
 		if previous, releasePrevious, ok := q.Versions.UsePrevious(); ok {
 			release()
 			bin, release, r.secondOpinion = previous, releasePrevious, true
@@ -215,6 +221,9 @@ func (q *Queue) file(r *run, library model.Library) error {
 	result, err := filing.Apply(ctx, r.job.ID, request, journal)
 	var already *filing.AlreadyFiledError
 	if errors.As(err, &already) {
+		if r.capture != nil {
+			return filing.ErrCollision
+		}
 		// The library has this very video, perhaps from before the database was lost. Keep that one.
 		if err := q.complete(ctx, r, library, already.Files); err != nil {
 			return err
@@ -391,7 +400,7 @@ func (q *Queue) succeeded(ctx context.Context, r *run) {
 	if r.item.ShowID != 0 || q.hasOld(ctx, r.item.ID) {
 		q.Tidy() // it may have taken the place of an older one, or of a deleted copy of itself
 	}
-	if r.version == "" {
+	if r.version == "" || r.capture != nil {
 		return // filing only
 	}
 	if bad, reason := q.trial.succeeded(ctx, r.version, r.job.Site, r.item.ID, r.secondOpinion); bad != "" {
@@ -414,7 +423,7 @@ func (q *Queue) fail(ctx context.Context, r *run, failure failed) {
 		}
 	}
 	verdict := q.schedule.decide(failure, r.job, r.item, time.Now())
-	if failure.class == model.ErrExtractor && r.job.Kind == store.JobDownload {
+	if failure.class == model.ErrExtractor && r.capture == nil && r.job.Kind == store.JobDownload {
 		_, release, hasPrevious := q.Versions.UsePrevious()
 		if hasPrevious {
 			release()

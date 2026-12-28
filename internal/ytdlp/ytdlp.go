@@ -205,11 +205,12 @@ func reportProgress(line string, onProgress func(model.Progress)) {
 
 // invocation is what differs between runs.
 type invocation struct {
-	args    []string
-	dir     string // working folder; empty for a scratch one
-	cookies string
-	stdout  io.Writer
-	said    *string // receives the cleaned stderr of a successful run
+	recording bool
+	args      []string
+	dir       string // working folder; empty for a scratch one
+	cookies   string
+	stdout    io.Writer
+	said      *string // receives the cleaned stderr of a successful run
 }
 
 // run executes yt-dlp in its own process group and turns a failure into an *Error.
@@ -244,7 +245,13 @@ func (r Runner) run(ctx context.Context, call invocation) error {
 
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
-		if syscall.Kill(-cmd.Process.Pid, syscall.SIGINT) != nil {
+		signal := syscall.SIGINT
+		// FragmentFD may wait indefinitely on SIGINT, or treat it as success
+		// and remove the checkpoints needed to resume both tracks.
+		if call.recording {
+			signal = syscall.SIGKILL
+		}
+		if syscall.Kill(-cmd.Process.Pid, signal) != nil {
 			return os.ErrProcessDone // it ended by itself in the meantime
 		}
 		return nil

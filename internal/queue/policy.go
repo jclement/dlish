@@ -153,13 +153,13 @@ func (s schedule) decide(failure failed, job store.Job, item store.Item, now tim
 		}
 	case model.ErrNotLiveYet:
 		wait(s.notLive)
-		if item.Media.StartsAt.After(result.RunAfter) {
+		if item.Media.StartsAt.After(result.RunAfter) || job.Site == store.RecordingSite && item.Media.StartsAt.After(now) {
 			result.RunAfter = item.Media.StartsAt
 		}
 		result.KeepAttempts = true
 	case model.ErrDiskFull:
 		wait(s.notMounted)
-		result.KeepAttempts, result.holdForDisk = true, true
+		result.KeepAttempts, result.holdForDisk = true, job.Site != store.RecordingSite
 	case model.ErrNetwork:
 		if job.Attempt < len(s.network) {
 			wait(s.network[job.Attempt])

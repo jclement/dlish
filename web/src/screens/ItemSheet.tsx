@@ -73,6 +73,7 @@ function Facts({ item }: { item: Item }) {
       />
       <div>
         <h2 className="text-[26px] leading-[1.1]">{media.title}</h2>
+        {media.partial && <p className="problem">Part of the stream is missing.</p>}
         <p className="mt-2 flex flex-wrap gap-x-3.5 text-mute">
           {media.channel && <b className="text-ink">{media.channel}</b>}
           {media.published_at && <span>{published(media.published_at)}</span>}
@@ -143,7 +144,8 @@ function Fact({ name, children }: { name: string; children: ReactNode }) {
 function JobState({ item, isPaused }: { item: Item; isPaused: boolean }) {
   const cancel = useJobChange(item);
   const { job } = item;
-  if (job?.error_class) {
+  const recording = job?.kind === "recording" && job.state === "running";
+  if (job?.error_class && !recording) {
     const { label, text } = explainItem(item);
     return (
       <div className="grid gap-3">
@@ -167,14 +169,19 @@ function JobState({ item, isPaused }: { item: Item; isPaused: boolean }) {
         <button
           type="button"
           className="btn"
-          disabled={cancel.isPending}
-          onClick={() => cancel.mutate("cancel")}
+          disabled={
+            cancel.isPending ||
+            (recording && (job.progress?.stage !== "recording" || !job.progress.downloaded_bytes))
+          }
+          onClick={() => cancel.mutate(recording ? "stop" : "cancel")}
         >
-          {job?.state === "running"
-            ? isGettingSubtitles(item)
-              ? "Stop"
-              : "Stop the download"
-            : "Take it out of the queue"}
+          {recording
+            ? "Stop and keep"
+            : job?.state === "running"
+              ? isGettingSubtitles(item)
+                ? "Stop"
+                : "Stop the download"
+              : "Take it out of the queue"}
         </button>
       </div>
     </div>

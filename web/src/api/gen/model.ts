@@ -65,7 +65,7 @@ export interface Media {
   PublishedAt: string; // UTC; zero when the site gives no date
   Kind: Kind;
   LiveStatus: LiveStatus;
-  StartsAt: string; // scheduled start of an upcoming stream; zero otherwise
+  StartsAt: string; // announced or actual stream start
   Thumbnail: string;
   SizeBytes: number /* int64 */; // estimate; zero when unknown
   IsShort: boolean; // one of YouTube's Shorts
@@ -73,6 +73,7 @@ export interface Media {
    * IsMembersOnly is set for a video only paying members may watch, whether or not dlish may.
    */
   IsMembersOnly: boolean;
+  Partial: boolean; // a gap was found in the recording
   /**
    * AudioExt is the file type an audio-only download would have, such as "opus". Empty when unknown.
    */

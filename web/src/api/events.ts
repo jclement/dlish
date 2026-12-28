@@ -99,7 +99,7 @@ export function describeChange(before: Item | undefined, after: Item): string | 
   const [from, to] = [before && placeOf(before), placeOf(after)];
   if (from === to) return undefined;
   if (to === "downloading")
-    return `${after.job?.kind === "subtitles" ? "Getting subtitles for" : "Downloading"} ${after.media.title}`;
+    return `${after.job?.kind === "recording" ? "Recording" : after.job?.kind === "subtitles" ? "Getting subtitles for" : "Downloading"} ${after.media.title}`;
   if (to === "arrived" && before?.state === "have") return undefined; // only its subtitles did
   if (to === "arrived") return `${after.media.title} has arrived`;
   if (to === "needs_you") return `${after.media.title} needs you`;

@@ -287,8 +287,15 @@ func TestLinksThatCannotBeAdded(t *testing.T) {
 	}
 	live := w.fake.Video("example.test", "live", map[string]any{"live_status": "is_live"})
 	b.want(http.StatusOK, "POST", "/lookup", LookupRequest{URL: live}, &found)
-	if failed := b.want(http.StatusBadRequest, "POST", "/items", AddRequest{LookupID: found.ID}, nil); !strings.Contains(failed.Message, "later version") {
+	if failed := b.want(http.StatusBadRequest, "POST", "/items", AddRequest{LookupID: found.ID}, nil); !strings.Contains(failed.Message, "Choose Record") {
 		t.Errorf("adding a live stream: %+v", failed)
+	}
+	upcoming := w.fake.Video("example.test", "premiere", map[string]any{"live_status": "is_upcoming", "release_timestamp": time.Now().Add(time.Hour).Unix()})
+	b.want(http.StatusOK, "POST", "/lookup", LookupRequest{URL: upcoming}, &found)
+	var scheduled Item
+	b.want(http.StatusOK, "POST", "/items", AddRequest{LookupID: found.ID, Record: true}, &scheduled)
+	if scheduled.Job == nil || scheduled.Job.Kind != "recording" || scheduled.Media.StartsAt == nil || !strings.Contains(found.Destination.Root, "shows") {
+		t.Fatalf("scheduled: %+v, %+v", scheduled, found.Destination)
 	}
 }
 

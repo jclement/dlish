@@ -1,0 +1,247 @@
+package ytdlp
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jclement/dlish/internal/model"
+)
+
+const (
+	generated = "http_dash_segments_generator"
+	static    = "http_dash_segments"
+)
+
+var formatID = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+
+// Tracks pins the two format IDs across restarts. A different choice would
+// start new files and strand the recording we already have.
+type Tracks struct{ Video, Audio string }
+
+func unsupportedLive() error {
+	return &Error{Class: model.ErrUnsupported, Message: "dlish can't record this stream. It can get the video after it ends."}
+}
+
+// Live asks for the formats available from the beginning. The ordinary
+// probe can see a completely different set, including only live HLS.
+func (r Runner) Live(ctx context.Context, req Request, want model.Media, saved Tracks) (model.Media, Tracks, error) {
+	link, err := ParseURL(req.URL)
+	if err != nil {
+		return want, saved, err
+	}
+	r.FFmpeg = "/dev/null/ffmpeg"
+	out := limitedBuffer{limit: maxInfoBytes}
+	args := append(r.commonArgs(), "--live-from-start", "--dump-single-json", "--ignore-no-formats-error", "--playlist-items", "1", "--", link.String())
+	if err = r.run(ctx, invocation{args: args, cookies: req.Cookies, stdout: &out}); err != nil {
+		return want, saved, err
+	}
+	data, err := parseInfo(out.data.Bytes())
+	if err != nil {
+		return want, saved, err
+	}
+	media := data.media(link)
+	if media.ID != want.ID || media.Extractor != want.Extractor || data.isList() {
+		return want, saved, unsupportedLive()
+	}
+	if media.LiveStatus == model.LiveUpcoming {
+		return media, saved, nil
+	}
+	protocol := generated
+	if media.LiveStatus != model.LiveNow {
+		if saved.Video == "" || media.LiveStatus != model.LivePost {
+			return media, saved, unsupportedLive()
+		}
+		protocol = static
+	}
+	var pair Tracks
+	// yt-dlp sorts worst to best. Only fragmented MP4 tracks are joinable here.
+	for _, f := range data.objects("formats") {
+		id := f.text("format_id")
+		if f.text("protocol") != protocol || !formatID.MatchString(id) {
+			continue
+		}
+		if _, err := ParseURL(f.text("url")); err != nil {
+			continue
+		}
+		if f.text("acodec") == "none" && f.text("ext") == "mp4" && (saved.Video == id || saved.Video == "" && (req.Profile.MaxHeight == 0 || int(f.number("height")) <= req.Profile.MaxHeight)) {
+			pair.Video = id
+		}
+		if f.text("vcodec") == "none" && (f.text("ext") == "m4a" || f.text("ext") == "mp4") && (saved.Audio == "" || saved.Audio == id) {
+			pair.Audio = id
+		}
+	}
+	if pair.Video == "" || pair.Audio == "" || pair.Audio == pair.Video {
+		return media, saved, unsupportedLive()
+	}
+	return media, pair, nil
+}
+
+// Capture repeats all filters at download time. downloader/__init__.py
+// dispatches two generated tracks together to DashSegmentsFD. After the
+// stream ends, static DASH runs natively one track at a time. In either
+// case yt-dlp has no ffmpeg available, even for its own post-processing.
+func (r Runner) Capture(ctx context.Context, req Request, media model.Media, tracks Tracks) error {
+	link, err := ParseURL(req.URL)
+	if err != nil {
+		return err
+	}
+	if !tracks.Valid() || !formatID.MatchString(media.ID) {
+		return unsupportedLive()
+	}
+	protocol, join, output := generated, "+", "media.mp4"
+	if media.LiveStatus == model.LivePost {
+		protocol, join, output = static, ",", "media.f%(format_id)s.mp4"
+	}
+	filter := "[protocol=" + protocol + "][url~='^https?://']"
+	// Equality treats numeric IDs as numbers, although format_id is a string.
+	formats := "bv[format_id~='^" + tracks.Video + "$']" + filter + join + "ba[format_id~='^" + tracks.Audio + "$']" + filter
+	r.FFmpeg = "/dev/null/ffmpeg"
+	args := append(r.commonArgs(), "--live-from-start", "--downloader", "native", "--no-check-formats", "--fixup", "never", "--skip-unavailable-fragments",
+		"--playlist-items", "1", "--match-filters", "id ~= '^"+media.ID+"$'", "--format", formats, "--merge-output-format", "mp4", "--output", output, "--", link.String())
+	return r.run(ctx, invocation{args: args, cookies: req.Cookies, dir: req.Dir, stdout: io.Discard, recording: true})
+}
+
+// Valid checks a saved pair before using either ID as part of a path.
+func (t Tracks) Valid() bool {
+	return formatID.MatchString(t.Video) && formatID.MatchString(t.Audio) && t.Video != t.Audio
+}
+
+func (t Tracks) names() []string {
+	return []string{"media.f" + t.Video + ".mp4", "media.f" + t.Audio + ".mp4"}
+}
+
+// Size counts each track once, including the moment yt-dlp renames a part.
+func (t Tracks) Size(dir string) (int64, error) {
+	var total int64
+	for _, name := range t.names() {
+		for _, suffix := range []string{"", ".part"} {
+			file, err := os.Lstat(filepath.Join(dir, name+suffix))
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return 0, err
+			}
+			if !file.Mode().IsRegular() {
+				return 0, errors.New("unexpected file in the recording folder")
+			}
+			total += file.Size()
+			break
+		}
+	}
+	return total, nil
+}
+
+// Resumable guards against FragmentFD resetting its count to zero and
+// appending the beginning again after a torn or missing checkpoint.
+func (t Tracks) Resumable(dir string) bool {
+	for _, name := range t.names() {
+		// A completed track has already lost its checkpoint. Never start
+		// a fresh download on top of it after a crash during finalization.
+		if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		part, err := os.Stat(filepath.Join(dir, name+".part"))
+		if errors.Is(err, os.ErrNotExist) || err == nil && part.Size() == 0 {
+			continue
+		}
+		data, readErr := os.ReadFile(filepath.Join(dir, name+".ytdl"))
+		var state struct {
+			Downloader struct {
+				Current struct{ Index int } `json:"current_fragment"`
+			}
+		}
+		if err != nil || readErr != nil || json.Unmarshal(data, &state) != nil || state.Downloader.Current.Index <= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// Join reads only the two local descriptors. A cut through the last
+// fragment may still leave hours of complete packets before it.
+func (r Runner) Join(ctx context.Context, dir string, t Tracks) (time.Duration, bool, error) {
+	args := []string{"-nostdin", "-v", "error"}
+	var files []*os.File
+	for i, name := range t.names() {
+		file, err := os.Open(filepath.Join(dir, name))
+		if errors.Is(err, os.ErrNotExist) {
+			file, err = os.Open(filepath.Join(dir, name+".part"))
+		}
+		if err != nil {
+			return 0, false, err
+		}
+		defer func() { _ = file.Close() }()
+		files = append(files, file)
+		args = append(args, "-protocol_whitelist", "fd", "-format_whitelist", "mov", "-fflags", "+discardcorrupt", "-fd", strconv.Itoa(3+i), "-i", "fd:")
+	}
+	bin := cmp.Or(r.FFmpeg, "ffmpeg")
+	out, err := os.CreateTemp(dir, "join-")
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { _ = os.Remove(out.Name()) }()
+	cmd := exec.CommandContext(ctx, bin, append(args, "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-f", "matroska", "fd:")...)
+	cmd.Stdout = out
+	cmd.Dir, cmd.ExtraFiles = dir, files
+	err = cmd.Run()
+	closeErr := out.Close()
+	if err != nil {
+		return 0, false, fmt.Errorf("joining picture and sound: %w", err)
+	}
+	if closeErr != nil {
+		return 0, false, closeErr
+	}
+	if err = os.Rename(out.Name(), filepath.Join(dir, "media.mkv")); err != nil {
+		return 0, false, err
+	}
+	return inspectRecording(ctx, dir)
+}
+
+// Read decode times in order, independently for picture and sound. B-frames
+// can make presentation times go backwards.
+func inspectRecording(ctx context.Context, dir string) (time.Duration, bool, error) {
+	file, err := os.Open(filepath.Join(dir, "media.mkv"))
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { _ = file.Close() }()
+	cmd := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-protocol_whitelist", "fd", "-format_whitelist", "matroska", "-fd", "3", "-i", "fd:", "-show_entries", "packet=stream_index,dts_time", "-of", "csv=p=0")
+	cmd.ExtraFiles = []*os.File{file}
+	var last [2]float64
+	var seen [2]bool
+	gap := false
+	cmd.Stdout = &lineWriter{handle: func(line string) {
+		index, stamp, _ := strings.Cut(line, ",")
+		i, err := strconv.Atoi(index)
+		if err != nil || i < 0 || i > 1 {
+			return
+		}
+		seconds, err := strconv.ParseFloat(stamp, 64)
+		if err != nil {
+			return
+		}
+		if seen[i] && seconds-last[i] > .5 {
+			gap = true
+		}
+		last[i], seen[i] = seconds, true
+	}}
+	if err := cmd.Run(); err != nil {
+		return 0, false, err
+	}
+	if !seen[0] || !seen[1] {
+		return 0, false, errors.New("the recording is missing picture or sound")
+	}
+	return time.Duration(max(last[0], last[1]) * float64(time.Second)), gap || max(last[0], last[1])-min(last[0], last[1]) > .5, nil
+}
