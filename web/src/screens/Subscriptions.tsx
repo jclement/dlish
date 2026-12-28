@@ -243,7 +243,7 @@ function Settings({ subscription }: { subscription: Subscription }) {
 }
 
 function Actions({ subscription }: { subscription: Subscription }) {
-  const { id, title, paused, checking } = subscription;
+  const { id, title, paused, checking, watch } = subscription;
   const client = useQueryClient();
   const navigate = useNavigate();
   const save = useSave(subscription);
@@ -265,6 +265,11 @@ function Actions({ subscription }: { subscription: Subscription }) {
   });
   return (
     <div className="mt-4 flex flex-wrap gap-2">
+      {watch && (
+        <Link to="/watch/show" search={{ library: watch.library_id, key: watch.key }} className="btn">
+          Watch the show
+        </Link>
+      )}
       {!paused && (
         <button
           type="button"

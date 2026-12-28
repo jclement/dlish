@@ -1,6 +1,7 @@
 # HTTP API
 
-Types are in [`internal/api/types.go`](../internal/api/types.go). Everything is under `/api/v1`.
+Types are in [`internal/api/types.go`](../internal/api/types.go), those for watching in
+[`types_watch.go`](../internal/api/types_watch.go). Everything is under `/api/v1`.
 Success is `{"data": …}`; failure is `{"error": Error}` with codes `VALIDATION_ERROR`,
 `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `CONFLICT`, `RATE_LIMITED`, `LOOKUP_FAILED` or `INTERNAL_ERROR`.
 
@@ -24,7 +25,7 @@ same-origin and carry `Content-Type: application/json`, also when they have no b
 | `GET /lookup/{id}/entries?page=` | → `[ListingEntry]` with `meta`: `Meta` | A long listing, 100 at a time |
 | `POST /shows` | `AddShowRequest` → `AddedShow` | Downloads videos of a listing, and may subscribe to it |
 | `GET /subscriptions` | → `[Subscription]` | By title, each with its 2 latest videos |
-| `GET`, `PUT /subscriptions/{id}` | `SubscriptionChange` → `Subscription` | With its 20 latest videos |
+| `GET`, `PUT /subscriptions/{id}` | `SubscriptionChange` → `Subscription` | With its 20 latest videos. `watch` is what `GET /shows` needs to show its episodes |
 | `DELETE /subscriptions/{id}` | | Unsubscribes. Videos and downloads stay |
 | `POST /subscriptions/{id}/check` | → `Subscription` | `CONFLICT` while it is paused, its site wants calm or its library has a problem |
 | `GET /home` | → `Home` | Of a long queue only the start; `queued_count` counts all. `holds` says what keeps downloads from starting: a library whose disk is away, or a site that wants someone signed in |
@@ -34,7 +35,19 @@ same-origin and carry `Content-Type: application/json`, also when they have no b
 | `POST /jobs/{id}/retry`, `POST /jobs/{id}/cancel` | → `Item` | |
 | `POST /sites/{site}/retry` | | Tries again what stopped because the site wants someone signed in, and lets the shows go on that wait for it |
 | `POST /queue/pause`, `POST /queue/resume` | → `Status` | Running downloads stop and resume |
-| `GET /thumbnails/{id}` | image | Lookup or item; fetched through the egress proxy |
+| `GET /thumbnails/{id}?width=` | image | Lookup or item; fetched through the egress proxy. `width` may be 320, 640 or 1280 |
+| `GET /watch` | → `WatchFront` | What was begun, and what is new |
+| `GET /watch/cards?library=&unwatched=true&sort=&page=` | → `[WatchCard]` with `meta`: `Meta` | Shows and single videos on disk. `sort` is `newest`, `title` or `longest` |
+| `PUT /watch/watched` | `WatchedMark` | |
+| `GET /shows?library=&key=` | → `WatchShow` | |
+| `GET /shows/artwork?library=&key=&kind=&width=` | image | `kind` is `poster` or `fanart` |
+| `GET /items/{id}/playback` | → `Playback` | Reads the file. `CONFLICT` if its disk is away or it is damaged |
+| `PUT /items/{id}/progress` | `ProgressReport` → `ProgressSaved` | |
+| `GET /items/{id}/file` | the video | Takes `Range` |
+| `GET /items/{id}/remux/{piece}` | HLS playlist, header and pieces | The same streams as MP4 |
+| `GET /items/{id}/convert/{viewer}/{piece}` | the same, as H.264 and AAC | `CONFLICT` while another viewer has a conversion. `viewer` is a name the page makes up: 8 to 64 letters, digits or `-` |
+| `DELETE /items/{id}/convert/{viewer}` | | The viewer is done |
+| `GET /items/{id}/captions/{name}` | WebVTT | One of `Playback.captions` |
 | `GET`, `POST /libraries`; `PUT`, `DELETE /libraries/{id}` | `Library` | |
 | `POST /libraries/{id}/default` | → `[Library]` | |
 | `GET`, `POST /rules`; `PUT`, `DELETE /rules/{id}` | `Rule` | In order |

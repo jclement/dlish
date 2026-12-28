@@ -1,5 +1,5 @@
 #!/bin/sh
-# Generates web/src/api/gen from internal/api/types.go. With --check it writes to a temporary
+# Generates web/src/api/gen from internal/api/types.go and types_watch.go. With --check it writes to a temporary
 # folder instead and fails if the committed files differ, so lint never changes the tree.
 set -eu
 cd "$(dirname "$0")/../.."

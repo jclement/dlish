@@ -9,7 +9,7 @@ packages:
       time.Duration: number
   - path: github.com/jclement/dlish/internal/api
     output_path: web/src/api/gen/api.ts
-    include_files: [types.go]
+    include_files: [types.go, types_watch.go]
     enum_style: union
     frontmatter: |
       import type * as model from "./model";

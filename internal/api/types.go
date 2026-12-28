@@ -248,8 +248,16 @@ type Subscription struct {
 	LoginSite string `json:"login_site,omitempty"`
 	NewCount  int    `json:"new_count"` // arrived in the last day
 	SizeBytes int64  `json:"size_bytes"`
+	// Watch is where to watch it, once an episode is on disk in a library of shows.
+	Watch *ShowPlace `json:"watch,omitempty"`
 	// Latest are its videos with the latest news first: 2 in the list, more for one subscription.
 	Latest []Item `json:"latest"`
+}
+
+// ShowPlace is what GET /shows wants to know.
+type ShowPlace struct {
+	LibraryID int64  `json:"library_id"`
+	Key       string `json:"key"`
 }
 
 // SubscriptionChange is what can be changed about a subscription. Videos already filed stay put.

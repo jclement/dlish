@@ -4,6 +4,8 @@ import { defineConfig, devices } from "@playwright/test";
 
 const baseURL = "http://127.0.0.1:8427";
 
+const PLAYING = "playing.spec.ts";
+
 export default defineConfig({
   testDir: "e2e",
   fullyParallel: true,
@@ -18,8 +20,12 @@ export default defineConfig({
   },
   projects: [
     { name: "desk", use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 900 } } },
+    // How video starts and goes on differs between browsers. The rest of the interface does not.
+    { name: "firefox", testMatch: PLAYING, use: { ...devices["Desktop Firefox"] } },
+    { name: "webkit", testMatch: PLAYING, use: { ...devices["Desktop Safari"] } },
     {
       name: "phone",
+      testIgnore: PLAYING,
       use: {
         ...devices["Desktop Chrome"],
         viewport: { width: 390, height: 844 },

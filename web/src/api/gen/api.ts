@@ -301,9 +301,20 @@ export interface Subscription {
   new_count: number /* int */; // arrived in the last day
   size_bytes: number /* int64 */;
   /**
+   * Watch is where to watch it, once an episode is on disk in a library of shows.
+   */
+  watch?: ShowPlace;
+  /**
    * Latest are its videos with the latest news first: 2 in the list, more for one subscription.
    */
   latest: Item[];
+}
+/**
+ * ShowPlace is what GET /shows wants to know.
+ */
+export interface ShowPlace {
+  library_id: number /* int64 */;
+  key: string;
 }
 /**
  * SubscriptionChange is what can be changed about a subscription. Videos already filed stay put.
@@ -479,4 +490,112 @@ export interface Settings {
 export interface Cookies {
   site: string;
   last_ok_at?: string;
+}
+
+//////////
+// source: types_watch.go
+/*
+The part of the contract that is about watching. See types.go.
+*/
+
+/**
+ * WatchCard is one picture to choose: a video, or a show when ShowKey is set and Episodes is above zero.
+ */
+export interface WatchCard {
+  item_id: number /* int64 */; // the video, or a show's newest episode
+  library_id: number /* int64 */;
+  show_key?: string; // with LibraryID, names the show it belongs to
+  title: string;
+  channel: string;
+  season?: number /* int */;
+  episode?: number /* int */;
+  duration_seconds: number /* int64 */; // zero when unknown
+  published_at?: string;
+  arrived_at: string;
+  position_seconds: number /* int64 */; // where to go on; zero when not begun
+  watched: boolean; // for a show, all of it
+  episodes?: number /* int */;
+  unwatched?: number /* int */; // of Episodes
+  thumbnail: string;
+}
+/**
+ * WatchFront is the top of the Watch page.
+ */
+export interface WatchFront {
+  started: WatchCard[]; // last watched first
+  newest: WatchCard[];
+}
+/**
+ * WatchShow is a show's page.
+ */
+export interface WatchShow {
+  library_id: number /* int64 */;
+  key: string;
+  title: string;
+  description: string;
+  fanart?: string;
+  poster?: string;
+  episodes: WatchCard[]; // in order
+  next_id: number /* int64 */; // what Play plays
+}
+/**
+ * Playback is everything the player needs. A failure to read the file is an error with a sentence.
+ */
+export interface Playback {
+  video: WatchCard;
+  show_title?: string;
+  description: string;
+  is_audio: boolean;
+  width?: number /* int */;
+  height?: number /* int */;
+  ways: Way[]; // best first
+  captions: Captions[];
+  chapters: Chapter[];
+  next?: WatchCard;
+}
+/**
+ * Way is one way to play a video. The browser takes the first whose Type it can play.
+ */
+export interface Way {
+  kind: string; // file, remux or convert
+  type: string; // a media type with its codecs
+  /**
+   * URL is the file, or a playlist of pieces. A conversion's holds {viewer}, for the page's own name,
+   * and {at}, for the second to start at.
+   */
+  url: string;
+}
+/**
+ * Captions is one subtitle file.
+ */
+export interface Captions {
+  language: string; // a tag such as "en" or "pt-BR"; "und" when unknown
+  url: string;
+}
+/**
+ * Chapter is a named part of a video.
+ */
+export interface Chapter {
+  start_seconds: number /* float64 */;
+  title: string;
+}
+/**
+ * ProgressReport says how far someone is.
+ */
+export interface ProgressReport {
+  position_seconds: number /* float64 */;
+  duration_seconds: number /* float64 */; // as the browser measured it
+}
+/**
+ * ProgressSaved is the answer.
+ */
+export interface ProgressSaved {
+  watched: boolean; // the video just reached its end
+}
+/**
+ * WatchedMark marks videos by hand.
+ */
+export interface WatchedMark {
+  item_ids: number /* int64 */[];
+  watched: boolean;
 }

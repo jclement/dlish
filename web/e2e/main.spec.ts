@@ -52,6 +52,26 @@ test("the sheet closes with Escape and gives the focus back", async ({ page }) =
   await expect(link).toBeFocused();
 });
 
+test("a video plays, seeks by keyboard, shows captions and goes on where it was", async ({ page }) => {
+  const at = () => page.evaluate(() => document.querySelector("video")?.currentTime ?? -1);
+  await page.goto("/watch?mock=normal");
+  await page.getByRole("link", { name: /Go on watching/ }).click();
+  await expect(page.getByRole("region", { name: "Player" })).toBeVisible();
+  await expect.poll(at).toBeGreaterThan(12); // where the mock says it was left
+  await page.keyboard.press("l");
+  await expect.poll(at).toBeGreaterThan(22);
+  await page.keyboard.press("c");
+  await expect
+    .poll(() => page.evaluate(() => document.querySelector("video")?.textTracks[0]?.activeCues?.length))
+    .toBe(1);
+  await page.keyboard.press("k");
+  expect(await page.evaluate(() => document.querySelector("video")?.paused)).toBe(true);
+  const left = await at();
+  await page.reload();
+  await expect(page.getByRole("region", { name: "Player" })).toBeVisible();
+  await expect.poll(at).toBeGreaterThan(Math.min(left, 12) - 1);
+});
+
 test("a phone shows one subscription at a time", async ({ page, isMobile }) => {
   await page.goto("/subscriptions?mock=normal");
   await page.getByRole("link", { name: /Kettle Physics/ }).click();
@@ -61,6 +81,36 @@ test("a phone shows one subscription at a time", async ({ page, isMobile }) => {
   if (!isMobile) return expect(back).toBeHidden();
   await back.click();
   await expect(page.getByRole("link", { name: /Gravel Almanac/ })).toBeVisible();
+});
+
+test("a subscription opens the page of its show", async ({ page }) => {
+  await page.goto("/subscriptions?mock=normal");
+  await page.getByRole("link", { name: /Otter & Bean/ }).click();
+  await page.getByRole("link", { name: "Watch the show" }).click();
+  await expect(page.getByRole("heading", { name: "Otter & Bean", level: 1 })).toBeVisible();
+  await expect(page.getByRole("link", { name: /^(Play|Go on with)/ })).toBeVisible();
+});
+
+test("every name in the navigation fits, also on a small phone", async ({ page, isMobile }) => {
+  for (const width of isMobile ? [320, 360, 390] : [768, 1280]) {
+    await page.setViewportSize({ width, height: 700 });
+    await page.goto("/subscriptions?mock=normal");
+    const links = page.getByRole("navigation", { name: "Main" }).getByRole("link");
+    await expect(links).toHaveText(["Home", "Watch", "Subscriptions", "Libraries", "Settings"]);
+    // The room between the words, and beside the first and the last.
+    const gaps = await links.evaluateAll((all) => {
+      const words = all.map((link) => {
+        const range = document.createRange();
+        range.selectNodeContents(link.lastChild as Node);
+        return range.getBoundingClientRect();
+      });
+      return [
+        ...words.map((word, i) => word.left - (words[i - 1]?.right ?? 0)),
+        window.innerWidth - (words.at(-1)?.right ?? 0),
+      ];
+    });
+    expect(Math.min(...gaps), `at ${width}: ${gaps.map(Math.round)}`).toBeGreaterThanOrEqual(4);
+  }
 });
 
 test("a channel is subscribed to with the keyboard alone", async ({ page }) => {
@@ -93,6 +143,10 @@ const SCREENS: Record<string, string> = {
   "not a video": add("https://intranet.example/q3?fail=unsupported"),
   cookies: "/cookies?mock=normal&site=youtube.com",
   videos: "/videos?mock=normal",
+  watch: "/watch?mock=normal",
+  "nothing to watch": "/watch?mock=empty",
+  show: "/watch/show?mock=normal&library=1&key=youtube:channel:UC-otterbean",
+  playing: "/watch/101?mock=normal",
   libraries: "/libraries?mock=normal",
   settings: "/settings?mock=normal",
   sheet: "/?mock=normal&item=102",

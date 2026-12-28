@@ -152,6 +152,10 @@ func (s *Server) showSubscriptions(ctx context.Context, shows []store.Show, late
 	if err != nil {
 		return nil, err
 	}
+	places, err := s.Store.ShowPlaces(ctx)
+	if err != nil {
+		return nil, err
+	}
 	v, err := s.newView(ctx)
 	if err != nil {
 		return nil, err
@@ -164,6 +168,9 @@ func (s *Server) showSubscriptions(ctx context.Context, shows []store.Show, late
 			LibraryID: show.LibraryID, ProfileID: show.ProfileID, Paused: show.Paused, Checking: s.Queue.IsChecking(show.ID),
 			EveryHours: int(queue.CheckEvery(show.Listing).Hours()), Problem: show.Problem, ItemCount: total.Items,
 			MembersCount: total.MembersOnly, LoginSite: show.LoginSite, WaitingCount: total.Waiting, NewCount: total.Recent, SizeBytes: total.Bytes,
+		}
+		if place, isFiled := places[show.ID]; isFiled {
+			shown[i].Watch = &ShowPlace{LibraryID: place.LibraryID, Key: place.SeriesKey}
 		}
 		if !show.CheckedAt.IsZero() {
 			shown[i].CheckedAt = &show.CheckedAt

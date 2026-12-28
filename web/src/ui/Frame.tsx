@@ -27,6 +27,12 @@ export function Logo() {
 const NAVIGATION = [
   { to: "/", name: "Home", icon: <path d="M3 10l7-6 7 6v7H3z" />, also: ["/add", "/videos", "/cookies"] },
   {
+    to: "/watch",
+    name: "Watch",
+    icon: <path d="M2 4h16v12H2zM8 7.500v5l4.500-2.500z" />,
+    also: [] as string[],
+  },
+  {
     to: "/subscriptions",
     name: "Subscriptions",
     icon: <path d="M3 5h14v8H3zM6 16h8M10 7v4M8 9h4" />,
@@ -128,13 +134,14 @@ export function Frame({ children }: { children: ReactNode }) {
             className="fixed inset-x-0 bottom-0 z-10 flex h-[calc(60px+env(safe-area-inset-bottom))] border-t border-line bg-bg pb-[env(safe-area-inset-bottom)] md:static md:h-full md:gap-1 md:border-0 md:pb-0"
           >
             {NAVIGATION.map(({ to, name, icon, also }) => {
-              const isHere = path === to || (also as readonly string[]).includes(path);
+              const isBelow = to !== "/" && path.startsWith(`${to}/`);
+              const isHere = path === to || isBelow || (also as readonly string[]).includes(path);
               return (
                 <Link
                   key={to}
                   to={to}
                   aria-current={isHere ? "page" : undefined}
-                  className={`flex flex-1 flex-col items-center justify-center gap-0.5 border-t-3 text-[13px] font-semibold no-underline hover:text-ink md:flex-none md:border-y-3 md:border-t-transparent md:px-3 md:text-[15px] ${isHere ? "border-ink text-ink" : "border-transparent text-mute"}`}
+                  className={`flex flex-auto flex-col items-center justify-center gap-0.5 border-t-3 text-[13px] font-semibold no-underline hover:text-ink md:flex-none md:border-y-3 md:border-t-transparent md:px-3 md:text-[15px] ${isHere ? "border-ink text-ink" : "border-transparent text-mute"}`}
                 >
                   <svg
                     className="size-5 md:hidden"

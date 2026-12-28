@@ -7,6 +7,7 @@ import type { Page } from "./client";
 import type { Event, Home, Item, Status } from "./gen/api";
 import { isRunningLow, noteItem, placeItem, placeOf } from "./home";
 import { keys } from "./queries";
+import { isBrowsing, watchKey } from "./watch";
 
 const FIRST_RETRY_MS = 1000;
 const LONGEST_RETRY_MS = 30_000;
@@ -19,7 +20,8 @@ export function applyEvent(client: QueryClient, event: Event) {
     // Anything may have changed while nobody was listening. A lookup is an answer to a question
     // the person asked, so it stays, and so does the session.
     client.invalidateQueries({
-      predicate: ({ queryKey }) => queryKey[0] !== "lookup" && queryKey[0] !== "session",
+      predicate: ({ queryKey }) =>
+        queryKey[0] !== "lookup" && queryKey[0] !== "session" && isBrowsing({ queryKey }),
     });
   }
   if (event.type === "status" && event.status) {
@@ -47,8 +49,10 @@ function applyItem(client: QueryClient, item: Item) {
       .find((known) => known.id === item.id);
     const change = describeChange(before, item);
     if (change) announce(change);
-    if (item.state === "have" && before?.state !== "have")
+    if (item.state === "have" && before?.state !== "have") {
       client.invalidateQueries({ queryKey: keys.libraries });
+      client.invalidateQueries({ queryKey: watchKey, predicate: isBrowsing });
+    }
     const placed = placeItem(home, item);
     client.setQueryData(keys.home, placed);
     if (isRunningLow(placed) || item.job?.held) client.invalidateQueries({ queryKey: keys.home });

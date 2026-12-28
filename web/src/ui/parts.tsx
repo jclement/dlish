@@ -36,15 +36,26 @@ interface ThumbProps {
   percent?: number;
   /** For something that did not arrive. */
   isGrey?: boolean;
+  /** How wide it is shown, for the browser to fetch a picture no larger than that. */
+  sizes?: string;
   className?: string;
 }
 
 /** A video's picture. Always beside its title, so it is hidden from screen readers. */
-export function Thumb({ src, seconds, percent, isGrey, className = "" }: ThumbProps) {
+export function Thumb({ src, seconds, percent, isGrey, sizes, className = "" }: ThumbProps) {
   const [failed, setFailed] = useState(false);
   const isFilling = percent !== undefined;
   const image = (name: string) => (
-    <img src={src} alt="" loading="lazy" className={name} onError={() => setFailed(true)} />
+    <img
+      src={src}
+      srcSet={sizes && [320, 640, 1280].map((width) => `${src}?width=${width} ${width}w`).join(", ")}
+      sizes={sizes}
+      alt=""
+      loading="lazy"
+      decoding="async"
+      className={name}
+      onError={() => setFailed(true)}
+    />
   );
   return (
     <span
@@ -75,6 +86,7 @@ const ICONS = {
   edit: "M3 17l1-4L14 3l3 3L7 16z",
   close: "M4 4l12 12M16 4L4 16",
   open: "M4 7l6 6 6-6",
+  tick: "M4 10.500l4 4 8-9",
 };
 
 export function Icon({ name, className = "" }: { name: keyof typeof ICONS; className?: string }) {

@@ -38,10 +38,11 @@ async function send(method: Method, path: string, body?: BodyInit, type?: string
   }
   const answer = await response.json().catch(() => null);
   if (response.ok) return answer;
-  // Something in between, such as a reverse proxy, may answer without the envelope.
+  // Something in between, such as a reverse proxy, may answer without the envelope. It does so with one of
+  // these while dlish itself is away.
   throw new ApiError(
     answer?.error ?? {
-      code: "INTERNAL_ERROR",
+      code: [502, 503, 504].includes(response.status) ? "NO_ANSWER" : "INTERNAL_ERROR",
       message: `dlish answered with an error (${response.status}). Try again in a moment.`,
     },
   );
@@ -68,4 +69,14 @@ export async function requestPage<T>(path: string): Promise<Page<T>> {
 /** Uploads a cookies file as it is. It is the only request that is not JSON. */
 export async function putText<T>(path: string, text: string): Promise<T> {
   return ((await send("PUT", path, text, "text/plain")) as { data: T } | null)?.data as T;
+}
+
+/** Tells the server something without caring for the answer. It arrives even if the page is closing. */
+export async function tell(method: Method, path: string, body?: unknown): Promise<void> {
+  await fetch(BASE + path, {
+    method,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    headers: { "Content-Type": "application/json" },
+    keepalive: true,
+  }).catch(() => {});
 }

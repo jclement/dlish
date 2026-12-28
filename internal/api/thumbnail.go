@@ -99,6 +99,11 @@ func readPicture(from io.Reader) ([]byte, error) {
 
 func (s *Server) getThumbnail(w http.ResponseWriter, r *http.Request) {
 	content, err := s.thumbnail(r.Context(), r.PathValue("id"))
+	writePicture(w, r, content, err)
+}
+
+// writePicture answers with a picture, made smaller if the request names a width.
+func writePicture(w http.ResponseWriter, r *http.Request, content []byte, err error) {
 	// What the bytes are decides, not what the site or a file name says.
 	kind := http.DetectContentType(content)
 	if err == nil && !slices.Contains(pictureTypes, kind) {
@@ -110,6 +115,9 @@ func (s *Server) getThumbnail(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, notFound("There is no picture for this."))
 		return
+	}
+	if smaller := shrink(content, r.URL.Query().Get("width")); smaller != nil {
+		content, kind = smaller, "image/jpeg"
 	}
 	header := w.Header()
 	header.Set("Content-Type", kind)
