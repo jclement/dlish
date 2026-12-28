@@ -103,6 +103,7 @@ func exportShows(ctx context.Context, from *store.Store, out *yaml, libraries, p
 		out.number("skip_longer_than_seconds", int64(show.Skip.LongerThan/time.Second))
 		out.number("keep_last", int64(show.Keep.Last))
 		out.number("keep_days", int64(show.Keep.Days))
+		out.flag("delete_unwatched", show.Keep.Unwatched)
 	}
 	out.line("tombstones: # deleted or skipped, and not fetched again")
 	for _, one := range tombstones {

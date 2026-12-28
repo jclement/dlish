@@ -15,6 +15,8 @@ that Jellyfin reads without a plugin.
 - **Libraries and rules.** "If the channel is X or Y, file it in Kids." First match wins, and dlish
   always shows which rule matched and why.
 - **An archive that outlives the app.** Video, metadata, artwork and subtitles as ordinary files.
+- **Watch it here.** Shows and videos with pictures, a player that goes on where you stopped, on any
+  device, with captions, chapters and the next episode. Every current browser can play every video.
 - **Jellyfin friendly.** Names, folders and NFO files it reads without a plugin.
 - **Keeps yt-dlp current,** with signature checks, a test run and rollback.
 - **Careful with what it downloads.** yt-dlp cannot reach your home network unless you allow it.
@@ -59,7 +61,7 @@ name with a television series may get that series' artwork.
 | Variable | Default | Meaning |
 |---|---|---|
 | `DLISH_ADDR` | `:8425` | Listen address |
-| `DLISH_CONFIG_DIR` | `/config` | Database, yt-dlp versions, cookies. Keep it on a local disk |
+| `DLISH_CONFIG_DIR` | `/config` | Database, yt-dlp versions, cookies, and up to 1 GB of temporary video. Keep it on a local disk |
 | `DLISH_MEDIA_DIR` | `/media` | Parent of the default libraries |
 
 Everything else is set in the interface.

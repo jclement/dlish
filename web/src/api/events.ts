@@ -7,6 +7,7 @@ import type { Page } from "./client";
 import type { Event, Home, Item, Status } from "./gen/api";
 import { isRunningLow, noteItem, placeItem, placeOf } from "./home";
 import { keys } from "./queries";
+import { isBrowsing, watchKey } from "./watch";
 
 const FIRST_RETRY_MS = 1000;
 const LONGEST_RETRY_MS = 30_000;
@@ -19,7 +20,8 @@ export function applyEvent(client: QueryClient, event: Event) {
     // Anything may have changed while nobody was listening. A lookup is an answer to a question
     // the person asked, so it stays, and so does the session.
     client.invalidateQueries({
-      predicate: ({ queryKey }) => queryKey[0] !== "lookup" && queryKey[0] !== "session",
+      predicate: ({ queryKey }) =>
+        queryKey[0] !== "lookup" && queryKey[0] !== "session" && isBrowsing({ queryKey }),
     });
   }
   if (event.type === "status" && event.status) {
@@ -47,12 +49,12 @@ function applyItem(client: QueryClient, item: Item) {
       .find((known) => known.id === item.id);
     const change = describeChange(before, item);
     if (change) announce(change);
-    if (item.state === "have" && before?.state !== "have")
-      client.invalidateQueries({ queryKey: keys.libraries });
+    if (item.state === "have" && before?.state !== "have") refreshShelves(client);
     const placed = placeItem(home, item);
     client.setQueryData(keys.home, placed);
     if (isRunningLow(placed) || item.job?.held) client.invalidateQueries({ queryKey: keys.home });
   }
+  if (item.state === "deleted") refreshShelves(client);
   // Their counts change when a video starts, arrives or fails, not with each percentage.
   if (item.job?.state !== "running") client.invalidateQueries({ queryKey: keys.subscriptions });
   client.setQueryData(keys.item(item.id), item);
@@ -60,6 +62,12 @@ function applyItem(client: QueryClient, item: Item) {
     { queryKey: keys.items },
     (page) => page && { ...page, data: page.data.map((known) => (known.id === item.id ? item : known)) },
   );
+}
+
+/** Asks again what is on disk: how full the libraries are, and what there is to watch. */
+function refreshShelves(client: QueryClient) {
+  client.invalidateQueries({ queryKey: keys.libraries });
+  client.invalidateQueries({ queryKey: watchKey, predicate: isBrowsing });
 }
 
 /** What to tell a screen reader: starts, finishes and failures, never each percentage. */

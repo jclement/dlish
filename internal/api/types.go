@@ -240,20 +240,21 @@ type AddedShow struct {
 
 // Subscription is a channel or playlist dlish checks for new videos.
 type Subscription struct {
-	ID        int64        `json:"id"`
-	Title     string       `json:"title"`
-	Source    model.Source `json:"source"`
-	Site      string       `json:"site"`
-	URL       string       `json:"url"`
-	LibraryID int64        `json:"library_id"` // for new videos; zero if that library is gone
-	ProfileID int64        `json:"profile_id"` // zero uses the library's
-	Paused    bool         `json:"paused"`
-	Skip      Skip         `json:"skip"`
-	KeepLast  int          `json:"keep_last"` // keeps this many of its newest videos; zero keeps all
-	KeepDays  int          `json:"keep_days"` // keeps videos for so long after they arrive; zero is for ever
-	Checking  bool         `json:"checking"`  // now
-	CheckedAt *time.Time   `json:"checked_at,omitempty"`
-	NextCheck *time.Time   `json:"next_check_at,omitempty"`
+	ID              int64        `json:"id"`
+	Title           string       `json:"title"`
+	Source          model.Source `json:"source"`
+	Site            string       `json:"site"`
+	URL             string       `json:"url"`
+	LibraryID       int64        `json:"library_id"` // for new videos; zero if that library is gone
+	ProfileID       int64        `json:"profile_id"` // zero uses the library's
+	Paused          bool         `json:"paused"`
+	Skip            Skip         `json:"skip"`
+	KeepLast        int          `json:"keep_last"`        // keeps this many of its newest videos; zero keeps all
+	KeepDays        int          `json:"keep_days"`        // keeps videos for so long after they arrive; zero is for ever
+	DeleteUnwatched bool         `json:"delete_unwatched"` // whether those limits also delete videos nobody has watched
+	Checking        bool         `json:"checking"`         // now
+	CheckedAt       *time.Time   `json:"checked_at,omitempty"`
+	NextCheck       *time.Time   `json:"next_check_at,omitempty"`
 	// EveryHours is how often it is checked.
 	EveryHours int `json:"every_hours"`
 	// Problem is a sentence when the last check failed.
@@ -266,26 +267,36 @@ type Subscription struct {
 	LoginSite string `json:"login_site,omitempty"`
 	NewCount  int    `json:"new_count"` // arrived in the last day
 	SizeBytes int64  `json:"size_bytes"`
+	// Watch is where to watch it, once an episode is on disk in a library of shows.
+	Watch *ShowPlace `json:"watch,omitempty"`
 	// Latest are its videos with the latest news first: 2 in the list, more for one subscription.
 	Latest []Item `json:"latest"`
+}
+
+// ShowPlace is what GET /shows wants to know.
+type ShowPlace struct {
+	LibraryID int64  `json:"library_id"`
+	Key       string `json:"key"`
 }
 
 // SubscriptionChange is what can be changed about a subscription. It replaces every setting. Videos
 // already filed stay put, but those beyond keep_last or keep_days are deleted; ask first what that
 // comes to, with KeepRequest.
 type SubscriptionChange struct {
-	LibraryID int64 `json:"library_id"`
-	ProfileID int64 `json:"profile_id"`
-	Paused    bool  `json:"paused"`
-	Skip      Skip  `json:"skip"`
-	KeepLast  int   `json:"keep_last"`
-	KeepDays  int   `json:"keep_days"`
+	LibraryID       int64 `json:"library_id"`
+	ProfileID       int64 `json:"profile_id"`
+	Paused          bool  `json:"paused"`
+	Skip            Skip  `json:"skip"`
+	KeepLast        int   `json:"keep_last"`
+	KeepDays        int   `json:"keep_days"`
+	DeleteUnwatched bool  `json:"delete_unwatched"` // whether those limits also delete videos nobody has watched
 }
 
 // KeepRequest asks what a subscription would delete if it kept only so much. It changes nothing.
 type KeepRequest struct {
-	KeepLast int `json:"keep_last"`
-	KeepDays int `json:"keep_days"`
+	KeepLast        int  `json:"keep_last"`
+	KeepDays        int  `json:"keep_days"`
+	DeleteUnwatched bool `json:"delete_unwatched"` // whether those limits also delete videos nobody has watched
 }
 
 // KeepPreview is the answer.

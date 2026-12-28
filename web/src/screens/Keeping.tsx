@@ -7,7 +7,7 @@ import type { KeepPreview, KeepRequest, Subscription, SubscriptionChange } from 
 import { bytes, count } from "../lib/format";
 import { describeKeeping, draftOf, skipOf } from "../lib/keeping";
 import { toast } from "../ui/messages";
-import { FormError } from "../ui/parts";
+import { FormError, Tick } from "../ui/parts";
 import { SkipFields } from "./SkipFields";
 
 interface KeepingProps {
@@ -40,9 +40,14 @@ function KeepingForm({ subscription, save, close }: KeepingProps & { close: () =
   const [skip, setSkip] = useState(() => draftOf(subscription.skip));
   const [last, setLast] = useState(subscription.keep_last ? String(subscription.keep_last) : "");
   const [days, setDays] = useState(subscription.keep_days ? String(subscription.keep_days) : "");
+  const [takesUnwatched, setTakesUnwatched] = useState(subscription.delete_unwatched);
   const [doomed, setDoomed] = useState<KeepPreview>();
   const form = useRef<HTMLFormElement>(null);
-  const limits: KeepRequest = { keep_last: whole(last), keep_days: whole(days) };
+  const limits: KeepRequest = {
+    keep_last: whole(last),
+    keep_days: whole(days),
+    delete_unwatched: takesUnwatched,
+  };
   useEffect(() => form.current?.querySelector("input")?.focus(), []);
 
   const submit = useMutation({
@@ -61,11 +66,13 @@ function KeepingForm({ subscription, save, close }: KeepingProps & { close: () =
       close();
     },
   });
-  // What was counted is about the old numbers once they change.
-  const limit = (set: (text: string) => void) => (text: string) => {
-    set(text);
-    setDoomed(undefined);
-  };
+  // What was counted is about the old limits once they change.
+  const limit =
+    <T,>(set: (value: T) => void) =>
+    (value: T) => {
+      set(value);
+      setDoomed(undefined);
+    };
   return (
     <form
       ref={form}
@@ -83,9 +90,15 @@ function KeepingForm({ subscription, save, close }: KeepingProps & { close: () =
           <Limit label="Only the newest" unit="videos" value={last} onChange={limit(setLast)} />
           <Limit label="Each for" unit="days" value={days} onChange={limit(setDays)} />
         </div>
+        <Tick
+          label="Also delete videos that nobody has watched"
+          checked={takesUnwatched}
+          onChange={limit(setTakesUnwatched)}
+        />
         <p className="mt-2 text-[13px] text-mute">
-          Leave a number empty to keep everything. Only videos this subscription downloaded are deleted, never
-          one that you or another subscription asked for.
+          Leave a number empty to keep everything. Without the tick, a video stays until it was watched in
+          dlish: watching it in Jellyfin does not count. Only videos this subscription downloaded are deleted,
+          never one that you or another subscription asked for.
         </p>
       </fieldset>
       <FormError error={submit.error} />

@@ -3,6 +3,7 @@ package api
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -54,6 +55,16 @@ func TestSubscribe(t *testing.T) {
 		t.Errorf("subscription: %+v", subscription)
 	}
 
+	// The pasted video is its channel's, so the playlist's show has one episode.
+	if subscription.Watch == nil {
+		t.Fatal("the subscription does not say where to watch it")
+	}
+	var show WatchShow
+	b.want(http.StatusOK, "GET", "/shows?"+url.Values{"library": {fmt.Sprint(subscription.Watch.LibraryID)}, "key": {subscription.Watch.Key}}.Encode(), nil, &show)
+	if show.Title != "Tea course" || len(show.Episodes) != 1 || show.NextID != show.Episodes[0].ItemID {
+		t.Errorf("the show to watch: %+v", show)
+	}
+
 	change := SubscriptionChange{LibraryID: subscription.LibraryID, Paused: true}
 	b.want(http.StatusOK, "PUT", path, change, &subscription)
 	b.want(http.StatusConflict, "POST", path+"/check", nil, nil)
@@ -92,7 +103,10 @@ func TestHolds(t *testing.T) {
 			b.want(http.StatusOK, "GET", "/home", nil, &home)
 		}
 	}
-	untilHome("the hold", func() bool { return len(home.Holds) == 1 && len(home.NeedsYou) == 3 })
+	// An answer made just as the hold begins may count it before its videos say so. The next one is right.
+	untilHome("the hold", func() bool {
+		return len(home.Holds) == 1 && len(home.NeedsYou) == 3 && len(home.Waiting) > 0 && home.Waiting[0].Job.Held != ""
+	})
 	if home.Holds[0] != (Hold{Count: 2, Site: "example.test"}) || len(home.NeedsYou) != 3 || home.Waiting[0].Job.Held == "" {
 		t.Errorf("home: %+v", home)
 	}

@@ -42,7 +42,7 @@ type Show struct {
 
 const showColumns = `id, extractor, source_id, source, url, site, title, channel, channel_id, thumbnail, library_id, profile_id,
 	subscribed, paused, since, next_check_at, checked_at, listed_at, problem, unlisted, login_site,
-	skip_json, keep_last, keep_days, poster, fanart, created_at`
+	skip_json, keep_last, keep_days, delete_unwatched, poster, fanart, created_at`
 
 func scanShow(row scanner) (Show, error) {
 	var show Show
@@ -51,7 +51,7 @@ func scanShow(row scanner) (Show, error) {
 	about := &show.Listing
 	err := row.Scan(&show.ID, &about.Extractor, &about.ID, &about.Source, &about.URL, &about.Site, &about.Title, &about.Channel,
 		&about.ChannelID, &about.Thumbnail, &library, &profile, &show.Subscribed, &show.Paused, &since, &next, &checked, &listed,
-		&show.Problem, &show.Unlisted, &show.LoginSite, &skip, &show.Keep.Last, &show.Keep.Days, &about.Poster, &about.Fanart, &created)
+		&show.Problem, &show.Unlisted, &show.LoginSite, &skip, &show.Keep.Last, &show.Keep.Days, &show.Keep.Unwatched, &about.Poster, &about.Fanart, &created)
 	if err != nil {
 		return show, translate(err)
 	}
@@ -171,6 +171,7 @@ func (s *Store) AddShow(ctx context.Context, request NewShow) (show Show, tally 
 				unlisted = excluded.unlisted, skip_json = excluded.skip_json, poster = excluded.poster, fanart = excluded.fanart,
 				keep_last = CASE WHEN show.subscribed = 1 THEN keep_last ELSE 0 END,
 				keep_days = CASE WHEN show.subscribed = 1 THEN keep_days ELSE 0 END,
+				delete_unwatched = CASE WHEN show.subscribed = 1 THEN delete_unwatched ELSE 0 END,
 				subscribed_at = CASE WHEN show.subscribed = 1 THEN subscribed_at ELSE excluded.subscribed_at END
 				WHERE excluded.subscribed = 1 OR show.subscribed = 0
 			RETURNING `+showColumns,
@@ -524,10 +525,10 @@ func (s *Store) SaveSubscription(ctx context.Context, show Show) error {
 	if err != nil {
 		return err
 	}
-	if err := execOne(ctx, s.db, `UPDATE show SET library_id = ?, profile_id = ?, skip_json = ?, keep_last = ?, keep_days = ?,
+	if err := execOne(ctx, s.db, `UPDATE show SET library_id = ?, profile_id = ?, skip_json = ?, keep_last = ?, keep_days = ?, delete_unwatched = ?,
 			next_check_at = CASE WHEN paused = 1 AND ? = 0 THEN ? ELSE next_check_at END, paused = ?
 			WHERE id = ? AND subscribed = 1`, nullID(show.LibraryID), nullID(show.ProfileID), skip, show.Keep.Last, show.Keep.Days,
-		show.Paused, s.now().UnixMilli(), show.Paused,
+		show.Keep.Unwatched, show.Paused, s.now().UnixMilli(), show.Paused,
 		show.ID); err != nil {
 		return fmt.Errorf("changing subscription %d: %w", show.ID, err)
 	}

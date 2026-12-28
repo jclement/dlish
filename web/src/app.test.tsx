@@ -1,6 +1,8 @@
 // The app as a person uses it, against the mock world: what can break between the pieces.
 import { act, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { request } from "./api/client";
+import type { WatchFront } from "./api/gen/api";
 import { FakeEventSource, openApp } from "./test-app";
 
 const DEPOT = "https://www.youtube.com/watch?v=MOCK-new";
@@ -418,6 +420,7 @@ describe("subscriptions", () => {
     const { user, requests } = openApp("/subscriptions");
     await user.click(await screen.findByRole("button", { name: "Change what it keeps" }));
     await user.type(screen.getByLabelText(/Only the newest/), "1");
+    await user.click(screen.getByRole("checkbox", { name: "Also delete videos that nobody has watched" }));
     await user.click(screen.getByRole("button", { name: "Save" }));
     const agree = await screen.findByRole("button", { name: /^Delete \d+ videos? and save$/ });
     expect(document.activeElement?.textContent).toBe("Go back");
@@ -426,7 +429,21 @@ describe("subscriptions", () => {
     expect(requests.some((request) => request.startsWith("PUT"))).toBe(false);
     await user.click(screen.getByRole("button", { name: "Save" }));
     await user.click(await screen.findByRole("button", { name: /and save$/ }));
-    expect(await screen.findByText(/^Keep only the newest video, but skip/)).toBeDefined();
+    expect(await screen.findByText(/^Keep only the newest video, watched or not, but skip/)).toBeDefined();
+  });
+
+  it("deletes only what was watched unless told otherwise", async () => {
+    const { user } = openApp("/subscriptions");
+    await user.click(await screen.findByRole("button", { name: "Change what it keeps" }));
+    await user.type(screen.getByLabelText(/Only the newest/), "1");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    // One of the two was watched, so it may go.
+    await screen.findByRole("button", { name: "Delete 1 video and save" });
+    await user.click(screen.getByRole("button", { name: "Go back" }));
+    const { newest } = await request<WatchFront>("GET", "/watch");
+    await request("PUT", "/watch/watched", { item_ids: newest.map((card) => card.item_id), watched: false });
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText(/^Keep only the newest video, and any not watched yet/)).toBeDefined();
   });
 
   it("says how to get the first one", async () => {

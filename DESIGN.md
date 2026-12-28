@@ -15,14 +15,16 @@ someone changing the code. Keep it true: a change that moves a boundary edits th
 | `internal/updater` | Install, verify, test, switch and roll back yt-dlp versions | `ytdlp`, `model` |
 | `internal/routing` | Pure rule evaluation, with a reason for every rule | `model` |
 | `internal/filing` | Templates, safe names, sidecars, and moving files into place | `model` |
+| `internal/playback` | Read stored videos, and repackage or convert them for a browser with ffmpeg | nothing of ours |
+| `internal/captions` | Turn subtitle files into plain text with times | nothing of ours |
 | `internal/store` | SQLite and migrations. All SQL lives here | `model` |
 | `internal/queue` | Schedule and run jobs, retries, per-site limits, crash recovery | all above |
-| `internal/api` | HTTP, sign-in, server-sent events, embedded web UI | `queue`, `store`, `routing`, `filing`, `picture`, `ytdlp` |
+| `internal/api` | HTTP, sign-in, server-sent events, embedded web UI | `queue`, `store`, `routing`, `filing`, `picture`, `ytdlp`, `playback`, `captions` |
 | `internal/app` | Read the environment, check what is needed, wire everything, start and stop | all above |
 | `internal/ytdlp/ytdlptest` | A shell script that stands in for yt-dlp, for tests only | nothing of ours |
 | `web` | React interface | the HTTP API |
 
-`ytdlp`, `egress`, `routing` and `filing` know nothing of the database or HTTP.
+`ytdlp`, `egress`, `routing`, `filing`, `playback` and `captions` know nothing of the database or HTTP.
 
 ## Rules that hold everywhere
 
@@ -138,14 +140,72 @@ nobody wanted, because that is how a check knows what is new.
   (`item.asked`: pasted, moved up, or part of a list downloaded once), what another show wants, what
   came before the present subscription, what has an open download, and what is on a disk that is away.
   Paused subscriptions delete nothing. Ages count only once the machine's date has been steady for an
-  hour. Files recorded before dlish noted who wrote them (`found = 2`) are left to a person.
+  hour. A video that nobody has watched here stays too, unless the subscription says it may go
+  (`show.delete_unwatched`), and so does one that someone watched or marked within a day: it counts as
+  watched at 90 % and may still be playing. Files recorded before dlish noted who wrote them (`found = 2`) are left to a person.
+- **Nothing is left to watch.** Everything on the Watch page is an item in state `have`, so a deleted video
+  is gone from it at once. Its `watch` row goes with it, and it starts afresh if it is fetched again.
 - **No download for the bin.** A video that has N newer ones already is dropped before it downloads. Its
   page is still read, because only that has the true date.
+
+## How a video plays
+
+`GET /items/{id}/playback` lists up to three ways to play a video, cheapest first. The page asks its
+own browser about each, starts with the first it accepts, and steps down by itself when one fails.
+
+1. **The file itself,** with `Range`.
+2. **The same streams repackaged** as fragmented MP4 in an HLS playlist (`remux.go`). Nothing is
+   kept: the key frame index of the Matroska file gives the pieces, and each request copies one. It goes
+   through a nameless file under `/config/cache`, so that a viewer on a slow line does not hold one of the
+   four places for ffmpeg.
+3. **H.264 and AAC, up to 1080p** (`convert.go`), in pieces of 4 seconds under `/config/cache`.
+
+- **The playlist is complete from the start,** so the browser can seek anywhere. A seek to a piece that
+  is far from the one being made starts ffmpeg again at that place.
+- **One conversion at a time,** at `nice` 10 and on at most half the cores. It stays at most 30 pieces
+  ahead of the viewer. A second viewer is told whose video they wait for.
+- **ffmpeg ends** when the page says it is done, when nobody asked for a piece for 30 seconds (a closed
+  laptop says nothing), and with the server. It is killed as a process group.
+- **The cache** holds at most 1 GiB, leaves 1 GiB of the disk free, and is emptied at start.
+- **Stored files are hostile.** ffmpeg gets the open file, never a path: `filing.OpenFiled` opens it
+  through `os.Root` and refuses anything but a regular file. The only protocol allowed is `fd` and
+  the formats are limited, so a file cannot make ffmpeg open another one or an address.
+- **A lost connection is not a video that cannot play.** The page asks until dlish answers, for up to a
+  minute and a half, and then connects the same way at the same place. Only a way that fails while dlish
+  answers is given up. The page keeps the place itself: an element forgets it with every new source, and
+  Firefox takes a lost connection for the end of the video.
+- **Specials (season 0) are played last,** and never start by themselves after a regular episode.
+- **Subtitles are text.** They are parsed and written again with everything escaped; the page shows
+  them as text and never as HTML.
+- **Playing never holds up filing.** Reading a video takes no lock. Saving how far one is waits at most
+  2 seconds for the database and is otherwise skipped, since the next report comes soon.
+
+### Why three ways, and what was tried
+
+Tried on 2026-12-27 with Playwright 1.66 on a Mac, without a window: a 1080p60 VP9 file, a 4K60 AV1 file
+and a 3-hour VP9 file, all Matroska with Opus. "Seek" is from asking until half a second had played.
+
+| | The file | Repackaged | H.264 |
+|---|---|---|---|
+| Chromium | plays; seek 0.7 to 0.9 s | plays; 0.6 to 1.4 s | plays; 1.4 to 2.2 s |
+| Firefox | plays; 0.8 to 1.1 s | plays; 0.6 to 1.6 s | plays; 1.1 to 3.2 s |
+| WebKit | says no to Matroska | plays; 0.9 to 1.1 s | plays; 1.6 to 2.3 s |
+
+The seeks went to the middle: 5:00 of 10:34, and 1:30:00 of 3 hours, which was no slower.
+
+**Playwright's WebKit is not Safari.** Still unproven: whether Safari on a Mac or iPhone decodes VP9, and
+AV1 on chips without a decoder for it, in place of saying so and stepping down; an iPhone's managed media
+source; full screen, picture in picture and the lock screen there.
+
+**Speed.** H.264 costs 0.55 seconds of processor time for each second of the VP9 file and 1.5 for the 4K AV1
+file, on an Apple laptop core. Half of a 10-core server is five cores, so a core there may be three times
+slower than that before the 4K file falls behind. It was not measured on such a server or a network share.
 
 ## What the API protects
 
 Every route but four needs a session, and a test walks the route table to prove it. Changes must come
-from the same origin and declare JSON. Pages may load only their own files. Thumbnails go through the
+from the same origin and declare JSON. Pages may load only their own files; media may also come from
+`blob:`, which is how a browser plays pieces that a script hands it. Thumbnails go through the
 egress proxy and are served only if their bytes are JPEG, PNG, WebP or GIF.
 
 The login limit counts by the connection's address, so behind a reverse proxy all visitors share one

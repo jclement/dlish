@@ -68,6 +68,13 @@ function Facts({ item }: { item: Item }) {
           {media.published_at && <span>{published(media.published_at)}</span>}
         </p>
       </div>
+      {item.state === "have" && !job && (
+        <div>
+          <Link to="/watch/$id" params={{ id: String(item.id) }} className="btn btn-go">
+            Watch
+          </Link>
+        </div>
+      )}
       {job && <JobState item={item} isPaused={status?.paused ?? false} />}
       {isGone && <Gone item={item} />}
       {item.state === "have" && !job && <Delete item={item} />}

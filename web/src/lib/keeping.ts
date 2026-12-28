@@ -77,8 +77,9 @@ export function describeSkip(skip: Skip): string {
 export function describeKeeping({
   keep_last: last,
   keep_days: days,
+  delete_unwatched: takesUnwatched,
   skip,
-}: Pick<Subscription, "keep_last" | "keep_days" | "skip">): string {
+}: Pick<Subscription, "keep_last" | "keep_days" | "delete_unwatched" | "skip">): string {
   const newest = last === 1 ? "only the newest video" : `only the newest ${last.toLocaleString("en")} videos`;
   const kept = last
     ? `${newest}${days ? `, each for ${count(days, "day")}` : ""}`
@@ -86,5 +87,6 @@ export function describeKeeping({
       ? `each video for ${count(days, "day")}`
       : "everything";
   const skipped = describeSkip(skip);
-  return `Keep ${kept}${skipped ? `, but skip ${skipped}` : ""}.`;
+  const unwatched = !(last || days) ? "" : takesUnwatched ? ", watched or not" : ", and any not watched yet";
+  return `Keep ${kept}${unwatched}${skipped ? `, but skip ${skipped}` : ""}.`;
 }

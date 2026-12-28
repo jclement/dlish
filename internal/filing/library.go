@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"syscall"
 
 	"github.com/jclement/dlish/internal/model"
 )
@@ -148,6 +149,29 @@ func openLibrary(library model.Library) (*os.Root, error) {
 		return nil, errors.Join(fmt.Errorf("library %q: %w", library.Name, err), root.Close())
 	}
 	return root, nil
+}
+
+// OpenFiled opens a file in a library for reading. path is relative to the library, with "/". It returns
+// ErrNotMounted, or fs.ErrNotExist when the library is there and the file is not. Anything but an
+// ordinary file is refused, and a named pipe cannot hold the caller up.
+func OpenFiled(library model.Library, path string) (*os.File, error) {
+	root, err := openLibrary(library)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	file, err := root.OpenFile(filepath.FromSlash(path), os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, fmt.Errorf("opening a file of library %q: %w", library.Name, err)
+	}
+	info, err := file.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = errors.New("it is not an ordinary file")
+	}
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("opening a file of library %q: %w", library.Name, err), file.Close())
+	}
+	return file, nil
 }
 
 // ---- Staging ----

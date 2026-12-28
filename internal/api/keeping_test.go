@@ -68,16 +68,20 @@ func TestSkipKeepAndDelete(t *testing.T) {
 
 	var comes KeepPreview
 	b.want(http.StatusOK, "POST", path+"/keep-preview", KeepRequest{KeepLast: 1}, &comes)
+	if comes.Count != 0 {
+		t.Errorf("nobody has watched it, and still it goes: %+v", comes)
+	}
+	b.want(http.StatusOK, "POST", path+"/keep-preview", KeepRequest{KeepLast: 1, DeleteUnwatched: true}, &comes)
 	if comes.Count != 1 || comes.SizeBytes == 0 {
 		t.Errorf("preview: %+v", comes)
 	}
 	b.want(http.StatusBadRequest, "POST", path+"/keep-preview", KeepRequest{KeepDays: -1}, nil)
-	change := SubscriptionChange{LibraryID: subscription.LibraryID, KeepLast: 1, KeepDays: 30, Skip: Skip{Shorts: true, LongerThanSeconds: 3600}}
+	change := SubscriptionChange{LibraryID: subscription.LibraryID, KeepLast: 1, KeepDays: 30, DeleteUnwatched: true, Skip: Skip{Shorts: true, LongerThanSeconds: 3600}}
 	b.want(http.StatusOK, "PUT", path, change, &subscription)
-	if subscription.KeepLast != 1 || subscription.KeepDays != 30 || !subscription.Skip.Shorts || len(subscription.Skip.Words) != 0 {
+	if subscription.KeepLast != 1 || subscription.KeepDays != 30 || !subscription.DeleteUnwatched || !subscription.Skip.Shorts || len(subscription.Skip.Words) != 0 {
 		t.Errorf("changed: %+v", subscription)
 	}
-	export := untilExport(w, "keep_last: 1", "keep_days: 30", "skip_shorts: true", "skip_longer_than_seconds: 3600", `id: "two"`, `state: "deleted"`)
+	export := untilExport(w, "keep_last: 1", "keep_days: 30", "delete_unwatched: true", "skip_shorts: true", "skip_longer_than_seconds: 3600", `id: "two"`, `state: "deleted"`)
 	if strings.Contains(export, `id: "one"`) {
 		t.Errorf("export:\n%s", export)
 	}

@@ -215,6 +215,9 @@ func (q *Queue) expire(ctx context.Context, useDays bool) error {
 		}
 		if len(gone) > 0 {
 			slog.Info("a subscription keeps only its newest videos", "show", show.ID, "deleted", len(gone))
+			for _, id := range gone {
+				q.Changes.Item(id)
+			}
 			q.Changes.Shows()
 			q.Changes.Setup()
 		}

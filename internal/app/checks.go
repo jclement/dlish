@@ -12,7 +12,7 @@ import (
 )
 
 // tools are the programs dlish runs.
-type tools struct{ ffmpeg, ytdlp string }
+type tools struct{ ffmpeg, ffprobe, ytdlp string }
 
 // javaScriptRuntimes are those yt-dlp can use, which YouTube needs.
 var javaScriptRuntimes = []string{"deno", "node", "bun", "qjs"}
@@ -23,7 +23,7 @@ func findTools() (tools, error) {
 	if found.ffmpeg, err = exec.LookPath("ffmpeg"); err != nil {
 		return found, errors.New("ffmpeg was not found on PATH. Install ffmpeg, or use the dlish container image, which has it")
 	}
-	if _, err := exec.LookPath("ffprobe"); err != nil {
+	if found.ffprobe, err = exec.LookPath("ffprobe"); err != nil {
 		return found, errors.New("ffprobe was not found on PATH. It normally comes with ffmpeg: install the full ffmpeg package")
 	}
 	if found.ytdlp, err = exec.LookPath("yt-dlp"); err != nil {

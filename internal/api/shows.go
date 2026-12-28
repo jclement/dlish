@@ -140,11 +140,11 @@ func showSkip(skip model.Skip) Skip {
 		ShorterThanSeconds: int64(skip.ShorterThan.Seconds()), LongerThanSeconds: int64(skip.LongerThan.Seconds())}
 }
 
-func readKeep(last, days int) (store.Keep, error) {
+func readKeep(last, days int, unwatched bool) (store.Keep, error) {
 	if last < 0 || last > mostKept || days < 0 || days > mostKeptDays {
 		return store.Keep{}, invalid("Keep at least 1 video or 1 day, or keep everything.")
 	}
-	return store.Keep{Last: last, Days: days}, nil
+	return store.Keep{Last: last, Days: days, Unwatched: unwatched}, nil
 }
 
 // ---- Adding ----
@@ -203,6 +203,10 @@ func (s *Server) showSubscriptions(ctx context.Context, shows []store.Show, late
 	if err != nil {
 		return nil, err
 	}
+	places, err := s.Store.ShowPlaces(ctx)
+	if err != nil {
+		return nil, err
+	}
 	v, err := s.newView(ctx)
 	if err != nil {
 		return nil, err
@@ -213,9 +217,12 @@ func (s *Server) showSubscriptions(ctx context.Context, shows []store.Show, late
 		shown[i] = Subscription{
 			ID: show.ID, Title: show.Listing.Title, Source: show.Listing.Source, Site: show.Listing.Site, URL: show.Listing.URL,
 			LibraryID: show.LibraryID, ProfileID: show.ProfileID, Paused: show.Paused,
-			Skip: showSkip(show.Skip), KeepLast: show.Keep.Last, KeepDays: show.Keep.Days, Checking: s.Queue.IsChecking(show.ID),
+			Skip: showSkip(show.Skip), KeepLast: show.Keep.Last, KeepDays: show.Keep.Days, DeleteUnwatched: show.Keep.Unwatched, Checking: s.Queue.IsChecking(show.ID),
 			EveryHours: int(queue.CheckEvery(show.Listing).Hours()), Problem: show.Problem, ItemCount: total.Items,
 			MembersCount: total.MembersOnly, LoginSite: show.LoginSite, WaitingCount: total.Waiting, NewCount: total.Recent, SizeBytes: total.Bytes,
+		}
+		if place, isFiled := places[show.ID]; isFiled {
+			shown[i].Watch = &ShowPlace{LibraryID: place.LibraryID, Key: place.SeriesKey}
 		}
 		if !show.CheckedAt.IsZero() {
 			shown[i].CheckedAt = &show.CheckedAt
@@ -279,7 +286,7 @@ func (s *Server) putSubscription(_ http.ResponseWriter, r *http.Request) (any, e
 		if show.Skip, err = readSkip(&wanted.Skip); err != nil {
 			return err
 		}
-		if show.Keep, err = readKeep(wanted.KeepLast, wanted.KeepDays); err != nil {
+		if show.Keep, err = readKeep(wanted.KeepLast, wanted.KeepDays, wanted.DeleteUnwatched); err != nil {
 			return err
 		}
 		show.LibraryID, show.ProfileID, show.Paused = wanted.LibraryID, wanted.ProfileID, wanted.Paused
@@ -300,7 +307,7 @@ func (s *Server) postKeepPreview(_ http.ResponseWriter, r *http.Request) (any, e
 	if err != nil {
 		return nil, err
 	}
-	if show.Keep, err = readKeep(wanted.KeepLast, wanted.KeepDays); err != nil {
+	if show.Keep, err = readKeep(wanted.KeepLast, wanted.KeepDays, wanted.DeleteUnwatched); err != nil {
 		return nil, err
 	}
 	excess, err := s.Store.CountExcess(r.Context(), show)

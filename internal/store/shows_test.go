@@ -86,8 +86,8 @@ func TestMigrationKeepsStep1(t *testing.T) {
 	}
 }
 
-// step2 is a subscription with one video, on top of step1.
-const step2 = `
+// step3 is a subscription with one video that someone began to watch, on top of step1.
+const step3 = `
 	INSERT INTO show (id, extractor, source_id, source, url, site, title, channel, channel_id, thumbnail,
 		library_id, subscribed, paused, checked_at, listed_at, problem, created_at)
 		VALUES (1, 'youtubetab', 'UCfilms', 'channel', 'https://www.youtube.com/channel/UCfilms', 'youtube.com', 'Films',
@@ -98,13 +98,14 @@ const step2 = `
 	INSERT INTO show_entry (show_id, entry_key, item_id) VALUES (1, 'youtube four', 4), (1, 'youtube old', NULL);
 	INSERT INTO file VALUES (2, 4, 1, 'Films/four.mkv', 'media', 10, 1);
 	INSERT INTO job VALUES (2, 4, 'download', 'done', -1, 'youtube.com', 0, 0, NULL, NULL, NULL, '', '', '', '', 1, 1);
-	PRAGMA user_version = 2;`
+	INSERT INTO watch (item_id, position_ms, updated_at) VALUES (4, 60000, 8);
+	PRAGMA user_version = 3;`
 
-func TestMigrationKeepsStep2(t *testing.T) {
+func TestMigrationKeepsStep3(t *testing.T) {
 	ctx, path := t.Context(), filepath.Join(t.TempDir(), "dlish.db")
 	db, err := sql.Open("sqlite", path)
 	must(t, err)
-	for _, name := range []string{"0001_init.sql", "0002_shows.sql"} {
+	for _, name := range []string{"0001_init.sql", "0002_shows.sql", "0003_watching.sql"} {
 		schema, err := migrationFiles.ReadFile("migrations/" + name)
 		must(t, err)
 		script := string(schema)
@@ -114,7 +115,7 @@ func TestMigrationKeepsStep2(t *testing.T) {
 		_, err = db.Exec(script)
 		must(t, err)
 	}
-	_, err = db.Exec(step2)
+	_, err = db.Exec(step3)
 	must(t, err)
 	must(t, db.Close())
 
@@ -134,8 +135,11 @@ func TestMigrationKeepsStep2(t *testing.T) {
 	if shows, err := s.ShowsWanting(ctx, 4); err != nil || len(shows) != 1 {
 		t.Errorf("wanted by %+v, %v", shows, err)
 	}
+	if started, err := s.ListStarted(ctx, 9); err != nil || !slices.Equal(ids(started), []int64{4}) || started[0].Position != time.Minute {
+		t.Errorf("began to watch %+v, %v", started, err)
+	}
 	// Nobody noted whether dlish wrote an old file. A person may delete it, but nothing does so by itself.
-	show.Keep = Keep{Days: 1}
+	show.Keep = Keep{Days: 1, Unwatched: true}
 	must(t, s.SaveSubscription(ctx, show))
 	if gone, err := s.Expire(ctx, 1, nil, true); err != nil || len(gone) != 0 {
 		t.Errorf("deleted %v, %v", gone, err)

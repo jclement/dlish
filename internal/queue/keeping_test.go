@@ -141,7 +141,7 @@ func TestKeepsTheLast(t *testing.T) {
 		links = append(links, w.filmsVideo(name, now.AddDate(0, 0, -1-i)))
 	}
 	show, _ := w.addShow(w.films(links...), Pick{What: PickAll}, true)
-	w.keep(show, store.Keep{Last: 2}, model.Skip{})
+	w.keep(show, store.Keep{Last: 2, Unwatched: true}, model.Skip{})
 	w.start()
 	w.untilHave(show, "a", "b")
 	w.until("the older ones to be left out", func() bool { return !w.isKnown(show, "c") && !w.isKnown(show, "d") })
@@ -182,7 +182,7 @@ func TestKeepingWaitsForTheDisk(t *testing.T) {
 	content, err := os.ReadFile(marker)
 	w.must(err)
 	w.must(os.Remove(marker))
-	w.keep(show, store.Keep{Last: 1}, model.Skip{})
+	w.keep(show, store.Keep{Last: 1, Unwatched: true}, model.Skip{})
 	w.queue.tidy(t.Context(), true)
 	if !slices.Equal(w.tree(), tree) || len(w.ids(show, model.ItemHave)) != 2 {
 		t.Errorf("have %v, on disk %q", w.ids(show, model.ItemHave), w.tree())

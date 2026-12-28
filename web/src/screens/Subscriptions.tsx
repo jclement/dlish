@@ -200,6 +200,7 @@ function useSave(subscription: Subscription) {
         skip: subscription.skip,
         keep_last: subscription.keep_last,
         keep_days: subscription.keep_days,
+        delete_unwatched: subscription.delete_unwatched,
         ...part,
       }),
     onSuccess: (saved) => client.setQueryData(keys.subscription(saved.id), saved),
@@ -250,7 +251,7 @@ function Settings({ subscription }: { subscription: Subscription }) {
 }
 
 function Actions({ subscription }: { subscription: Subscription }) {
-  const { id, title, paused, checking } = subscription;
+  const { id, title, paused, checking, watch } = subscription;
   const client = useQueryClient();
   const navigate = useNavigate();
   const save = useSave(subscription);
@@ -272,6 +273,11 @@ function Actions({ subscription }: { subscription: Subscription }) {
   });
   return (
     <div className="mt-4 flex flex-wrap gap-2">
+      {watch && (
+        <Link to="/watch/show" search={{ library: watch.library_id, key: watch.key }} className="btn">
+          Watch the show
+        </Link>
+      )}
       {!paused && (
         <button
           type="button"

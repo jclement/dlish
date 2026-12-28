@@ -5,6 +5,8 @@ ALTER TABLE show ADD COLUMN skip_json TEXT NOT NULL DEFAULT '{}';
 -- How many of its videos it keeps, and for how many days. 0 is no limit.
 ALTER TABLE show ADD COLUMN keep_last INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE show ADD COLUMN keep_days INTEGER NOT NULL DEFAULT 0;
+-- 1 if those limits also delete videos that nobody has watched.
+ALTER TABLE show ADD COLUMN delete_unwatched INTEGER NOT NULL DEFAULT 0;
 -- When the present subscription began. Its limits never touch videos from before it.
 ALTER TABLE show ADD COLUMN subscribed_at INTEGER;
 UPDATE show SET subscribed_at = created_at WHERE subscribed = 1;

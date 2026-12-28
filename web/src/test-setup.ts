@@ -9,6 +9,13 @@ afterEach(() => {
 
 window.scrollTo = () => {};
 
+// A track's cues never load here, so nothing but its mode can change.
+Object.defineProperty(HTMLTrackElement.prototype, "track", {
+  get() {
+    return Object.assign(new EventTarget(), { mode: "disabled", activeCues: null });
+  },
+});
+
 if (!HTMLDialogElement.prototype.showModal) {
   HTMLDialogElement.prototype.showModal = function () {
     this.open = true;

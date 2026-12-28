@@ -17,7 +17,13 @@ import (
 type Keep struct {
 	Last int // its newest videos, by the day they were published
 	Days int // since a video arrived
+	// Unwatched lets the limits delete videos that nobody has watched here. Without it those stay.
+	Unwatched bool
 }
+
+// justWatched is how long after someone last watched or marked a video no limit deletes it. It counts as
+// watched before its end, and may be playing still.
+const justWatched = 24 * time.Hour
 
 // IsZero reports whether everything is kept.
 func (k Keep) IsZero() bool { return k.Last <= 0 && k.Days <= 0 }
@@ -29,8 +35,9 @@ type Excess struct {
 }
 
 // spare selects the videos of a show beyond its limits that nothing else wants: they came from this
-// subscription, nobody asked for them, no other show does, and dlish itself wrote the file. Those on a
-// disk that is away wait until it is back.
+// subscription, nobody asked for them, no other show does, and dlish itself wrote the file. Those that
+// nobody has watched stay too, unless the limits say otherwise. Those on a disk that is away wait until
+// it is back.
 func spare(show Show, now time.Time, away []int64) (query string, args []any) {
 	query = `WITH mine AS (SELECT id, arrived_at,
 			ROW_NUMBER() OVER (ORDER BY COALESCE(published_at, created_at) DESC, id DESC) AS place
@@ -39,11 +46,14 @@ func spare(show Show, now time.Time, away []int64) (query string, args []any) {
 	FROM mine JOIN item ON item.id = mine.id JOIN show ON show.id = item.show_id
 	WHERE show.id = ? AND item.asked = 0 AND item.created_at >= show.subscribed_at
 		AND (? > 0 AND mine.place > ? OR ? > 0 AND mine.arrived_at < ?)
+		AND (? OR EXISTS (SELECT 1 FROM watch WHERE item_id = mine.id AND watched_at IS NOT NULL))
+		AND NOT EXISTS (SELECT 1 FROM watch WHERE item_id = mine.id AND updated_at > ?)
 		AND NOT EXISTS (SELECT 1 FROM show_entry WHERE item_id = mine.id AND show_id <> show.id AND wanted = 1)
 		AND NOT EXISTS (SELECT 1 FROM job WHERE item_id = mine.id AND state IN ('queued', 'running', 'waiting', 'needs_user'))
 		AND NOT EXISTS (SELECT 1 FROM file WHERE item_id = mine.id AND (found <> 0 AND kind = 'media' OR library_id IN (` +
 		placeholders(len(away)) + `)))`
-	args = []any{show.ID, show.ID, show.Keep.Last, show.Keep.Last, show.Keep.Days, now.AddDate(0, 0, -show.Keep.Days).UnixMilli()}
+	args = []any{show.ID, show.ID, show.Keep.Last, show.Keep.Last, show.Keep.Days, now.AddDate(0, 0, -show.Keep.Days).UnixMilli(),
+		show.Keep.Unwatched, now.Add(-justWatched).UnixMilli()}
 	for _, id := range away {
 		args = append(args, id)
 	}
@@ -138,7 +148,11 @@ func (s *Store) DeleteItem(ctx context.Context, id int64) error {
 	return nil
 }
 
+// bury also forgets how far the video was watched, so that it starts afresh if someone asks for it again.
 func (s *Store) bury(ctx context.Context, tx *sql.Tx, id int64) error {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM watch WHERE item_id = ?", id); err != nil {
+		return err
+	}
 	return execOne(ctx, tx, "UPDATE item SET state = 'deleted', updated_at = ? WHERE id = ? AND state <> 'deleted'",
 		s.now().UnixMilli(), id)
 }
