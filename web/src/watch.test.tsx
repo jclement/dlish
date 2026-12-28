@@ -119,7 +119,9 @@ it("shows lines in two languages at one time", async () => {
   await userEvent.setup().type(await screen.findByRole("searchbox"), "kettle");
   expect((await screen.findAllByRole("link", { name: /ein Kessel/ })).length).toBeGreaterThan(0);
   expect(
-    screen.getByText(/subtitles of 2 videos are still to be read\. Chapters or subtitles of 1 video could not be read/),
+    screen.getByText(
+      /subtitles of 2 videos are still to be read\. Chapters or subtitles of 1 video could not be read/,
+    ),
   ).toBeDefined();
   expect(complain.mock.calls.filter(([text]) => String(text).includes("same key"))).toEqual([]);
 });

@@ -74,7 +74,9 @@ export function Results({ words }: { words: string }) {
             : `Nothing on disk has “${words}”.`}
         {!isOld && more && " Another word narrows it down."}
         {!isOld && unread > 0 && ` Chapters and subtitles of ${count(unread, "video")} are still to be read.`}
-        {!isOld && unreadable > 0 && ` Chapters or subtitles of ${count(unreadable, "video")} could not be read.`}
+        {!isOld &&
+          unreadable > 0 &&
+          ` Chapters or subtitles of ${count(unreadable, "video")} could not be read.`}
       </p>
       <div aria-busy={isOld} className={isOld ? "opacity-50" : ""}>
         {shows.length > 0 && (
