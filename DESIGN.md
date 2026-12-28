@@ -192,10 +192,12 @@ the preview and keeps the committed items. An archive-only identity is an ignore
 
 Imports always set `found = 1`. Shared show files are never adopted. A missing video keeps its
 item ID and gains no rights from its earlier paths. Only listings write subscription choices.
-An explicitly requested video with found media takes no place in a subscription limit.
+An explicitly requested video with found media takes no place in a subscription limit. Its date
+still helps decide whether the listing order can be trusted for undated videos.
 A nested or unsafe show folder never becomes the name for future downloads. Each preview
 and agreement reads the possible owners once. The transaction checks indexed names and sizes
-and looks for new filing jobs or moves before it records each video.
+and looks for new filing destinations or moves before recording each video. If ownership
+changes, the queue refreshes its view outside the transaction and retries that row once.
 
 ## How an existing video moves
 

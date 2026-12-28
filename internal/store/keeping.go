@@ -45,6 +45,7 @@ type held struct {
 	place     sql.NullInt64 // see placeEntries
 	// mayGo is set if nothing but the limits keeps it, and isOld if it has been here for too long.
 	mayGo, isOld bool
+	outsideLimit bool // still evidence of whether the listing agrees with the dates
 }
 
 // listHeld reads the videos of a show. One may go if nothing else wants it: it came from this
@@ -74,13 +75,13 @@ func listHeld(ctx context.Context, q querier, show Show, now time.Time, away []i
 				AND NOT EXISTS (SELECT 1 FROM file WHERE item_id = item.id AND kind <> 'old'
 					AND (found IN (1, 2) AND kind = 'media' OR modified_at IS NULL OR library_id IN (`+placeholders(len(away))+`))),
 			COALESCE(? > 0 AND item.arrived_at < ?
-				AND item.arrived_at >= MAX(show.subscribed_at, item.created_at, COALESCE(item.published_at, 0)), 0)
+				AND item.arrived_at >= MAX(show.subscribed_at, item.created_at, COALESCE(item.published_at, 0)), 0),
+            item.asked = 1 AND EXISTS (SELECT 1 FROM file WHERE item_id = item.id AND kind = 'media' AND found = 1)
 		FROM show JOIN item ON item.id IN (SELECT item_id FROM show_entry WHERE show_id = ? AND wanted = 1)
 		WHERE show.id = ? AND item.state = 'have'
-            AND NOT (item.asked = 1 AND EXISTS (SELECT 1 FROM file WHERE item_id = item.id AND kind = 'media' AND found = 1))
 		ORDER BY item.published_at DESC, place DESC, item.id`, args...)
 	return collect(rows, err, func(row scanner) (one held, err error) {
-		err = row.Scan(&one.ItemID, &one.Title, &one.Bytes, &one.published, &one.place, &one.mayGo, &one.isOld)
+		err = row.Scan(&one.ItemID, &one.Title, &one.Bytes, &one.published, &one.place, &one.mayGo, &one.isOld, &one.outsideLimit)
 		one.PublishedAt = fromMillis(one.published)
 		return one, err
 	})
@@ -116,10 +117,11 @@ func isInOrder(videos []held) bool {
 // something else keeps do not count for that.
 func beyond(videos []held, last int) (goes []bool, unclear int) {
 	isOrdered := isInOrder(videos)
+	counted := slices.DeleteFunc(slices.Clone(videos), func(v held) bool { return v.outsideLimit })
 	goes = make([]bool, len(videos))
 	var kept []int
 	for i, one := range videos {
-		goes[i] = one.mayGo && (one.isOld || last > 0 && countNewer(videos, one, isOrdered) >= last)
+		goes[i] = one.mayGo && (one.isOld || last > 0 && countNewer(counted, one, isOrdered) >= last)
 		if one.mayGo && !goes[i] {
 			kept = append(kept, i)
 		}
@@ -135,7 +137,7 @@ func beyond(videos []held, last int) (goes []bool, unclear int) {
 		}
 	}
 	for i, one := range videos {
-		if last > 0 && one.mayGo && !goes[i] && countOlder(videos, one, isOrdered) < len(videos)-last {
+		if last > 0 && one.mayGo && !goes[i] && countOlder(counted, one, isOrdered) < len(counted)-last {
 			unclear++
 		}
 	}

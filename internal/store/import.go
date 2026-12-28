@@ -228,35 +228,41 @@ func (s *Store) ImportOwners(ctx context.Context, root string, files []File) (*I
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	var jobs []int64
+	type destination struct {
+		Job        int64
+		Root, Path string
+	}
+	jobs := []destination{}
 	for rows.Next() {
 		var c ImportClaim
 		var job, seq int64
 		if err := rows.Scan(&c.Root, &c.Path, &c.Title, &c.Size, &c.ItemID, &job, &seq); err != nil {
 			return nil, err
 		}
-		if job != 0 && !slices.Contains(jobs, job) {
-			jobs = append(jobs, job)
+		if job != 0 {
+			jobs = append(jobs, destination{job, c.Root, c.Path})
 		}
 		o.lastMove = max(o.lastMove, seq)
 		if sizes[c.Size] || names[strings.ToLower(path.Join(c.Root, c.Path))] {
 			o.add(c)
 		}
 	}
-	o.jobs, _ = toJSON(orNone(jobs))
+	o.jobs, _ = toJSON(jobs)
 	return o, rows.Err()
 }
 
-// Plans keep their destinations for the life of the job or move. A new
-// publication needs another disk check. Probe the two size indexes and
-// the unique path keys for files recorded since that check.
+// A new destination needs another disk check, even for a known job.
+// Use the size and path indexes for files recorded since that check.
 func (in Import) checkOwners(ctx context.Context, q *sql.Tx) error {
 	o := in.Owners
 	if o == nil {
 		o = &ImportOwners{jobs: "[]"}
 	}
 	var pending bool
-	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM filing_journal WHERE job_id NOT IN (SELECT value FROM json_each(?)))
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT j.job_id,l.path,json_extract(m.value,'$.to') FROM filing_journal j
+ JOIN library l ON l.id=json_extract(CAST(j.entry AS TEXT),'$.library_id'),json_each(CAST(j.entry AS TEXT),'$.moves') m
+ EXCEPT SELECT json_extract(value,'$.Job'),json_extract(value,'$.Root'),json_extract(value,'$.Path') FROM json_each(?))
  OR EXISTS(SELECT 1 FROM refile WHERE seq>? AND outcome='')`, o.jobs, o.lastMove).Scan(&pending); err != nil {
 		return err
 	}

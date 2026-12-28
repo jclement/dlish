@@ -545,18 +545,38 @@ func (q *Queue) importOwners(ctx context.Context, rows []ImportRow) (*store.Impo
 func (q *Queue) Importer(ctx context.Context, rows []ImportRow) func(ImportRow) string {
 	owners, err := q.importOwners(ctx, rows)
 	return func(row ImportRow) string {
-		if err != nil {
-			return "Could not check file owners. Scan again."
+		for attempt := 0; ; attempt++ {
+			if err != nil {
+				return "Could not check file owners. Scan again."
+			}
+			in := row.Record
+			if problem := q.verifyImport(ctx, row, &in); problem != "" {
+				return problem
+			}
+			in.Owners = owners
+			problem := q.checkImport(ctx, &in, owners)
+			if problem == "" {
+				saveErr := q.Store.ImportOne(ctx, in)
+				if saveErr == nil {
+					return ""
+				}
+				problem = "The video or a file is already in use, or the records changed. Scan again."
+				if !errors.Is(saveErr, store.ErrInUse) {
+					return problem
+				}
+			}
+			if attempt != 0 || ctx.Err() != nil {
+				return problem
+			}
+			// A download may have started or changed names. Refresh outside
+			// the transaction and keep the new view for the remaining rows.
+			owners, err = q.importOwners(ctx, rows)
 		}
-		return q.recordImport(ctx, row, owners)
 	}
 }
 
-// recordImport checks exactly the names shown. All disk work precedes the
-// database transaction, so a slow share cannot hold a SQLite writer.
-func (q *Queue) recordImport(ctx context.Context, row ImportRow, owners *store.ImportOwners) string {
+func (q *Queue) verifyImport(ctx context.Context, row ImportRow, in *store.Import) string {
 	const changed = "A file changed or disappeared. Scan again."
-	in := row.Record
 	if row.Problem != "" || len(row.stamps) == 0 {
 		return "This entry cannot be imported."
 	}
@@ -585,13 +605,6 @@ func (q *Queue) recordImport(ctx context.Context, row ImportRow, owners *store.I
 		if i < len(in.Files) {
 			in.Files[i].ModifiedAt = info.ModTime()
 		}
-	}
-	in.Owners = owners
-	if problem := q.checkImport(ctx, &in, owners); problem != "" {
-		return problem
-	}
-	if err := q.Store.ImportOne(ctx, in); err != nil {
-		return "The video or a file is already in use, or the records changed. Scan again."
 	}
 	return ""
 }

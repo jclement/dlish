@@ -530,3 +530,45 @@ func TestImportBatchOwners(t *testing.T) {
 		t.Fatal(why)
 	}
 }
+
+func TestImportBesideFiling(t *testing.T) {
+	for _, replan := range []bool{false, true} {
+		w := newWorld(t)
+		ctx := t.Context()
+		for i := range 20 {
+			w.putImport(fmt.Sprintf("Trip [%02d].mp4", i), strings.Repeat("x", i+1))
+		}
+		rows := w.scanImport()
+		item := w.add(w.fake.Video("example.test", "other", nil))
+		job, err := w.store.ClaimJob(ctx, time.Minute, "", store.Skip{})
+		w.must(err)
+		save := func(name string) {
+			w.must(w.store.FilingJournal(job).Save(ctx, []byte(fmt.Sprintf(`{"library_id":%d,"moves":[{"to":%q}]}`, w.library.ID, name))))
+		}
+		if replan {
+			save("TRIP [11].mp4")
+		}
+		record := w.queue.Importer(ctx, rows)
+		for i, row := range rows {
+			if i == 1 && !replan {
+				save("Elsewhere.mp4")
+			}
+			if i == 10 {
+				save("TRIP [10].mp4")
+			}
+			why := record(row)
+			if i == 10 {
+				if why == "" || !strings.Contains(why, item.Media.Title) {
+					t.Errorf("replan %t, conflicting destination: %q", replan, why)
+				}
+			} else if why != "" {
+				t.Errorf("replan %t, unrelated row %d: %s", replan, i, why)
+			}
+		}
+		n, err := w.store.CountItems(ctx, store.ItemQuery{States: []model.ItemState{model.ItemHave}})
+		w.must(err)
+		if n != 19 {
+			t.Fatalf("replan %t, recorded %d of 19 unrelated videos", replan, n)
+		}
+	}
+}

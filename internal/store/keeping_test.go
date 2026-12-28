@@ -1,6 +1,7 @@
 package store
 
 import (
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -506,4 +507,74 @@ func TestDeletedIsNotWatched(t *testing.T) {
 	}
 	_, err = s.GetFiledShow(ctx, 1, series)
 	wantErr(t, err, ErrNotFound)
+}
+
+func TestImportContradiction(t *testing.T) {
+	s, _ := openTest(t)
+	show, ids := keeping(t, s, Keep{Last: 3, Unwatched: true})
+	change(t, s, "UPDATE item SET published_at=NULL WHERE id IN (?,?)", ids[1], ids[2])
+	change(t, s, "UPDATE item SET asked=1,published_at=? WHERE id=?", s.now().AddDate(0, 0, -50).UnixMilli(), ids[0])
+	change(t, s, "UPDATE file SET found=1 WHERE item_id=?", ids[0])
+	if gone := expire(t, s, show.ID, nil, true); len(gone) != 0 {
+		t.Fatal("deleted despite conflicting dates", gone)
+	}
+}
+
+// The released rule counted every video, including those protected for
+// other reasons. A video spared by the limit may in turn spare others.
+func releasedDeletions(videos []held, last int) map[int64]bool {
+	ordered := isInOrder(videos)
+	gone := map[int64]bool{}
+	var kept []held
+	for _, v := range videos {
+		if !v.mayGo {
+			continue
+		}
+		if v.isOld || last > 0 && countNewer(videos, v, ordered) >= last {
+			gone[v.ItemID] = true
+		} else {
+			kept = append(kept, v)
+		}
+	}
+	for len(kept) > 0 {
+		for _, v := range videos {
+			if gone[v.ItemID] && !v.isOld && !isNewer(kept[0], v, ordered) {
+				delete(gone, v.ItemID)
+				kept = append(kept, v)
+			}
+		}
+		kept = kept[1:]
+	}
+	return gone
+}
+
+func TestImportReleasedLimits(t *testing.T) {
+	s, _ := openTest(t)
+	show, ids := keeping(t, s, Keep{Unwatched: true})
+	r := rand.New(rand.NewPCG(19, 73))
+	for trial := range 200 {
+		show.Keep.Last = 1 + r.IntN(len(ids))
+		show.Keep.Days = r.IntN(7)
+		for _, id := range ids {
+			var date any
+			if r.IntN(3) != 0 {
+				date = s.now().AddDate(0, 0, -r.IntN(8)).UnixMilli()
+			}
+			change(t, s, "UPDATE item SET published_at=?,asked=0 WHERE id=?", date, id)
+			change(t, s, "UPDATE file SET found=? WHERE item_id=?", r.IntN(4) == 0, id)
+		}
+		// Found media alone already protects these rows. Clear asked above so
+		// the reference always sees the full listing, even with the faulty filter.
+		all, err := listHeld(t.Context(), s.db, show, s.now(), nil)
+		must(t, err)
+		before := releasedDeletions(all, show.Keep.Last)
+		change(t, s, "UPDATE item SET asked=1 WHERE id IN (SELECT item_id FROM file WHERE found=1)")
+		spare, _, err := s.ListSpare(t.Context(), show, nil)
+		must(t, err)
+		for _, v := range spare {
+			if !before[v.ItemID] {
+				t.Fatalf("case %d newly deletes %d", trial, v.ItemID)
+			}
+		}
+	}
 }
