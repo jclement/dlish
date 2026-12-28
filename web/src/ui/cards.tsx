@@ -6,7 +6,7 @@ import { clock, count } from "../lib/format";
 import { Thumb } from "./parts";
 
 /** A show stands for its episodes; anything else plays. */
-const isShow = (card: WatchCard) => Boolean(card.show_key && card.episodes);
+export const isShow = (card: WatchCard) => Boolean(card.show_key && card.episodes);
 
 /** Goes to a show's page, or plays a video. */
 export function CardLink({

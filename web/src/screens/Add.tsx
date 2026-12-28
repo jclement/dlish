@@ -1,7 +1,7 @@
 // Add: what a link is, where it would go and why, then one button. Nothing is stored until then.
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { ApiError, request } from "../api/client";
 import type { AddRequest, Item, Lookup, Media, Rule } from "../api/gen/api";
 import { keys, lookupOptions, useLibraries, useStatus } from "../api/queries";
@@ -257,14 +257,25 @@ function DownloadBar(props: ChoiceProps & { url: string }) {
   );
 }
 
-/** Puts a video that came with a whole channel or playlist in front of the rest. */
-function MoveUp({ lookup }: { lookup: Lookup }) {
+/** Asks for a video that dlish has or is about to have. */
+function AskAgain({
+  wanted,
+  label,
+  done,
+  children,
+}: {
+  wanted: AddRequest;
+  label: string;
+  /** What to say afterwards. */
+  done: (item: Item) => string;
+  children: ReactNode;
+}) {
   const client = useQueryClient();
   const navigate = useNavigate();
-  const move = useMutation({
-    mutationFn: () => request<Item>("POST", "/items", { lookup_id: lookup.id } satisfies AddRequest),
-    onSuccess: () => {
-      toast("Moved to the front of the queue.");
+  const ask = useMutation({
+    mutationFn: () => request<Item>("POST", "/items", wanted),
+    onSuccess: (item) => {
+      toast(done(item));
       navigate({ to: "/" });
     },
     onError: toastError,
@@ -275,8 +286,8 @@ function MoveUp({ lookup }: { lookup: Lookup }) {
   });
   return (
     <>
-      <p className="mb-4">It came with a whole channel or playlist, and waits behind newer links.</p>
-      <ActionBar label="Download it next" isDisabled={move.isPending} onPress={() => move.mutate()} />
+      <p className="mb-4">{children}</p>
+      <ActionBar label={label} isDisabled={ask.isPending} onPress={() => ask.mutate()} />
     </>
   );
 }
@@ -289,7 +300,29 @@ function AlreadyHere({ item, lookup }: { item: Item; lookup: Lookup }) {
         <p className="mt-2 mb-4 flex flex-wrap items-center gap-2">
           It will go to <Tape id={item.library_id} />
         </p>
-        <MoveUp lookup={lookup} />
+        <AskAgain
+          wanted={{ lookup_id: lookup.id }}
+          label="Download it next"
+          done={() => "Moved to the front of the queue."}
+        >
+          It came with a whole channel or playlist, and waits behind newer links.
+        </AskAgain>
+      </div>
+    );
+  }
+  if (item.is_doomed) {
+    return (
+      <div>
+        <h2 className="mb-2">You have this, but it is about to be deleted</h2>
+        <AskAgain
+          wanted={{ lookup_id: lookup.id, again: true }}
+          label="Keep it"
+          done={(now) =>
+            now.state === "have" ? "It stays." : "It was just deleted, so dlish downloads it again."
+          }
+        >
+          Someone chose it with others, and its turn has not come yet.
+        </AskAgain>
       </div>
     );
   }

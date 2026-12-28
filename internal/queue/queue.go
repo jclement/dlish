@@ -78,6 +78,7 @@ type Queue struct {
 	wake       chan struct{}
 	wakeChecks chan struct{}
 	wakeTidy   chan struct{}
+	wakeDelete chan struct{}
 	// shelves is held for reading while files go into a library, and for writing while some are deleted.
 	shelves sync.RWMutex
 	workers sync.WaitGroup
@@ -89,6 +90,10 @@ type Queue struct {
 	hold     *diskHold
 	stopping bool
 	checking int64 // the subscription being checked, or zero
+	// abandoned are cancelled jobs whose staging folders may still be there, and deleteProblem is why the deleting of
+	// many videos does not go on.
+	abandoned     []store.Job
+	deleteProblem string
 
 	readFeed    func(ctx context.Context, channelID string) ([]model.ListingEntry, error)
 	readPicture func(ctx context.Context, link string) ([]byte, error)
@@ -106,7 +111,8 @@ func New(ctx context.Context, cfg Config) (*Queue, error) {
 	}
 	q := &Queue{
 		Config: cfg, Changes: newChanges(), wake: make(chan struct{}, 1), wakeChecks: make(chan struct{}, 1), wakeTidy: make(chan struct{}, 1),
-		refusals: map[refuser]int{}, runs: map[int64]*run{}, siteFree: map[string]time.Time{},
+		wakeDelete: make(chan struct{}, 1),
+		refusals:   map[refuser]int{}, runs: map[int64]*run{}, siteFree: map[string]time.Time{},
 		crashAt: func(string) {}, schedule: defaultSchedule,
 	}
 	feeds, err := feed.New(cfg.Runner.ProxyURL)
@@ -151,6 +157,7 @@ func (q *Queue) Run(ctx context.Context) error {
 	q.workers.Go(func() { q.updateDaily(background) })
 	q.workers.Go(func() { q.checkShows(background) })
 	q.workers.Go(func() { q.keepTidy(background) })
+	q.workers.Go(func() { q.keepDeleting(background) })
 	for ctx.Err() == nil {
 		next := q.fill(ctx)
 		select {

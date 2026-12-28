@@ -1,4 +1,5 @@
-// Deleting videos: one that a person chose, and those a subscription no longer keeps.
+// Deleting videos: one that a person chose, and those a subscription no longer keeps. Many at once, and whole
+// shows, are in deleting.go.
 //
 // The database says first that a video is deleted, and its files go after. Whatever interrupts that, a
 // later round finishes it. Only files dlish wrote and nobody changed are ever removed: filing.Remove.
@@ -152,27 +153,55 @@ var errNothingToDelete = &Refusal{Known: true, Text: "There is nothing to delete
 // examine says what deleting would do with each file. A *Refusal says that one cannot be looked at, as
 // when its disk is away.
 func (q *Queue) examine(ctx context.Context, files []store.File) ([]filing.Fate, error) {
-	fates := make([]filing.Fate, len(files))
+	fates, unseen, err := q.lookAt(ctx, files)
+	if err == nil && unseen != nil {
+		err = &Refusal{Known: true, Text: Sentence(unseen) + " Nothing was deleted."}
+	}
+	return fates, err
+}
+
+// lookAt is examine for many videos, where one file must not hold up the others: unseen says why some cannot be looked
+// at, and a *Refusal only that a library is away.
+func (q *Queue) lookAt(ctx context.Context, files []store.File) (fates []filing.Fate, unseen, err error) {
+	fates = make([]filing.Fate, len(files))
 	for _, id := range librariesOf(files) {
 		library, err := q.Store.GetLibrary(ctx, id)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		if problem := q.checkLibrary(library, false).Problem; problem != "" {
-			return nil, &Refusal{Known: true, Text: problem + " Nothing was deleted."}
+		if err := q.refuseAway(library); err != nil {
+			return nil, nil, err
 		}
+		var places []int // in files, of those in this library
+		var filed []filing.File
 		for i, file := range files {
-			if file.LibraryID != id {
-				continue
+			if file.LibraryID == id {
+				places, filed = append(places, i), append(filed, asFiled(file))
 			}
-			found, err := filing.Examine(library, []filing.File{asFiled(file)})
-			if err != nil {
-				return nil, &Refusal{Known: true, Text: Sentence(err) + " Nothing was deleted."}
+		}
+		found, trouble, err := filing.Examine(library, filed)
+		if err != nil {
+			return nil, nil, &Refusal{Known: true, Text: Sentence(err) + " Nothing was deleted."}
+		}
+		if trouble != nil { // the disk may have gone while it looked
+			if err := q.refuseAway(library); err != nil {
+				return nil, nil, err
 			}
-			fates[i] = found[0]
+			unseen = errors.Join(unseen, trouble)
+		}
+		for i, at := range places {
+			fates[at] = found[i]
 		}
 	}
-	return fates, nil
+	return fates, unseen, nil
+}
+
+// refuseAway returns a *Refusal if a library has a problem.
+func (q *Queue) refuseAway(library model.Library) error {
+	if problem := q.checkLibrary(library, false).Problem; problem != "" {
+		return &Refusal{Known: true, Text: problem + " Nothing was deleted."}
+	}
+	return nil
 }
 
 func asFiled(file store.File) filing.File {
@@ -260,6 +289,7 @@ func (q *Queue) tidy(ctx context.Context, useDays bool) {
 	if err := q.finishDeleting(ctx); err != nil && ctx.Err() == nil {
 		slog.Error("deleting the files of videos", "error", err)
 	}
+	q.wakeDeletions() // a deleted show may have waited for that
 }
 
 // finishDeleting removes the files of every deleted video that still has some. Those on a disk that is

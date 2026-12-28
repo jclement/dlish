@@ -384,15 +384,18 @@ func (s *Store) FailJob(ctx context.Context, job Job, failure Failure) error {
 }
 
 // CompleteJob records that a job's video is filed: its files, the item, the job and the end of the
-// filing journal, all at once. Pass the files that belong to the video, without ones its show
-// shares.
-func (s *Store) CompleteJob(ctx context.Context, job Job, libraryID int64, files []File) error {
+// filing journal, all at once. files belong to the video. ofShow are those that the job wrote for the whole
+// show: a deleted video leaves them, a deleted show takes them along.
+func (s *Store) CompleteJob(ctx context.Context, job Job, libraryID int64, files []File, ofShow ...File) error {
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		if err := s.changeLeased(ctx, tx, job, `state = 'done', error_class = '', error_text = '', error_detail = '',
 			lease_token = NULL, lease_until = NULL`); err != nil {
 			return err
 		}
 		if err := replaceFiles(ctx, tx, job.ItemID, files); err != nil {
+			return err
+		}
+		if err := keepShowFiles(ctx, tx, job.ItemID, ofShow); err != nil {
 			return err
 		}
 		if err := execOne(ctx, tx, "UPDATE item SET state = 'have', library_id = ?, arrived_at = ?, updated_at = ? WHERE id = ?",
@@ -426,25 +429,26 @@ func (s *Store) changeLeased(ctx context.Context, q querier, job Job, set string
 // Once filing has begun it returns ErrFiling, unless filing itself failed and waits for a person.
 // Then the journal is dropped; call filing.Undo first, while it can still say what was moved.
 func (s *Store) CancelJob(ctx context.Context, id int64) error {
-	err := s.inTx(ctx, func(tx *sql.Tx) error {
-		var filing bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
-				SELECT 1 FROM filing_journal JOIN job ON job.id = job_id WHERE job_id = ? AND state <> 'needs_user')`, id).Scan(&filing); err != nil {
-			return err
-		}
-		if filing {
-			return ErrFiling
-		}
-		if _, err := tx.ExecContext(ctx, "DELETE FROM filing_journal WHERE job_id = ?", id); err != nil {
-			return err
-		}
-		return execOne(ctx, tx, `UPDATE job SET state = 'cancelled', error_class = ?, lease_token = NULL, lease_until = NULL, updated_at = ?
-			WHERE id = ? AND state IN ('queued', 'running', 'waiting', 'needs_user')`, model.ErrCancelled, s.now().UnixMilli(), id)
-	})
-	if err != nil {
+	if err := s.inTx(ctx, func(tx *sql.Tx) error { return s.cancelJob(ctx, tx, id) }); err != nil {
 		return fmt.Errorf("cancelling job %d: %w", id, err)
 	}
 	return nil
+}
+
+func (s *Store) cancelJob(ctx context.Context, tx *sql.Tx, id int64) error {
+	var filing bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM filing_journal JOIN job ON job.id = job_id WHERE job_id = ? AND state <> 'needs_user')`, id).Scan(&filing); err != nil {
+		return err
+	}
+	if filing {
+		return ErrFiling
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM filing_journal WHERE job_id = ?", id); err != nil {
+		return err
+	}
+	return execOne(ctx, tx, `UPDATE job SET state = 'cancelled', error_class = ?, lease_token = NULL, lease_until = NULL, updated_at = ?
+		WHERE id = ? AND state IN `+openJobs, model.ErrCancelled, s.now().UnixMilli(), id)
 }
 
 // MoveUp puts a show's unfinished download among the pasted ones and lifts its date limit, because a

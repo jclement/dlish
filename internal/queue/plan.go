@@ -109,7 +109,7 @@ func usesSiteNumbers(listing *model.Listing) bool {
 // Add queues a download. again confirms fetching a video that was deleted, ignored or went missing;
 // one that is still in its library is refused all the same, because dlish never replaces a file. One
 // that waits behind others, because it came with a show, moves to the front and keeps its place in the
-// show. A *Refusal explains why not.
+// show. One that was about to be deleted stays, and is not fetched. A *Refusal explains why not.
 func (q *Queue) Add(ctx context.Context, media model.Media, route store.Route, profileID int64, again bool) (store.Item, error) {
 	if unfinished(media.LiveStatus) {
 		return store.Item{}, &Refusal{Text: "This is a live stream that has not ended. Recording live streams comes in a later version. Add it again once the replay is up."}
@@ -128,7 +128,7 @@ func (q *Queue) Add(ctx context.Context, media model.Media, route store.Route, p
 		} else if isMoved {
 			return q.Store.GetItem(ctx, item.ID)
 		}
-		if item, err = q.wantAgain(ctx, item, media, route, again); err != nil {
+		if item, err = q.wantAgain(ctx, item, media, route, again); err != nil || item.State == model.ItemHave {
 			return item, err
 		}
 	}
@@ -159,11 +159,24 @@ func (q *Queue) moveUp(ctx context.Context, itemID int64) (bool, error) {
 	return true, nil
 }
 
-// wantAgain decides whether a known video may be queued, and routes it afresh.
+// wantAgain decides whether a known video may be queued, and routes it afresh. It returns one that dlish has only if
+// that was about to be deleted: then it stays.
 func (q *Queue) wantAgain(ctx context.Context, item store.Item, media model.Media, route store.Route, again bool) (store.Item, error) {
 	item, err := q.CheckStillThere(ctx, item)
 	if err != nil {
 		return item, err
+	}
+	if item.State == model.ItemHave {
+		if isKept, err := q.Store.KeepItem(ctx, item.ID); err != nil {
+			return item, err
+		} else if isKept {
+			q.Changes.Item(item.ID)
+			q.Changes.Status()
+			return item, nil
+		}
+		if item, err = q.Store.GetItem(ctx, item.ID); err != nil { // its turn may just have come
+			return item, err
+		}
 	}
 	if item.State == model.ItemHave || item.State != model.ItemWanted && !again {
 		return item, &Refusal{Known: true, Text: map[model.ItemState]string{
@@ -178,7 +191,8 @@ func (q *Queue) wantAgain(ctx context.Context, item store.Item, media model.Medi
 	} else if err != nil {
 		return item, err
 	}
-	q.Changes.Setup() // it may have been a tombstone
+	q.Changes.Setup()  // it may have been a tombstone
+	q.Changes.Status() // or about to become one
 	if err := q.Store.UpdateItemMedia(ctx, item.ID, media); err != nil {
 		return item, err
 	}

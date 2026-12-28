@@ -10,7 +10,10 @@ import type {
   Cookies,
   Credentials,
   DeletedItem,
+  DeletePlan,
   DeletePreview,
+  DeleteRequest,
+  DeleteScope,
   Event,
   Hold,
   Item,
@@ -24,11 +27,13 @@ import type {
   LookupRequest,
   Pick,
   PickCount,
+  PlannedVideo,
   PreviewRequest,
   Profile,
   Rule,
   RuleOrder,
   Settings,
+  ShownVideo,
   Skip,
   Status,
   Subscription,
@@ -73,7 +78,7 @@ class Failure extends Error {
     readonly status: number,
     readonly code: string,
     message: string,
-    readonly extra: { class?: string; detail?: string; keep?: KeepPreview } = {},
+    readonly extra: { class?: string; detail?: string; keep?: KeepPreview; delete?: DeletePlan } = {},
   ) {
     super(message);
   }
@@ -114,6 +119,12 @@ interface Found {
   subject: Subject;
   video?: Video;
 }
+
+/** Whether an answer names a video as the question did. */
+const isIn = (shown: ShownVideo[], video: PlannedVideo) =>
+  shown.some((one) => one.item_id === video.item_id && one.key === video.key);
+
+const NONE_LEFT = { kept: 0, unseen: 0, stopped: 0, stuck: 0 };
 
 export class World {
   private readonly items = new Map<number, Item>();
@@ -320,6 +331,7 @@ export class World {
 
   /** Moves every download on by one step. The plugin calls this each second; tests call it by hand. */
   tick() {
+    this.deleteNext();
     if (this.status.paused) return;
     for (const item of this.unfinished("running")) {
       const progress = item.job?.progress;
@@ -452,6 +464,17 @@ export class World {
       this.send({ type: "item", item: existing });
       return existing;
     }
+    if (existing?.is_doomed) {
+      this.doomed = this.doomed.filter((item) => item !== existing);
+      delete existing.is_doomed;
+      if (this.status.deleting) {
+        this.status.deleting.total--;
+        this.status.deleting.waiting--;
+      }
+      this.endDeletion();
+      this.send({ type: "item", item: existing });
+      return existing;
+    }
     if (existing && (existing.state === "have" || existing.job || !request.again))
       throw new Failure(409, "CONFLICT", "You already have this video.");
     const item = this.put(found.video, "wanted", 0, {
@@ -549,14 +572,15 @@ export class World {
       (skip.longer_than_seconds > 0 && length > skip.longer_than_seconds);
     const kept = chosen.filter((entry) => !isSkipped(entry));
     const those = (known?: string) => kept.filter((entry) => entry.known === known);
+    const wanted = kept.filter(({ known }) => !known || (known === "removed" && pick.again));
     return {
-      wanted: those(),
+      wanted,
       counts: {
-        new: those().length,
+        new: wanted.length,
         is_limit: pick.what === "since",
         have: those("have").length,
         queued: those("queued").length,
-        removed: those("removed").length,
+        removed: pick.again ? 0 : those("removed").length,
         skipped: chosen.length - kept.length,
       },
     };
@@ -568,6 +592,7 @@ export class World {
     const { decision } = this.answer("", found, request.library_id);
     const { wanted, counts } = this.picked(listing, request.pick, request.skip);
     for (const entry of wanted) {
+      for (const [id, old] of this.items) if (old.media.url === entry.url) this.items.delete(id);
       const key = new URL(entry.url).searchParams.get("v")?.replace("MOCK-", "") ?? "";
       const item = this.put(
         { ...this.videoNamed(key.replace(/-\d+$/, "")), key, title: entry.title },
@@ -597,6 +622,7 @@ export class World {
       fail(new Failure(404, "NOT_FOUND", "You are not subscribed to this any more."));
     if (method === "DELETE") {
       this.shows = this.shows.filter((other) => other !== show);
+      this.send({ type: "subscriptions" });
       return { data: null };
     }
     if (request.url.endsWith("/keep-preview"))
@@ -696,6 +722,152 @@ export class World {
     if (!this.isStuck) return { item, left: [] };
     item.files = files;
     return { item, left: [], problem: "Permission denied. dlish tries again by itself." };
+  }
+
+  // ---- Deleting many ----
+
+  /** Tests put videos here that someone added by their own link. */
+  readonly pasted = new Set<number>();
+  /** What someone agreed to and is not gone yet. */
+  private doomed: Item[] = [];
+
+  private subscriptionAt(item: Item | undefined): Show | undefined {
+    return this.shows.find((show) => show.title === item?.media.channel);
+  }
+
+  /** What a request covers, and the subscriptions that end. */
+  private covered({ item_ids: ids = [], subscription_ids: whole = [], shows: places = [] }: DeleteScope) {
+    const placed = places.flatMap((place) => this.watching.ofShow(place));
+    const ending = this.shows.filter(
+      (show) => whole.includes(show.id) || placed.some((item) => this.subscriptionAt(item) === show),
+    );
+    const items = new Set([
+      ...ids.flatMap((id) => this.items.get(id) ?? []),
+      ...placed,
+      ...ending.flatMap((show) => this.subscription(show, Number.POSITIVE_INFINITY).latest),
+    ]);
+    return {
+      ending,
+      picked: ids,
+      items: [...items].filter((item) => item.job || item.state === "have" || item.state === "missing"),
+    };
+  }
+
+  private deletePlan(scope: DeleteScope): DeletePlan {
+    const { items, ending, picked } = this.covered(scope);
+    if (!items.length && !ending.length)
+      throw new Failure(409, "CONFLICT", "There is nothing to delete here any more.");
+    const problem = items.map((item) => this.problemOf(item)).find(Boolean);
+    if (problem) throw new Failure(409, "CONFLICT", `${problem} Nothing was deleted.`);
+    const plan: DeletePlan = {
+      size_bytes: 0,
+      goes: [],
+      choose: [],
+      stays: [],
+      left_files: [],
+      show_files: ending.length
+        ? ["tvshow.nfo", "poster.jpg"].map((name) => ({
+            path: `/media/${ending[0]?.title}/${name}`,
+            goes: true,
+          }))
+        : [],
+      subscriptions: ending.map((show) => show.title),
+      is_unsure: false,
+    };
+    for (const item of items) {
+      const video: PlannedVideo = {
+        item_id: item.id,
+        key: `${item.media.extractor} ${item.media.video_id}`,
+        has_files: !item.job && item.files.length > 0,
+        title: item.media.title,
+        published_at: item.media.published_at,
+        size_bytes: item.job ? 0 : item.media.size_bytes,
+        is_waiting: Boolean(item.job),
+        wanted_by: this.shows
+          .filter((show) => !ending.includes(show) && show !== this.subscriptionAt(item))
+          .filter((show) => this.subscription(show, Number.POSITIVE_INFINITY).latest.includes(item))
+          .map((show) => show.title),
+        is_asked: this.pasted.has(item.id) && !picked.includes(item.id),
+      };
+      const [file] = item.files;
+      if (file && this.changed.has(file.path)) plan.stays.push({ ...video, why: "changed" });
+      else if (file && this.moved.has(file.path)) plan.stays.push({ ...video, why: "missing" });
+      else if (video.wanted_by.length || video.is_asked) plan.choose.push(video);
+      else plan.goes.push(video);
+    }
+    plan.size_bytes = plan.goes.reduce((sum, video) => sum + video.size_bytes, 0);
+    return plan;
+  }
+
+  private startDeletion({ scope, agreed }: DeleteRequest): Status {
+    const plan = this.deletePlan(scope);
+    const stays = [...plan.stays, ...plan.choose].filter((video) => !isIn(agreed.ticked, video));
+    if (
+      plan.goes.some((video) => !isIn(agreed.goes, video)) ||
+      stays.some((video) => !isIn(agreed.stays, video))
+    )
+      throw new Failure(409, "CONFLICT", "Something has changed since you were asked. Nothing was deleted.", {
+        delete: plan,
+      });
+    const { items, ending } = this.covered(scope);
+    this.shows = this.shows.filter((show) => !ending.includes(show));
+    const chosen = items.filter((item) =>
+      [...agreed.goes, ...agreed.ticked].some((one) => one.item_id === item.id),
+    );
+    this.doomed = chosen.filter((item) => !item.job);
+    for (const item of this.doomed) item.is_doomed = true;
+    for (const item of chosen)
+      if (item.job) {
+        delete item.job;
+        this.bury(item);
+      }
+    this.status.deleting = this.doomed.length
+      ? {
+          total: this.doomed.length,
+          waiting: this.doomed.length,
+          unsubscribed: ending.map((show) => show.title),
+          ...NONE_LEFT,
+        }
+      : undefined;
+    this.send({ type: "resync" });
+    return this.statusChanged();
+  }
+
+  /** Tests say here how far deleting is. */
+  reportDeletion(deleting: Status["deleting"]) {
+    this.status.deleting = deleting;
+    this.statusChanged();
+  }
+
+  /** Deletes one that someone agreed to. */
+  private deleteNext() {
+    const item = this.doomed.shift();
+    const { deleting } = this.status;
+    if (!item || !deleting) return;
+    deleting.waiting--;
+    delete item.is_doomed;
+    if (item.files.some((file) => this.changed.has(file.path))) deleting.kept++;
+    else this.bury(item);
+    this.endDeletion();
+  }
+
+  /** Drops a report that has nothing to explain. */
+  private endDeletion() {
+    const { deleting } = this.status;
+    if (deleting && !deleting.waiting && !deleting.kept && !deleting.stopped) delete this.status.deleting;
+    this.statusChanged();
+  }
+
+  private stopDeletion(): Status {
+    const { deleting } = this.status;
+    if (deleting) {
+      deleting.stopped += deleting.waiting;
+      deleting.waiting = 0;
+    }
+    for (const item of this.doomed) delete item.is_doomed;
+    this.doomed = [];
+    this.send({ type: "resync" });
+    return this.statusChanged();
   }
 
   // ---- HTTP ----
@@ -798,8 +970,20 @@ export class World {
         return this.watching.cards(query);
       case "PUT /watch/watched":
         return { data: this.watching.setWatched(await body()) };
-      case "GET /shows":
-        return { data: this.watching.show(query) ?? fail(notFound("show")) };
+      case "GET /shows": {
+        const show = this.watching.show(query) ?? fail(notFound("show"));
+        const subscription = this.shows.find(({ title }) => title === show.title);
+        return { data: { ...show, ...(subscription ? { subscription_id: subscription.id } : {}) } };
+      }
+      case "POST /delete-preview":
+        return { data: this.deletePlan(await body()) };
+      case "POST /deletions":
+        return { data: this.startDeletion(await body()) };
+      case "POST /deletions/stop":
+        return { data: this.stopDeletion() };
+      case "DELETE /deletions":
+        delete this.status.deleting;
+        return { data: this.statusChanged() };
       case "GET /items/#/playback": {
         const item = this.items.get(id);
         if (item?.state !== "have")

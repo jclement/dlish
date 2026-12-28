@@ -220,6 +220,9 @@ func (s *Store) UpdateItemMedia(ctx context.Context, id int64, media model.Media
 // person asked: it is the one way back from deleted, ignored or missing.
 func (s *Store) WantItem(ctx context.Context, id int64, route Route) error {
 	err := s.changeItem(ctx, id, func(tx *sql.Tx, _ Item) error {
+		if _, err := takeOff(ctx, tx, id); err != nil {
+			return err
+		}
 		return execOne(ctx, tx, `UPDATE item SET state = 'wanted', library_id = ?, rule_id = ?, route_reason = ?, not_before = NULL, asked = 1, updated_at = ? WHERE id = ?`,
 			nullID(route.LibraryID), nullID(route.RuleID), route.Reason, s.now().UnixMilli(), id)
 	})

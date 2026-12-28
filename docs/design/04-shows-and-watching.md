@@ -18,7 +18,7 @@ A link to a channel, playlist or series offers two buttons on Add: **Download on
 - Adding never waits for hundreds of lookups. Entries are stored at once as wanted, and each video's
   full details are read when its turn comes. One that fails does not stop the rest.
 - Already have it: skipped and linked to the show, never fetched twice. Deleted or skipped before:
-  stays that way, and the count says so.
+  stays that way, and the count says so, unless you tick that you want those too.
 - Newest first for channels, list order for playlists. A link pasted by hand goes ahead of a backfill.
 - **Numbering:** `S{year}E{MMDD}{NN}` as in `02`, except a show whose site gives every episode a
   season and episode number uses those. The scheme is fixed per show when its first episode is filed,
@@ -36,7 +36,11 @@ As in `01` sections 3 and 6 and `03` section 3, with the drawn screen:
 - Retention: keep everything (default), the last N, or N days. It deletes only files that came
   from that subscription and that no other subscription or person asked for, and leaves a tombstone.
 - **Delete a video** from its sheet: the files go, the row stays, it is not fetched again unless asked.
-- Pause, edit and unsubscribe. Unsubscribing keeps the files.
+- **Select several** videos, a season or shows, on Watch, a show's page, Subscriptions and the history, and
+  delete them together after a question that names every one. They go in the background.
+  **Stop** keeps what has not gone yet. Whoever asks for a video again before its turn keeps it.
+- Pause, edit, and two ways to end: **unsubscribe, keep the videos**, or **delete the show and its files**. What
+  another show also wants, or someone pasted by hand, goes only if ticked.
 - An unmounted library pauses everything about it. Nothing is marked missing or deleted.
 - Subscriptions and tombstones join the YAML export.
 

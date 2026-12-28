@@ -86,14 +86,14 @@ func TestRemoveLeavesAnEditOfTheSameSize(t *testing.T) {
 	video := len(files) - 1
 	touch(files[0], 2*time.Second) // as a network share rounds it
 	touch(files[video], 3*time.Second)
-	fates, err := Examine(library, files)
+	fates, _, err := Examine(library, files)
 	if err != nil || fates[0] != FateGoes || fates[video] != FateStays {
 		t.Errorf("fates %v, %v", fates, err)
 	}
 	if left, err := Remove(library, files); err != nil || len(left) != 1 || left[0] != files[video] {
 		t.Errorf("left %+v, %v", left, err)
 	}
-	if fates, err = Examine(library, files); err != nil || fates[0] != FateGone {
+	if fates, _, err = Examine(library, files); err != nil || fates[0] != FateGone {
 		t.Errorf("fates %v, %v", fates, err)
 	}
 	// Of a file from before dlish noted the time, only the size tells.
@@ -176,5 +176,65 @@ func TestRemoveFromAnUnmountedLibrary(t *testing.T) {
 	}
 	if tree := readTree(t, library); len(tree) != 7 {
 		t.Errorf("tree = %q", tree)
+	}
+}
+
+func TestRemoveShow(t *testing.T) {
+	const show = "Copper Kettle [UCxxxx]"
+	library, result := filed(t, episode(), nil)
+	shared := slices.DeleteFunc(slices.Clone(result.Files), func(file File) bool { return !file.Shared })
+	for i := range shared {
+		shared[i].Shared = false // as the show's own record has them
+	}
+	names, err := ShowFiles(library, show)
+	if err != nil || !slices.Equal(names, []string{show + "/tvshow.nfo", show + "/poster.jpg"}) {
+		t.Errorf("found %q, %v", names, err)
+	}
+	if _, err := Remove(library, own(result.Files)); err != nil {
+		t.Fatal(err)
+	}
+	mine := filepath.Join(library.Path, show, "notes.txt")
+	writeFile(t, mine, "a person's own")
+	if left, err := RemoveShow(library, show, shared); err != nil || len(left) != 0 {
+		t.Errorf("left %+v, %v", left, err)
+	}
+	if tree := readTree(t, library); len(tree) != 1 || tree[show+"/notes.txt"] == "" {
+		t.Errorf("tree = %q", tree)
+	}
+	if err := os.Remove(mine); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RemoveShow(library, show, shared); err != nil {
+		t.Error(err)
+	}
+	if _, err := os.Stat(filepath.Join(library.Path, show)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the empty folder is still there: %v", err)
+	}
+	if names, err := ShowFiles(library, show); err != nil || len(names) != 0 {
+		t.Errorf("found %q, %v", names, err)
+	}
+}
+
+// One folder that leads elsewhere, or that nobody may read, says nothing about the other files.
+func TestExamineGoesOnAfterAFileItCannotSee(t *testing.T) {
+	library, result := filed(t, episode(), nil)
+	files := own(result.Files)
+	video := files[len(files)-1]
+	if err := os.Symlink(t.TempDir(), filepath.Join(library.Path, "elsewhere")); err != nil {
+		t.Fatal(err)
+	}
+	unseen := File{Path: "elsewhere/video.mkv", Kind: FileMedia, Size: 1}
+	fates, why, err := Examine(library, []File{unseen, video})
+	if err != nil || why == nil || !slices.Equal(fates, []Fate{FateUnseen, FateGoes}) {
+		t.Errorf("fates %v, %v, %v", fates, why, err)
+	}
+	if found, err := ShowFiles(library, "elsewhere"); err != nil || len(found) != 0 {
+		t.Errorf("a show's files: %q, %v", found, err)
+	}
+	if err := os.Remove(filepath.Join(library.Path, MarkerName)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Examine(library, []File{video}); !errors.Is(err, ErrNotMounted) {
+		t.Errorf("without the disk: %v", err)
 	}
 }

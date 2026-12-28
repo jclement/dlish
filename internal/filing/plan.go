@@ -423,7 +423,7 @@ func (req Request) nfoMoves(showFolder, base string) ([]Move, error) {
 		if err != nil {
 			return nil, err
 		}
-		moves = append(moves, Move{From: stagedShowNFO, To: path.Join(showFolder, "tvshow.nfo"), Kind: FileNFO,
+		moves = append(moves, Move{From: stagedShowNFO, To: path.Join(showFolder, showNFOName), Kind: FileNFO,
 			Shared: true, KeepExisting: true, content: content})
 	}
 	if item != nil {

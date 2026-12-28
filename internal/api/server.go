@@ -145,6 +145,11 @@ func (s *Server) routes() []route {
 		{method: "POST", path: "/subscriptions/{id}/check", answer: s.postCheck},
 		{method: "POST", path: "/subscriptions/{id}/keep-preview", answer: s.postKeepPreview},
 
+		{method: "POST", path: "/delete-preview", answer: s.postDeletePreview},
+		{method: "POST", path: "/deletions", answer: s.postDeletion},
+		{method: "POST", path: "/deletions/stop", answer: s.postDeletionStop},
+		{method: "DELETE", path: "/deletions", answer: s.deleteDeletion},
+
 		{method: "GET", path: "/libraries", answer: s.getLibraries},
 		{method: "POST", path: "/libraries", answer: s.postLibrary},
 		{method: "PUT", path: "/libraries/{id}", answer: s.putLibrary},

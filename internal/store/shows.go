@@ -121,6 +121,8 @@ type Entry struct {
 	model.ListingEntry
 	// Wanted queues it, unless dlish already has it or it was removed. Otherwise it is only noted.
 	Wanted bool
+	// Again queues it even if it was removed, because a person said so.
+	Again bool
 	// JobSite is what the one-at-a-time limit applies to.
 	JobSite string
 	// NotBefore leaves it out after all, if its page shows that it is older.
@@ -200,6 +202,11 @@ func (s *Store) AddShow(ctx context.Context, request NewShow) (show Show, tally 
 		if err != nil {
 			return err
 		}
+		// Its own files stay if it was about to be deleted.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM deletion_show WHERE (library_id, series_key) IN
+			(SELECT library_id, series_key FROM item WHERE show_id = ? AND library_id IS NOT NULL AND series_key IS NOT NULL)`, show.ID); err != nil {
+			return err
+		}
 		if request.Subscribe { // what an earlier choice left out is not what this one does
 			if _, err := tx.ExecContext(ctx, "UPDATE show_entry SET left_out = '', looks = 0, look_at = NULL WHERE show_id = ?", show.ID); err != nil {
 				return err
@@ -246,7 +253,10 @@ func (s *Store) addEntries(ctx context.Context, tx *sql.Tx, show Show, entries [
 			}
 			tally.Added = append(tally.Added, found.ItemID)
 		case found.State == model.ItemHave:
-			tally.Have++
+			tally.Have++ // which stays true, also if it was about to be deleted
+			if _, err := takeOff(ctx, tx, found.ItemID); err != nil {
+				return tally, err
+			}
 		case found.Open:
 			tally.Queued++
 			// Wanted twice, so the wish that lets more in counts. With a NULL, which is no limit, MIN is NULL.
@@ -254,6 +264,11 @@ func (s *Store) addEntries(ctx context.Context, tx *sql.Tx, show Show, entries [
 				millis(entry.NotBefore), found.ItemID); err != nil {
 				return tally, err
 			}
+		case entry.Again:
+			if err := s.bringBack(ctx, tx, show, found.ItemID, entry, route, profileID, priority); err != nil {
+				return tally, fmt.Errorf("%s: %w", entry.Key(), err)
+			}
+			tally.Added = append(tally.Added, found.ItemID)
 		default:
 			tally.Removed++
 		}
@@ -335,6 +350,22 @@ func listedPlaces(ctx context.Context, tx *sql.Tx, showID int64, keys []string) 
 		}
 	}
 	return top, 0, nil
+}
+
+// bringBack queues a video that was deleted, skipped, cancelled or lost, for the show that now wants it. A
+// person asked for it, so no limit of the show leaves it out: that would forget that it was ever here.
+func (s *Store) bringBack(ctx context.Context, tx *sql.Tx, show Show, itemID int64, entry Entry, route Route, profileID int64, priority int) error {
+	if _, err := takeOff(ctx, tx, itemID); err != nil {
+		return err
+	}
+	now := s.now().UnixMilli()
+	if err := execOne(ctx, tx, `UPDATE item SET state = 'wanted', library_id = ?, rule_id = ?, route_reason = ?, show_id = ?,
+			not_before = NULL, asked = 1, updated_at = ? WHERE id = ?`,
+		nullID(route.LibraryID), nullID(route.RuleID), route.Reason, show.ID, now, itemID); err != nil {
+		return err
+	}
+	_, err := insertJob(ctx, tx, NewJob{ItemID: itemID, Priority: priority, Site: entry.JobSite, ProfileID: profileID}, now, now)
+	return err
 }
 
 const (
@@ -484,6 +515,13 @@ func (s *Store) MergeItem(ctx context.Context, job Job, known int64) error {
 	return s.dropItem(ctx, job, known, func(tx *sql.Tx, item Item) error {
 		if item.Detailed {
 			return errors.New("its identity is fixed")
+		}
+		if other, err := getItem(ctx, tx, known); err != nil {
+			return err
+		} else if other.State == model.ItemHave { // whoever wanted this one wants that one
+			if _, err := takeOff(ctx, tx, known); err != nil {
+				return err
+			}
 		}
 		if item.Asked {
 			_, err := tx.ExecContext(ctx, "UPDATE item SET asked = 1 WHERE id = ?", known)

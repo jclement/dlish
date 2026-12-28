@@ -125,6 +125,15 @@ func (s *Server) getShow(_ http.ResponseWriter, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	places, err := s.Store.ShowPlaces(r.Context())
+	if err != nil {
+		return nil, err
+	}
+	for id, place := range places {
+		if place == (store.ShowPlace{LibraryID: show.LibraryID, SeriesKey: show.SeriesKey}) {
+			shown.SubscriptionID = max(shown.SubscriptionID, id) // of several, always the same one
+		}
+	}
 	// Without its disk the page still lists everything, only plainer.
 	shown.Description = showPlot(library, show.Folder)
 	for kind, link := range map[string]*string{"fanart": &shown.Fanart, "poster": &shown.Poster} {

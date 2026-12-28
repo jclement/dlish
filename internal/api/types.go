@@ -24,6 +24,8 @@ type Error struct {
 	Detail string `json:"detail,omitempty"`
 	// Keep is set if a change was refused because it would delete videos nobody agreed to: what it comes to now.
 	Keep *KeepPreview `json:"keep,omitempty"`
+	// Delete is set if a deletion was refused because it would not do what the person was shown: what it comes to now.
+	Delete *DeletePlan `json:"delete,omitempty"`
 }
 
 // Meta comes beside "data" in answers that have pages: {"data": [...], "meta": {...}}.
@@ -62,6 +64,22 @@ type Status struct {
 	Paused    bool            `json:"paused"`
 	Ytdlp     YtdlpStatus     `json:"ytdlp"`
 	Libraries []LibraryHealth `json:"libraries"`
+	// Deleting is set while videos are being deleted, and after that until someone has read what did not go.
+	Deleting *Deleting `json:"deleting,omitempty"`
+}
+
+// Deleting is how far deleting many videos is.
+type Deleting struct {
+	Total   int `json:"total"`
+	Waiting int `json:"waiting"` // still to go
+	Kept    int `json:"kept"`    // stayed after all, as their file was changed or moved meanwhile
+	Unseen  int `json:"unseen"`  // stayed, as dlish could not look at their files
+	Stopped int `json:"stopped"` // stayed, as someone stopped the deleting before their turn
+	Stuck   int `json:"stuck"`   // files that could not be deleted yet; dlish tries again by itself
+	// Unsubscribed are the titles of the subscriptions that ended with it.
+	Unsubscribed []string `json:"unsubscribed"`
+	// Problem is a sentence if it cannot go on now, as when a disk is away.
+	Problem string `json:"problem,omitempty"`
 }
 
 // YtdlpStatus describes the downloader dlish keeps up to date.
@@ -118,6 +136,8 @@ type Pick struct {
 	Newest  int    `json:"newest,omitempty"`
 	Since   string `json:"since,omitempty"`   // a day, such as 2026-12-27
 	Entries []int  `json:"entries,omitempty"` // for "chosen": ListingEntry.Index
+	// Again also takes those that were deleted or skipped before.
+	Again bool `json:"again,omitempty"`
 }
 
 // PickCount is what a choice comes to, so that a button can say it.
@@ -331,6 +351,74 @@ type DoomedVideo struct {
 	PublishedAt *time.Time `json:"published_at,omitempty"`
 }
 
+// ---- Deleting many videos ----
+
+// DeleteScope names what to delete. A show goes as a whole: its subscription, its waiting videos and its files.
+type DeleteScope struct {
+	ItemIDs         []int64 `json:"item_ids,omitempty"`
+	SubscriptionIDs []int64 `json:"subscription_ids,omitempty"`
+	// Shows are shows on disk, with or without a subscription.
+	Shows []ShowPlace `json:"shows,omitempty"`
+}
+
+// DeletePlan is what deleting comes to. Every video that it touches is in exactly one of the three lists.
+type DeletePlan struct {
+	SizeBytes int64          `json:"size_bytes"` // what Goes frees
+	Goes      []PlannedVideo `json:"goes"`
+	// Choose are videos that go only if the person ticks them, because someone else may want them.
+	Choose []PlannedVideo `json:"choose"`
+	Stays  []PlannedVideo `json:"stays"`
+	// LeftFiles stay although their video goes or may go: dlish did not write them, or they have changed since.
+	LeftFiles     []string   `json:"left_files"`
+	ShowFiles     []ShowFile `json:"show_files"`
+	Subscriptions []string   `json:"subscriptions"` // the titles of those that end
+	// IsUnsure is set if nobody noted whether dlish wrote some of the files that go, as for videos from before it did.
+	IsUnsure bool `json:"is_unsure"`
+}
+
+// PlannedVideo is one video of a DeletePlan.
+type PlannedVideo struct {
+	ItemID      int64      `json:"item_id"`
+	Key         string     `json:"key"` // tells it from another video that has its ID by the time of the answer
+	Title       string     `json:"title"`
+	PublishedAt *time.Time `json:"published_at,omitempty"`
+	SizeBytes   int64      `json:"size_bytes"`
+	IsWaiting   bool       `json:"is_waiting"` // waits to be downloaded: it leaves the queue
+	HasFiles    bool       `json:"has_files"`  // files of it go. One that waits can have some from an earlier time
+	WantedBy    []string   `json:"wanted_by"`  // the titles of other shows that want it
+	IsAsked     bool       `json:"is_asked"`   // someone added it by its own link
+	// Why is why it stays: "changed" (its file is not as dlish left it), "missing" (its file is not where dlish put
+	// it), "filing" (it is being filed) or "unseen" (dlish cannot look at its files). Empty for one that goes.
+	Why string `json:"why,omitempty"`
+}
+
+// ShowFile is a file of a show itself, such as its poster. It goes only once the show has no video left.
+type ShowFile struct {
+	Path string `json:"path"`
+	Goes bool   `json:"goes"` // false if dlish did not write it, does not know who did, or it has changed since
+}
+
+// DeleteRequest is a yes to a DeletePlan.
+type DeleteRequest struct {
+	Scope  DeleteScope     `json:"scope"`
+	Agreed DeleteAgreement `json:"agreed"`
+}
+
+// DeleteAgreement holds every video of the DeletePlan. If deleting would do anything else by now, nothing changes, and the
+// answer is an error with a fresh plan.
+type DeleteAgreement struct {
+	Goes   []ShownVideo `json:"goes"`
+	Ticked []ShownVideo `json:"ticked"` // of Choose
+	Stays  []ShownVideo `json:"stays"`  // Stays, and those of Choose without a tick
+}
+
+// ShownVideo is a PlannedVideo as the person saw it.
+type ShownVideo struct {
+	ItemID   int64  `json:"item_id"`
+	Key      string `json:"key"`
+	HasFiles bool   `json:"has_files"`
+}
+
 // ---- Items and jobs ----
 
 // Item is a video dlish knows, with its unfinished job if there is one.
@@ -343,6 +431,8 @@ type Item struct {
 	AddedAt     time.Time       `json:"added_at"`
 	Files       []File          `json:"files"`
 	Job         *Job            `json:"job,omitempty"`
+	// IsDoomed is set if someone agreed to delete it and its turn has not come. Adding it again keeps it.
+	IsDoomed bool `json:"is_doomed,omitempty"`
 }
 
 // DeletePreview says what deleting a video would do now, file by file. If no file goes, deleting is refused.

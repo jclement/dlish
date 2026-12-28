@@ -1,6 +1,6 @@
 // The one place that talks HTTP. Unwraps the envelope in docs/api.md and turns every failure,
 // including no answer at all, into an ApiError whose message can be shown as it is.
-import type { Error as ErrorBody, KeepPreview } from "./gen/api";
+import type { DeletePlan, Error as ErrorBody, KeepPreview } from "./gen/api";
 import type { ErrorClass } from "./gen/model";
 
 const BASE = "/api/v1";
@@ -12,6 +12,8 @@ export class ApiError extends Error {
   readonly detail: string | undefined;
   /** What a refused limit would delete now. */
   readonly keep: KeepPreview | undefined;
+  /** What a refused deletion comes to now. */
+  readonly delete: DeletePlan | undefined;
 
   constructor(body: ErrorBody) {
     super(body.message);
@@ -19,6 +21,7 @@ export class ApiError extends Error {
     this.errorClass = body.class;
     this.detail = body.detail;
     this.keep = body.keep;
+    this.delete = body.delete;
   }
 }
 

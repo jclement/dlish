@@ -27,6 +27,9 @@ type schedule struct {
 	recheck time.Duration // for a video of a show that is private or gone
 	health  time.Duration // how often to look at the libraries' disks
 	tidy    time.Duration // how often to look for videos that subscriptions no longer keep
+	// breath is the pause between two videos when many are deleted, so that a network share and the downloads
+	// get their turn.
+	breath time.Duration
 }
 
 var defaultSchedule = schedule{
@@ -41,6 +44,7 @@ var defaultSchedule = schedule{
 	recheck:    7 * 24 * time.Hour,
 	health:     time.Minute,
 	tidy:       time.Hour,
+	breath:     100 * time.Millisecond,
 }
 
 // maxAttempts stops a job that keeps failing in changing ways, or that crashes dlish each time.
