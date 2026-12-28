@@ -139,7 +139,12 @@ func (s *Store) CompleteSubtitles(ctx context.Context, job Job, files []File) er
 				return fmt.Errorf("recording %s: %w", file.Path, err)
 			}
 		}
-		if len(files) == 0 {
+		if len(files) > 0 {
+			// What was missing before does not matter any more, as asking for many passes over this one now.
+			if _, err := tx.ExecContext(ctx, "DELETE FROM no_subtitles WHERE item_id = ?", job.ItemID); err != nil {
+				return err
+			}
+		} else {
 			for _, lang := range job.Subtitles.Langs {
 				if _, err := tx.ExecContext(ctx, `INSERT INTO no_subtitles (item_id, lang, auto) VALUES (?, ?, ?)
 					ON CONFLICT (item_id, lang) DO UPDATE SET auto = max(auto, excluded.auto)`, job.ItemID, lang, job.Subtitles.Auto); err != nil {

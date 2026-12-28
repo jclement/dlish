@@ -26,9 +26,12 @@ export function GetSubtitles({ of }: { of: Of }) {
   };
   if (isAsking) return <Question of={of} close={close} />;
   return (
-    <button ref={opener} type="button" className="btn btn-text -ml-2" onClick={() => setAsking(true)}>
-      {"item" in of ? "Get subtitles" : "Get missing subtitles"}
-    </button>
+    <>
+      {"item" in of && of.item.no_subtitles && <p>The site had no subtitles when dlish last asked.</p>}
+      <button ref={opener} type="button" className="btn btn-text -ml-2" onClick={() => setAsking(true)}>
+        {"item" in of ? "Get subtitles" : "Get missing subtitles"}
+      </button>
+    </>
   );
 }
 
@@ -107,8 +110,7 @@ function Wishes({ of, close, ...usual }: WishesProps) {
 function introduction(of: Of): string {
   if (!("item" in of))
     return "dlish asks for each video here that has no subtitles, one after another. The videos are not downloaded again.";
-  const before = of.item.no_subtitles ? " The site had none when dlish last asked." : "";
-  return `dlish puts them beside the video, which is not downloaded again.${before}`;
+  return "dlish puts them beside the video, which is not downloaded again.";
 }
 
 /** Sends the wishes and says what came of it. */

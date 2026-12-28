@@ -667,8 +667,9 @@ describe("the rest", () => {
     const { user, world } = openApp("/?item=102");
     const sheet = await screen.findByRole("dialog");
     act(() => world.setSpeechless(102));
+    expect(await within(sheet).findByText("The site had no subtitles when dlish last asked.")).toBeDefined();
     await user.click(await within(sheet).findByRole("button", { name: "Get subtitles" }));
-    expect(await within(sheet).findByText(/The site had none when dlish last asked/)).toBeDefined();
+    expect(await within(sheet).findByLabelText("Languages")).toBeDefined();
     await user.click(within(sheet).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(document.activeElement?.textContent).toBe("Get subtitles"));
   });

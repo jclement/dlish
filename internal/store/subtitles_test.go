@@ -48,6 +48,11 @@ func TestCompleteSubtitles(t *testing.T) {
 	before, err := s.GetItem(ctx, item.ID)
 	must(t, err)
 	must(t, s.AskSubtitles(ctx, item.ID, english, testSite))
+	must(t, s.CompleteSubtitles(ctx, claim(t, s), nil))
+	if none, err := s.HasNoSubtitles(ctx, item.ID); err != nil || !none {
+		t.Errorf("none = %v, %v", none, err)
+	}
+	must(t, s.AskSubtitles(ctx, item.ID, Subtitles{Langs: []string{"en"}, Auto: true}, testSite))
 	at := time.UnixMilli(1766750400000)
 	// The second was there before, but dlish had no record of it.
 	must(t, s.CompleteSubtitles(ctx, claim(t, s), []File{
