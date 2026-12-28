@@ -409,7 +409,7 @@ func TestTombstones(t *testing.T) {
 	s, _ := openTest(t)
 	ctx := t.Context()
 	_, ids := keeping(t, s, Keep{})
-	must(t, s.ForgetFiles(ctx, ids[1])) // it is not deleted, so this does nothing
+	forget(t, s, ids[1]) // it is not deleted, so this does nothing
 	must(t, s.DeleteItem(ctx, ids[0]))
 	wantErr(t, s.DeleteItem(ctx, ids[0]), ErrNotFound)
 	if buried, err := s.BuriedItems(ctx); err != nil || !slices.Equal(buried, ids[:1]) {
@@ -417,7 +417,7 @@ func TestTombstones(t *testing.T) {
 	}
 	must(t, s.SetDefaultLibrary(ctx, 1))
 	wantErr(t, s.DeleteLibrary(ctx, 2), ErrInUse)
-	must(t, s.ForgetFiles(ctx, ids[0]))
+	forget(t, s, ids[0])
 	if buried, err := s.BuriedItems(ctx); err != nil || len(buried) != 0 {
 		t.Errorf("buried %v, %v", buried, err)
 	}

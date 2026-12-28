@@ -180,7 +180,9 @@ func TestCancelSubtitles(t *testing.T) {
 	before := w.snapshot()
 	w.fake.OnSubs("one", "echo half > media.en.vtt; "+waitFor("never"))
 	w.must(w.queue.GetSubtitles(t.Context(), item.ID, english))
-	w.until("the search", func() bool { return w.fake.Count("subs") == 1 })
+	w.until("the search to write half", func() bool {
+		return slices.ContainsFunc(w.tree(), func(name string) bool { return strings.HasSuffix(name, ".en.vtt") })
+	})
 	w.must(w.queue.Cancel(t.Context(), w.job(item).ID))
 	w.until("staging to go", func() bool { return len(w.tree()) == len(before) })
 	w.wantOnlyAdded(before, 0)

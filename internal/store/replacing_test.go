@@ -1,6 +1,8 @@
 package store
 
 import (
+	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -61,9 +63,11 @@ func TestEarlierCopyIsNotTheVideo(t *testing.T) {
 	if err != nil || len(doom.Videos) != 1 || doom.Videos[0].Bytes != 5 {
 		t.Errorf("%+v, %v", doom, err)
 	}
-	must(t, s.ForgetFiles(ctx, id))
-	wantFiles(t, s, id, []string{"new.mkv"}, nil)
+	// Someone deletes the video while the old files go. Only what was looked at is forgotten.
+	old, err := s.FilesToRemove(ctx, id)
+	must(t, err)
 	must(t, s.DeleteItem(ctx, id))
+	must(t, s.ForgetFiles(ctx, id, old))
 	wantFiles(t, s, id, []string{"new.mkv"}, []string{"new.mkv"})
 }
 
@@ -120,38 +124,83 @@ func TestSubtitlesOfAnEarlierCopy(t *testing.T) {
 func TestMayBeSame(t *testing.T) {
 	s, _ := openTest(t)
 	_, id := replaced(t, s)
-	_, tally := addShow(t, s, list, true, listed("y", "z"))
+	_, tally := addShow(t, s, list, true, listed("w", "x", "y", "z"))
 	arrive(t, s, tally.Added...) // of size 10, as the earlier copy
-	change(t, s, "UPDATE file SET size = 11 WHERE item_id = ?", tally.Added[1])
+	change(t, s, "UPDATE file SET library_id = 1 WHERE item_id = ?", tally.Added[1])
+	change(t, s, "UPDATE file SET size = 11 WHERE item_id = ?", tally.Added[2])
+	must(t, s.DeleteItem(t.Context(), tally.Added[3])) // it goes as well
 	old, err := s.FilesToRemove(t.Context(), id)
 	must(t, err)
-	got, err := s.MayBeSame(t.Context(), id, old[0])
+	files, err := s.MayBeSame(t.Context(), id, old[0])
+	must(t, err)
+	var got []string
+	for _, file := range files {
+		got = append(got, fmt.Sprint(file.LibraryID, " ", file.Path))
+	}
 	slices.Sort(got)
-	if err != nil || !slices.Equal(got, []string{"f2", "new.mkv"}) {
-		t.Errorf("%q, %v", got, err)
+	if want := []string{"1 f3", "2 f2", "2 new.mkv"}; !slices.Equal(got, want) {
+		t.Errorf("%q, want %q", got, want)
 	}
 }
 
-// Nobody noted whether dlish wrote a file. Deleting its video settles that; losing it does not.
-func TestUnsureFilesOfAnEarlierCopy(t *testing.T) {
-	for name, isAgreed := range map[string]bool{"deleted": true, "missing": false} {
+// Only the files of a copy that was deleted go when a new one is there, however the video came to be wanted again.
+func TestOnlyDeletedCopiesAreCleanedUp(t *testing.T) {
+	for name, test := range map[string]struct {
+		before string // SQL on its file
+		leave  func(*Store, int64) error
+		old    []string
+	}{
+		"deleted":                     {"found = 0", func(s *Store, id int64) error { return s.DeleteItem(t.Context(), id) }, []string{"f1"}},
+		"deleted, nobody knows whose": {"found = 2", func(s *Store, id int64) error { return s.DeleteItem(t.Context(), id) }, []string{"f1"}},
+		"deleted, not dlish's":        {"found = 1", func(s *Store, id int64) error { return s.DeleteItem(t.Context(), id) }, nil},
+		"missing":                     {"found = 0", func(s *Store, id int64) error { return s.MarkMissing(t.Context(), id) }, nil},
+		"missing, nobody knows whose": {"found = 2", func(s *Store, id int64) error { return s.MarkMissing(t.Context(), id) }, nil},
+		"there":                       {"found = 0", func(*Store, int64) error { return nil }, nil},
+		"deleted, found, then missing": {"found = 0", func(s *Store, id int64) error {
+			return errors.Join(s.DeleteItem(t.Context(), id), s.WantItem(t.Context(), id, Route{LibraryID: 2}),
+				exec(s, "UPDATE item SET state = 'missing' WHERE id = ?", id), s.MarkFound(t.Context(), id), s.MarkMissing(t.Context(), id))
+		}, nil},
+	} {
 		t.Run(name, func(t *testing.T) {
 			s, _ := openTest(t)
 			_, tally := addShow(t, s, films, true, listed("a"))
 			id := tally.Added[0]
 			arrive(t, s, id)
-			change(t, s, "UPDATE file SET found = 2, modified_at = NULL")
-			if isAgreed {
-				must(t, s.DeleteItem(t.Context(), id))
-			} else {
-				must(t, s.MarkMissing(t.Context(), id))
-			}
+			change(t, s, "UPDATE file SET "+test.before)
+			must(t, test.leave(s, id))
 			must(t, s.WantItem(t.Context(), id, Route{LibraryID: 2}))
+			wantFiles(t, s, id, []string{"f1"}, nil) // not before the new copy is there
 			enqueue(t, s, id, "youtube.com")
 			must(t, s.CompleteJob(t.Context(), claim(t, s), 2, []File{{LibraryID: 2, Path: "new.mkv", Kind: "media", Size: 5, ModifiedAt: s.now()}}))
-			if old, err := s.FilesToRemove(t.Context(), id); err != nil || len(old) != 1 || old[0].Found == isAgreed {
-				t.Errorf("%+v, %v", old, err)
-			}
+			wantFiles(t, s, id, []string{"new.mkv"}, test.old)
 		})
 	}
+}
+
+// A video can also be asked for again in the list of a show.
+func TestDeletedCopyAskedForInAList(t *testing.T) {
+	s, _ := openTest(t)
+	_, tally := addShow(t, s, films, true, listed("a"))
+	id := tally.Added[0]
+	arrive(t, s, id)
+	must(t, s.DeleteItem(t.Context(), id))
+	entries := listed("a")
+	entries[0].Again = true
+	addShow(t, s, films, true, entries)
+	wantFiles(t, s, id, []string{"f1"}, nil)
+	must(t, s.CompleteJob(t.Context(), claim(t, s), 2, []File{{LibraryID: 2, Path: "new.mkv", Kind: "media", Size: 5, ModifiedAt: s.now()}}))
+	wantFiles(t, s, id, []string{"new.mkv"}, []string{"f1"})
+}
+
+func exec(s *Store, query string, args ...any) error {
+	_, err := s.db.Exec(query, args...)
+	return err
+}
+
+// forget does what follows once the files of a video that are to be deleted are gone.
+func forget(t *testing.T, s *Store, id int64) {
+	t.Helper()
+	files, err := s.FilesToRemove(t.Context(), id)
+	must(t, err)
+	must(t, s.ForgetFiles(t.Context(), id, files))
 }

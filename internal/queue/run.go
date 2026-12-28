@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jclement/dlish/internal/filing"
@@ -242,7 +244,38 @@ func (q *Queue) complete(ctx context.Context, r *run, library model.Library, fil
 			ofShow = append(ofShow, record)
 		}
 	}
-	return q.Store.CompleteJob(ctx, r.job, library.ID, files, ofShow...)
+	beside, err := q.subtitlesBeside(ctx, r.job.ItemID, library, files)
+	if err != nil {
+		return err
+	}
+	return q.Store.CompleteJob(ctx, r.job, library.ID, append(files, beside...), ofShow...)
+}
+
+// subtitlesBeside returns the subtitles on record that lie beside a new copy under its name and did not come with it,
+// as those that someone asked for later. They fit it, so they stay its files.
+func (q *Queue) subtitlesBeside(ctx context.Context, itemID int64, library model.Library, files []store.File) (beside []store.File, err error) {
+	video := slices.IndexFunc(files, func(file store.File) bool { return file.Kind == string(filing.FileMedia) })
+	if video < 0 {
+		return nil, nil
+	}
+	prefix := strings.TrimSuffix(files[video].Path, path.Ext(files[video].Path)) + "."
+	recorded, err := q.Store.ListFiles(ctx, itemID)
+	if err != nil {
+		return nil, err
+	}
+	for _, file := range recorded {
+		if file.Kind != string(filing.FileSubtitle) || file.LibraryID != library.ID || !strings.HasPrefix(file.Path, prefix) ||
+			slices.ContainsFunc(files, func(other store.File) bool { return other.Path == file.Path }) {
+			continue
+		}
+		if isThere, err := filing.IsThere(filing.Place{Library: library, Path: file.Path}); err != nil {
+			return nil, err
+		} else if isThere {
+			file.Found = file.Found || file.IsUnsure
+			beside = append(beside, file)
+		}
+	}
+	return beside, nil
 }
 
 // watchedJournal calls saved after each entry.
@@ -332,7 +365,9 @@ func (q *Queue) succeeded(ctx context.Context, r *run) {
 		return // it says nothing about whether this yt-dlp can download
 	}
 	slog.Info("filed", "title", r.item.Media.Title, "site", r.job.Site)
-	q.Tidy() // it may have taken the place of an older one, or of an earlier copy of itself
+	if r.item.ShowID != 0 || q.hasOld(ctx, r.item.ID) {
+		q.Tidy() // it may have taken the place of an older one, or of a deleted copy of itself
+	}
 	if r.version == "" {
 		return // filing only
 	}

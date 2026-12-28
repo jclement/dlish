@@ -363,6 +363,9 @@ func (s *Store) bringBack(ctx context.Context, tx *sql.Tx, show Show, itemID int
 	if _, err := takeOff(ctx, tx, itemID); err != nil {
 		return err
 	}
+	if err := noteDeletedCopy(ctx, tx, itemID); err != nil {
+		return err
+	}
 	now := s.now().UnixMilli()
 	if err := execOne(ctx, tx, `UPDATE item SET state = 'wanted', library_id = ?, rule_id = ?, route_reason = ?, show_id = ?,
 			not_before = NULL, asked = 1, updated_at = ? WHERE id = ?`,

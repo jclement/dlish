@@ -331,3 +331,215 @@ func TestEarlierCopyOfAPastedVideo(t *testing.T) {
 	w.must(w.stop())
 	w.wantOneCopy(item.ID)
 }
+
+// another adds a second library, in which everything is filed from now on, and returns the first.
+func (w *world) another(path, template string) (first model.Library) {
+	w.t.Helper()
+	first = w.library
+	w.must(filing.InitLibrary(path))
+	var err error
+	w.library, err = w.store.CreateLibrary(w.t.Context(), model.Library{Name: "Another", Path: path, Layout: first.Layout,
+		Template: template, ProfileID: first.ProfileID})
+	w.must(err)
+	return first
+}
+
+// videosIn counts the files of videos in a folder, also in those of another library in it.
+func videosIn(t *testing.T, folder string) int {
+	t.Helper()
+	found, err := filepath.Glob(filepath.Join(folder, oldFolder, "*.mkv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(found)
+}
+
+// The folder of one library lies in that of another, or is a link to it. A new copy in one can then be the very files
+// that are on record as old in the other.
+func TestLibrariesThatOverlap(t *testing.T) {
+	t.Parallel()
+	const inFolders, plain = "{id}/{title} [{id}]", "{title} [{id}]"
+	for name, overlap := range map[string]func(w *world) (first model.Library){
+		"the new one lies in the old one": func(w *world) model.Library {
+			return w.another(filepath.Join(w.library.Path, oldFolder), plain)
+		},
+		"the old one lies in the new one": func(w *world) model.Library {
+			return w.another(filepath.Dir(w.library.Path), filepath.Base(w.library.Path)+"/"+inFolders)
+		},
+		"the new one is a link": func(w *world) model.Library {
+			link := w.library.Path + "-link"
+			w.must(os.Symlink(w.library.Path, link))
+			return w.another(link, inFolders)
+		},
+		"the old one is a link": func(w *world) model.Library {
+			folder := w.library.Path
+			w.library.Path = folder + "-link"
+			w.must(os.Symlink(folder, w.library.Path))
+			w.must(w.store.UpdateLibrary(w.t.Context(), w.library))
+			return w.another(folder, inFolders)
+		},
+	} {
+		for _, isGone := range []bool{false, true} {
+			t.Run(name+map[bool]string{true: ", its video gone"}[isGone], func(t *testing.T) {
+				t.Parallel()
+				w, show, ids := apart(t, "a")
+				video := w.media(ids[0])
+				unlock := w.lock(oldFolder)
+				if _, err := w.queue.Delete(t.Context(), ids[0]); err != nil {
+					t.Fatal(err)
+				}
+				unlock()
+				if isGone {
+					w.must(os.Remove(video))
+				}
+				first := overlap(w)
+				w.again(w.filmsVideo("a", time.Now()))
+				w.start()
+				w.untilHave(show, "a")
+				w.untilReplaced(ids[0])
+				w.must(w.stop())
+				w.queue.tidy(t.Context(), true)
+				if videosIn(t, first.Path) != 1 {
+					t.Error("the new copy was deleted")
+				}
+				files, err := w.store.ListFiles(t.Context(), ids[0])
+				w.must(err)
+				for _, file := range files {
+					if _, err := os.Stat(filepath.Join(w.library.Path, file.Path)); err != nil || file.LibraryID != w.library.ID {
+						t.Errorf("on record in library %d: %v", file.LibraryID, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+// Whether an old file is one of the new copy cannot be told while the library of that is away.
+func TestEarlierCopyWaitsForTheOtherLibrary(t *testing.T) {
+	t.Parallel()
+	w, show, ids := apart(t, "a")
+	unlock := w.lock(oldFolder)
+	if _, err := w.queue.Delete(t.Context(), ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	first := w.another(filepath.Join(w.dir, "another"), "{title} [{id}]")
+	w.again(w.filmsVideo("a", time.Now()))
+	w.start()
+	w.untilHave(show, "a")
+	w.must(w.stop())
+	unlock()
+	marker := filepath.Join(w.library.Path, filing.MarkerName)
+	old, err := w.store.FilesToRemove(t.Context(), ids[0])
+	w.must(err)
+	wantAll := func(when string) {
+		t.Helper()
+		w.queue.tidy(t.Context(), true)
+		if w.wantOld(ids[0], len(old)); videosIn(t, first.Path) != 1 || len(old) == 0 {
+			t.Errorf("%s: deleted without a look at the other library", when)
+		}
+	}
+	w.must(os.Rename(marker, marker+".away"))
+	wantAll("not mounted")
+	w.must(os.Rename(marker+".away", marker))
+	// A disk that does not answer would hold up whoever looks, and with it all filing.
+	w.queue.beginCheck(w.library.ID, &libraryCheck{done: make(chan struct{}), isLate: true})
+	wantAll("no answer")
+	w.queue.health.mu.Lock()
+	delete(w.queue.health.checking, w.library.ID)
+	w.queue.health.mu.Unlock()
+	w.queue.tidy(t.Context(), true)
+	if w.wantOld(ids[0], 0); videosIn(t, first.Path) != 0 {
+		t.Error("the first copy is still there")
+	}
+	if _, err := os.Stat(w.media(ids[0])); err != nil {
+		t.Error(err)
+	}
+}
+
+// Someone deletes the video at the very moment that files of an earlier copy were deleted.
+func TestDeletedWhileTheEarlierCopyGoes(t *testing.T) {
+	t.Parallel()
+	w, show, ids := apart(t, "a")
+	unlock := w.lock(oldFolder)
+	if _, err := w.queue.Delete(t.Context(), ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	w.elsewhere()
+	w.again(w.filmsVideo("a", time.Now()))
+	w.start()
+	w.untilHave(show, "a")
+	w.must(w.stop())
+	unlock()
+	w.at("removed", func() { w.must(w.store.DeleteItem(t.Context(), ids[0])) })
+	w.queue.tidy(t.Context(), true)
+	left := w.under(newFolder)
+	if w.wantOld(ids[0], len(left)); len(left) == 0 || len(w.under(oldFolder)) != 0 {
+		t.Errorf("on disk %q", w.tree())
+	}
+	w.queue.tidy(t.Context(), true)
+	if len(w.tree()) != 0 {
+		t.Errorf("left behind %q", w.tree())
+	}
+}
+
+// Subtitles that someone asked for later do not come with a new copy. Beside it, under its name, they stay its own.
+// Nobody deleted a video that is only missing, so whatever is left of it stays.
+func TestSubtitlesWhenAVideoIsFetchedAgain(t *testing.T) {
+	t.Parallel()
+	for name, test := range map[string]struct{ isDeleted, moves bool }{
+		"missing":                    {false, false},
+		"missing, to another folder": {false, true},
+		"deleted":                    {true, false},
+		"deleted, to another folder": {true, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w, show, ids := apart(t, "a")
+			w.fake.OnSubs("a", writeSubs)
+			w.start()
+			w.must(w.queue.GetSubtitles(t.Context(), ids[0], english))
+			w.until("the subtitles", func() bool { return w.isThere(oldFolder + "/Video a [a].en.srt") })
+			w.untilJob(store.Item{ID: ids[0]}, model.JobDone)
+			w.restart()
+			if test.isDeleted {
+				unlock := w.lock(oldFolder)
+				if _, err := w.queue.Delete(t.Context(), ids[0]); err != nil {
+					t.Fatal(err)
+				}
+				unlock()
+			} else {
+				w.must(os.Remove(w.media(ids[0])))
+				w.must(w.store.MarkMissing(t.Context(), ids[0]))
+			}
+			before := w.under(oldFolder)
+			if test.moves {
+				w.elsewhere()
+			}
+			w.again(w.filmsVideo("a", time.Now()))
+			w.start()
+			w.untilHave(show, "a")
+			w.untilReplaced(ids[0])
+			w.must(w.stop())
+			w.queue.tidy(t.Context(), true)
+
+			isThere := w.isThere(oldFolder + "/Video a [a].en.srt")
+			if isThere != (!test.isDeleted || !test.moves) {
+				t.Errorf("its subtitles are there: %v; on disk %q", isThere, w.tree())
+			}
+			if test.moves && !test.isDeleted && !slices.Equal(w.under(oldFolder), before) {
+				t.Errorf("of the first copy there is %q, want %q", w.under(oldFolder), before)
+			}
+			files, err := w.store.ListFiles(t.Context(), ids[0])
+			w.must(err)
+			isRecorded := slices.ContainsFunc(files, func(file store.File) bool { return file.Kind == string(filing.FileSubtitle) && !file.Found })
+			if isRecorded == test.moves {
+				t.Errorf("its subtitles are on record: %v", isRecorded)
+			}
+			if !test.moves {
+				if _, err := w.queue.Delete(t.Context(), ids[0]); err != nil || len(w.tree()) != 0 {
+					t.Errorf("%v; left %q", err, w.tree())
+				}
+			}
+		})
+	}
+}

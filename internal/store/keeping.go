@@ -69,7 +69,7 @@ func listHeld(ctx context.Context, q querier, show Show, now time.Time, away []i
 				AND NOT EXISTS (SELECT 1 FROM job WHERE item_id = item.id AND state IN ('queued', 'running', 'waiting', 'needs_user')
 					AND (kind = 'download' OR state = 'running' OR EXISTS (SELECT 1 FROM filing_journal WHERE job_id = job.id)))
 				AND NOT EXISTS (SELECT 1 FROM file WHERE item_id = item.id AND kind <> 'old'
-					AND (found <> 0 AND kind = 'media' OR modified_at IS NULL OR library_id IN (`+placeholders(len(away))+`))),
+					AND (found IN (1, 2) AND kind = 'media' OR modified_at IS NULL OR library_id IN (`+placeholders(len(away))+`))),
 			COALESCE(? > 0 AND item.arrived_at < ?
 				AND item.arrived_at >= MAX(show.subscribed_at, item.created_at, COALESCE(item.published_at, 0)), 0)
 		FROM show JOIN item ON item.id IN (SELECT item_id FROM show_entry WHERE show_id = ? AND wanted = 1)
@@ -267,13 +267,9 @@ func (s *Store) DeleteItem(ctx context.Context, id int64) error {
 	return nil
 }
 
-// bury also forgets how far the video was watched, so that it starts afresh if someone asks for it again. A person has
-// settled by now that files count as dlish's of which nobody noted it: see File.IsUnsure.
+// bury also forgets how far the video was watched, so that it starts afresh if someone asks for it again.
 func (s *Store) bury(ctx context.Context, tx *sql.Tx, id int64) error {
 	if _, err := tx.ExecContext(ctx, "DELETE FROM watch WHERE item_id = ?", id); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, "UPDATE file SET found = 0 WHERE item_id = ? AND found = 2", id); err != nil {
 		return err
 	}
 	return execOne(ctx, tx, "UPDATE item SET state = 'deleted', updated_at = ? WHERE id = ? AND state <> 'deleted'",
@@ -281,7 +277,7 @@ func (s *Store) bury(ctx context.Context, tx *sql.Tx, id int64) error {
 }
 
 // BuriedItems returns the videos with files on record that are to be deleted: deleted ones, and those that still have
-// some of an earlier copy.
+// some of a copy that was deleted before.
 func (s *Store) BuriedItems(ctx context.Context) ([]int64, error) {
 	rows, err := s.db.QueryContext(ctx, "SELECT DISTINCT item.id FROM item JOIN file ON file.item_id = item.id WHERE state = 'deleted' OR kind = 'old'")
 	ids, err := collect(rows, err, func(row scanner) (id int64, err error) {
@@ -298,37 +294,46 @@ func (s *Store) BuriedItems(ctx context.Context) ([]int64, error) {
 const toRemove = "(kind = 'old' OR " + isBuried + ")"
 
 // FilesToRemove returns those files of an item that are to be deleted: all of a deleted video, and otherwise those of
-// an earlier copy. Where nobody noted whether dlish wrote one, and nobody has deleted the video since, it counts as Found.
+// a copy that was deleted before the present one was filed.
 func (s *Store) FilesToRemove(ctx context.Context, itemID int64) ([]File, error) {
 	files, err := filesWhere(ctx, s.db, itemID, toRemove)
 	if err != nil {
 		return nil, fmt.Errorf("looking for files of item %d to delete: %w", itemID, err)
 	}
-	for i, file := range files {
-		files[i].Found = file.Found || file.Kind == FileOld && file.IsUnsure
-	}
 	return files, nil
 }
 
-// MayBeSame returns the paths of files that stay and could be the very same one as an old file, under a name that only
-// the disk takes for equal, such as one in other capitals: those of its own video, and any others of its size.
-func (s *Store) MayBeSame(ctx context.Context, itemID int64, old File) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT rel_path FROM file
-		WHERE library_id = ? AND rel_path <> ? AND (item_id = ? AND kind <> 'old' OR item_id <> ? AND size = ?)`,
-		old.LibraryID, old.Path, itemID, itemID, old.Size)
-	paths, err := collect(rows, err, func(row scanner) (path string, err error) {
-		err = row.Scan(&path)
-		return path, err
+// MayBeSame returns the files that stay and could be the very same one on disk as an old file: those of its own video,
+// and any others of its size. An old file goes only if its size is as recorded, so one of another size cannot be it.
+// Names do not tell, and nor does the library: a disk can take two names for equal, and the folder of one library can lie
+// in that of another or be a link to it.
+func (s *Store) MayBeSame(ctx context.Context, itemID int64, old File) ([]File, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT library_id, rel_path FROM file
+		WHERE NOT (library_id = ? AND rel_path = ?) AND (item_id = ? OR size = ?) AND NOT `+toRemove,
+		old.LibraryID, old.Path, itemID, old.Size)
+	files, err := collect(rows, err, func(row scanner) (file File, err error) {
+		err = row.Scan(&file.LibraryID, &file.Path)
+		return file, err
 	})
 	if err != nil {
 		return nil, fmt.Errorf("looking for other names of %s: %w", old.Path, err)
 	}
-	return paths, nil
+	return files, nil
 }
 
-// ForgetFiles drops the records of what FilesToRemove returned, once those files are gone or given up.
-func (s *Store) ForgetFiles(ctx context.Context, itemID int64) error {
-	if _, err := s.db.ExecContext(ctx, "DELETE FROM file WHERE item_id = ? AND "+toRemove, itemID); err != nil {
+// ForgetFiles drops the records of these files of an item, once they are gone or given up. It leaves any others, as
+// someone may have deleted the video meanwhile, and then the rest of its files are still there.
+func (s *Store) ForgetFiles(ctx context.Context, itemID int64, files []File) error {
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		for _, file := range files {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM file WHERE item_id = ? AND library_id = ? AND rel_path = ?",
+				itemID, file.LibraryID, file.Path); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
 		return fmt.Errorf("forgetting the files of item %d: %w", itemID, err)
 	}
 	return nil

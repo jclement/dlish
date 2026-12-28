@@ -536,11 +536,19 @@ func (s *Store) StoppedMissing(ctx context.Context) ([]int64, error) {
 }
 
 // MarkFound records that the files of a missing video are there after all. Look at the disk first. It is not new,
-// so its times stay. Its library is that of the files, as someone may have asked for it in another one since.
+// so its times stay. Its library is that of the files, as someone may have asked for it in another one since. If it was
+// deleted once, that no longer holds for these files.
 func (s *Store) MarkFound(ctx context.Context, itemID int64) error {
-	if _, err := s.db.ExecContext(ctx, `UPDATE item SET state = 'have',
-			library_id = COALESCE((SELECT library_id FROM file WHERE item_id = item.id AND kind = 'media'), library_id)
-		WHERE id = ? AND state = 'missing'`, itemID); err != nil {
+	if err := s.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE file SET found = 0 WHERE item_id = ? AND found = 3 AND kind <> 'old'
+				AND EXISTS (SELECT 1 FROM item WHERE id = item_id AND state = 'missing')`, itemID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE item SET state = 'have',
+				library_id = COALESCE((SELECT library_id FROM file WHERE item_id = item.id AND kind = 'media'), library_id)
+			WHERE id = ? AND state = 'missing'`, itemID)
+		return err
+	}); err != nil {
 		return fmt.Errorf("marking item %d as found: %w", itemID, err)
 	}
 	return nil

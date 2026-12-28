@@ -225,29 +225,32 @@ func librariesOf(files []store.File) []int64 {
 
 // removeFiles deletes what is on record of a deleted video, and then the record. If someone asked for the video again
 // meanwhile, its files stay until a new copy is filed, which may turn out to be the same ones. Of a video that has a
-// new copy it deletes what is left of the earlier one.
+// new copy it deletes what is left of the one that was deleted.
 func (q *Queue) removeFiles(ctx context.Context, itemID int64) (Deleted, error) {
+	var deleted Deleted
+	away, err := q.awayForOld(ctx, itemID) // before the lock, as a dead disk takes a while
+	if err != nil {
+		return deleted, err
+	}
 	// Nothing may be filed meanwhile: it could be this video, or go to the folder that is now empty.
 	q.shelves.Lock()
 	defer q.shelves.Unlock()
-	var deleted Deleted
 	recorded, err := q.Store.FilesToRemove(ctx, itemID)
 	if err != nil {
 		return deleted, err
 	}
-	for _, id := range librariesOf(recorded) {
+	unused, err := q.withoutUsed(ctx, itemID, recorded, away)
+	if err != nil {
+		return deleted, err
+	}
+	for _, id := range librariesOf(unused) {
 		library, err := q.Store.GetLibrary(ctx, id)
 		if err != nil {
 			return deleted, err
 		}
 		var files []filing.File
-		for _, file := range recorded {
-			if file.LibraryID != id {
-				continue
-			}
-			if isInUse, err := q.isInUse(ctx, library, itemID, file); err != nil {
-				return deleted, err
-			} else if !isInUse {
+		for _, file := range unused {
+			if file.LibraryID == id {
 				files = append(files, asFiled(file))
 			}
 		}
@@ -260,19 +263,70 @@ func (q *Queue) removeFiles(ctx context.Context, itemID int64) (Deleted, error) 
 			return deleted, err
 		}
 	}
-	return deleted, q.Store.ForgetFiles(ctx, itemID)
+	q.crashAt("removed")
+	return deleted, q.Store.ForgetFiles(ctx, itemID, recorded)
 }
 
-// isInUse reports whether a file of an earlier copy is on disk the same as one that stays.
-func (q *Queue) isInUse(ctx context.Context, library model.Library, itemID int64, file store.File) (bool, error) {
-	if file.Kind != store.FileOld {
-		return false, nil
+// hasOld reports whether files of a deleted copy of a video are still to go. If that cannot be read, the regular round
+// finds them.
+func (q *Queue) hasOld(ctx context.Context, itemID int64) bool {
+	files, err := q.Store.FilesToRemove(ctx, itemID)
+	return err == nil && slices.ContainsFunc(files, func(file store.File) bool { return file.Kind == store.FileOld })
+}
+
+// awayForOld returns the libraries that are away if a video has old files, which are compared with others. Without any
+// it does not look, so that a dead disk holds up no other deletion.
+func (q *Queue) awayForOld(ctx context.Context, itemID int64) ([]int64, error) {
+	if !q.hasOld(ctx, itemID) {
+		return nil, nil
 	}
-	others, err := q.Store.MayBeSame(ctx, itemID, file)
-	if err != nil {
-		return false, err
+	return q.awayLibraries(ctx)
+}
+
+// withoutUsed leaves out the old files that are on disk the same as one that stays, in whatever library. It returns an
+// error if that cannot be told now, and then nothing may be deleted.
+func (q *Queue) withoutUsed(ctx context.Context, itemID int64, recorded []store.File, away []int64) (unused []store.File, err error) {
+	for _, file := range recorded {
+		if file.Kind != store.FileOld {
+			unused = append(unused, file)
+			continue
+		}
+		others, err := q.Store.MayBeSame(ctx, itemID, file)
+		if err != nil {
+			return nil, err
+		}
+		places, err := q.placesOf(ctx, append(others, file), away)
+		if err != nil {
+			return nil, err
+		}
+		last := len(places) - 1
+		if isUsed, err := filing.IsAny(places[last], places[:last]); err != nil {
+			return nil, err
+		} else if !isUsed {
+			unused = append(unused, file)
+		}
 	}
-	return filing.IsAny(library, file.Path, others)
+	return unused, nil
+}
+
+// placesOf says where files are. It returns an error if one is in a library that is away.
+func (q *Queue) placesOf(ctx context.Context, files []store.File, away []int64) ([]filing.Place, error) {
+	libraries := map[int64]model.Library{}
+	for _, id := range librariesOf(files) {
+		library, err := q.Store.GetLibrary(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if slices.Contains(away, id) {
+			return nil, fmt.Errorf("comparing with the files of library %q: %w", library.Name, filing.ErrNotMounted)
+		}
+		libraries[id] = library
+	}
+	places := make([]filing.Place, len(files))
+	for i, file := range files {
+		places[i] = filing.Place{Library: libraries[file.LibraryID], Path: file.Path}
+	}
+	return places, nil
 }
 
 // ---- What subscriptions keep ----
@@ -331,7 +385,10 @@ func (q *Queue) finishDeleting(ctx context.Context) error {
 		if slices.ContainsFunc(librariesOf(files), func(id int64) bool { return slices.Contains(away, id) }) {
 			continue
 		}
-		if _, err := q.removeFiles(ctx, id); err != nil {
+		if _, err := q.removeFiles(ctx, id); errors.Is(err, filing.ErrNotMounted) {
+			slog.Info("an earlier copy of a video waits for a library that is away", "item", id, "error", err)
+			continue
+		} else if err != nil {
 			failures = append(failures, fmt.Errorf("item %d: %w", id, err))
 			continue
 		}
