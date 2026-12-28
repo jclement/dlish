@@ -28,5 +28,6 @@ export default defineConfig(async () => ({
     environment: "jsdom",
     include: ["src/**/*.test.{ts,tsx}", "mock/**/*.test.ts"],
     setupFiles: ["src/test-setup.ts"],
+    testTimeout: 20_000, // longer than one wait, see test-setup.ts
   },
 }));

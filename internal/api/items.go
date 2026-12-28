@@ -447,6 +447,16 @@ func (s *Server) status(ctx context.Context) (Status, error) {
 		status.Libraries = append(status.Libraries, LibraryHealth{
 			LibraryID: library.ID, Problem: state.Problem, FreeBytes: state.FreeBytes, TotalBytes: state.TotalBytes})
 	}
+	report, err := s.Store.MoveReport(ctx)
+	if err != nil {
+		return Status{}, err
+	}
+	if report.Total > 0 {
+		status.Moving = &Moving{Deferred: report.Deferred, Total: report.Total, Moved: report.Moved, Waiting: report.Waiting, Problems: orEmpty(report.Problems)}
+		if report.Waiting > 0 {
+			status.Moving.Problem = s.Queue.MoveProblem()
+		}
+	}
 	status.Deleting, err = s.deleting(ctx)
 	return status, err
 }

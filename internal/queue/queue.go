@@ -81,13 +81,20 @@ type Queue struct {
 	wakeChecks chan struct{}
 	wakeTidy   chan struct{}
 	wakeDelete chan struct{}
-	// shelves is held for reading while files go into a library, and for writing while some are deleted.
-	shelves sync.RWMutex
-	workers sync.WaitGroup
+	// shelves is held for reading while files go into a library, and for writing while some are deleted or re-filed.
+	shelves  sync.RWMutex
+	moveDisk filing.MoveFS
+	workers  sync.WaitGroup
 
-	mu       sync.Mutex // guards the fields below
-	runs     map[int64]*run
-	siteFree map[string]time.Time // when a site's next job may start
+	mu            sync.Mutex // guards the fields below
+	deletingMoves map[int64]int
+	viewers       map[int64]int
+	moving        map[int64]chan struct{}
+	switching     map[int64]bool
+	rechecking    map[int64]bool
+	moveProblem   string
+	runs          map[int64]*run
+	siteFree      map[string]time.Time // when a site's next job may start
 	// searchFree is when a site's next search for subtitles that is one of many may start.
 	searchFree map[string]time.Time
 	paused     bool
@@ -163,6 +170,7 @@ func (q *Queue) Run(ctx context.Context) error {
 	q.workers.Go(func() { q.checkShows(background) })
 	q.workers.Go(func() { q.keepTidy(background) })
 	q.workers.Go(func() { q.keepDeleting(background) })
+	q.workers.Go(func() { q.keepMoving(background) })
 	for ctx.Err() == nil {
 		next := q.fill(ctx)
 		select {

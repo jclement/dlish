@@ -15,6 +15,16 @@ that Jellyfin reads without a plugin.
   title first, and a file you put in or changed yourself stays, always.
 - **Libraries and rules.** "If the channel is X or Y, file it in Kids." First match wins, and dlish
   always shows which rule matched and why.
+- **Move videos.** Open a library or show, or select videos in Watch and choose Move.
+  Review the old and new paths before applying current names, current rules or a different library.
+  The preview lists sidecars and show artwork too. Between libraries, leave room for a copy of
+  the largest video and its sidecars. dlish compares the copies before removing originals and
+  keeps earlier NFOs and show artwork with no new home in `.dlish`. Stop finishes videos in
+  progress. **Stop trying all paused moves** undoes unfinished moves when possible. If either
+  disk is away during a copy between libraries, dlish leaves all files alone, including partial
+  copies. The report names the video on record and any other paths to check. A local rename
+  may need to wait for its disk. dlish keeps your position.
+  Other players may forget it.
 - **An archive that outlives the app.** Video, metadata, artwork and subtitles as ordinary files.
 - **Watch it here.** Shows and videos with pictures, a player that goes on where you stopped, on any
   device, with captions, chapters and the next episode. Every current browser can play every video.

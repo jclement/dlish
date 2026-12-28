@@ -16,8 +16,9 @@ import (
 
 // Request is what filing needs to know about one video.
 type Request struct {
-	Library model.Library
-	Media   model.Media
+	CompleteFolder bool // the episode may already be in place while its show still needs moving
+	Library        model.Library
+	Media          model.Media
 	// Playlist is set when the video belongs to a playlist or channel listing. In a show library a
 	// playlist becomes the series, in place of the video's channel. A channel listing names the series
 	// too, so that a video made with someone else stays in the show it was listed in.
@@ -46,9 +47,20 @@ const (
 // Move takes one staged file to its place. Paths use "/" and are relative: From to the job's
 // staging folder, To to the library.
 type Move struct {
-	From string   `json:"from"`
-	To   string   `json:"to"`
-	Kind FileKind `json:"kind"`
+	// During a library move, a temporary name can hold the old NFO or a case-only rename.
+	Index      int      `json:"transfer,omitempty"`
+	Retired    bool     `json:"retired,omitempty"`
+	Removed    bool     `json:"removed,omitempty"`
+	Changed    int64    `json:"changed,omitempty"`
+	Retire     string   `json:"retire,omitempty"`
+	Incomplete bool     `json:"incomplete,omitempty"`
+	Digest     string   `json:"digest,omitempty"`
+	Linked     bool     `json:"linked,omitempty"`
+	Temporary  bool     `json:"temporary,omitempty"`
+	Copy       bool     `json:"copy,omitempty"`
+	From       string   `json:"from"`
+	To         string   `json:"to"`
+	Kind       FileKind `json:"kind"`
 	// Shared files belong to the whole show. Whichever video arrives first supplies them.
 	Shared bool `json:"shared,omitempty"`
 	// KeepExisting leaves a file that is already at To alone instead of failing.
@@ -57,6 +69,7 @@ type Move struct {
 	// Found is set when a file was at To before this job came to it.
 	Found bool `json:"found,omitempty"`
 
+	PlacedAt time.Time `json:"placed_at,omitzero"`
 	modified time.Time // read from the disk once the file is in place
 	content  []byte    // for files dlish writes itself
 }

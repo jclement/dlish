@@ -125,7 +125,7 @@ func (s *Store) UpdateLibrary(ctx context.Context, library model.Library) error 
 	err := checkLibraryPath(library.Path)
 	if err == nil {
 		err = execOne(ctx, s.db, `UPDATE library SET name = ?, path = ?, layout = ?, template = ?, profile_id = ?, jellyfin_path = ?
-			WHERE id = ?`, library.Name, library.Path, library.Layout, library.Template, library.ProfileID, library.JellyfinPath, library.ID)
+			WHERE id = ? AND (path=? OR NOT EXISTS(SELECT 1 FROM refile WHERE source=library.id OR target=library.id))`, library.Name, library.Path, library.Layout, library.Template, library.ProfileID, library.JellyfinPath, library.ID, library.Path)
 	}
 	if err != nil {
 		return fmt.Errorf("updating library %q: %w", library.Name, err)
@@ -200,7 +200,7 @@ func (s *Store) TotalsByLibrary(ctx context.Context) (map[int64]LibraryTotals, e
 func (s *Store) LibraryBusy(ctx context.Context, id int64) (busy bool, err error) {
 	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM item JOIN job ON job.item_id = item.id
 		WHERE library_id = ? AND job.state IN ('queued', 'running', 'waiting', 'needs_user')
-			AND (job.kind <> 'subtitles' OR job.state = 'running' OR EXISTS (SELECT 1 FROM filing_journal WHERE job_id = job.id)))`, id).Scan(&busy); err != nil {
+			AND (job.kind <> 'subtitles' OR job.state = 'running' OR EXISTS (SELECT 1 FROM filing_journal WHERE job_id = job.id))) OR EXISTS(SELECT 1 FROM refile WHERE source=? OR target=?)`, id, id, id).Scan(&busy); err != nil {
 		return false, fmt.Errorf("looking for downloads into library %d: %w", id, err)
 	}
 	return busy, nil

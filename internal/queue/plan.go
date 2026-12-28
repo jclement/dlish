@@ -202,8 +202,50 @@ func (q *Queue) wantAgain(ctx context.Context, item store.Item, media model.Medi
 // CheckStillThere looks for the video of an item dlish has, and marks it missing if it is gone. If
 // the library is not mounted it changes nothing.
 func (q *Queue) CheckStillThere(ctx context.Context, item store.Item) (store.Item, error) {
+	// A request can arrive in the middle of deletion, while shelves is
+	// already locked. During a move the old path can also be missing
+	// temporarily. Leave the record alone until the shelves are stable.
 	if item.State != model.ItemHave {
 		return item, nil
+	}
+	if !q.shelves.TryRLock() {
+		q.recheckLater(ctx, item.ID)
+		return item, nil
+	}
+	defer q.shelves.RUnlock()
+	return q.checkFile(ctx, item)
+}
+
+// Coalesce requests without waiting recursively on the deletion lock.
+func (q *Queue) recheckLater(ctx context.Context, id int64) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.rechecking == nil {
+		q.rechecking = map[int64]bool{}
+	}
+	if q.rechecking[id] {
+		return
+	}
+	q.rechecking[id] = true
+	go func() {
+		defer func() { q.mu.Lock(); delete(q.rechecking, id); q.mu.Unlock() }()
+		q.shelves.RLock()
+		defer q.shelves.RUnlock()
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		defer cancel()
+		item, err := q.Store.GetItem(ctx, id)
+		if err != nil || item.State != model.ItemHave {
+			return
+		}
+		if now, err := q.checkFile(ctx, item); err == nil && now.State == model.ItemMissing {
+			q.Changes.Item(id)
+		}
+	}()
+}
+
+func (q *Queue) checkFile(ctx context.Context, item store.Item) (store.Item, error) {
+	if pending, err := q.Store.PendingRename(ctx, item.ID); err != nil || pending {
+		return item, err
 	}
 	files, err := q.Store.ListFiles(ctx, item.ID)
 	if err != nil {
@@ -220,6 +262,9 @@ func (q *Queue) CheckStillThere(ctx context.Context, item store.Item) (store.Ite
 		_, statErr := os.Lstat(filepath.Join(library.Path, filepath.FromSlash(file.Path)))
 		if !errors.Is(statErr, os.ErrNotExist) || filing.CheckMounted(library.Path) != nil {
 			return item, nil
+		}
+		if pending, err := q.Store.PendingRename(ctx, item.ID); err != nil || pending {
+			return item, err
 		}
 		if err := q.Store.MarkMissing(ctx, item.ID); err != nil {
 			return item, err

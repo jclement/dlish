@@ -66,6 +66,7 @@ func listHeld(ctx context.Context, q querier, show Show, now time.Time, away []i
 				AND (? OR EXISTS (SELECT 1 FROM watch WHERE item_id = item.id AND watched_at IS NOT NULL))
 				AND NOT EXISTS (SELECT 1 FROM watch WHERE item_id = item.id AND updated_at > ?)
 				AND NOT EXISTS (SELECT 1 FROM show_entry WHERE item_id = item.id AND show_id <> show.id AND wanted = 1)
+                AND NOT EXISTS (SELECT 1 FROM refile WHERE item_id=item.id AND started=1 AND outcome='')
 				AND NOT EXISTS (SELECT 1 FROM job WHERE item_id = item.id AND state IN ('queued', 'running', 'waiting', 'needs_user')
 					AND (kind = 'download' OR state = 'running' OR EXISTS (SELECT 1 FROM filing_journal WHERE job_id = job.id)))
 				AND NOT EXISTS (SELECT 1 FROM file WHERE item_id = item.id AND kind <> 'old'
@@ -269,6 +270,13 @@ func (s *Store) DeleteItem(ctx context.Context, id int64) error {
 
 // bury also forgets how far the video was watched, so that it starts afresh if someone asks for it again.
 func (s *Store) bury(ctx context.Context, tx *sql.Tx, id int64) error {
+	var pending bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM refile WHERE item_id=? AND started=1 AND outcome='')", id).Scan(&pending); err != nil {
+		return err
+	}
+	if pending {
+		return ErrJobOpen
+	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM watch WHERE item_id = ?", id); err != nil {
 		return err
 	}

@@ -172,6 +172,12 @@ func (s *Server) getFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	done, ok := s.Queue.Playing(id)
+	if !ok {
+		writeError(w, conflict("This video is moving. Try again in a moment."))
+		return
+	}
+	defer time.AfterFunc(30*time.Second, done) // keep the claim between range or piece requests
 	source, err := s.openVideo(r.Context(), id)
 	if err != nil {
 		writeError(w, err)
@@ -300,6 +306,12 @@ func (s *Server) servePieces(w http.ResponseWriter, r *http.Request, serve func(
 		writeError(w, err)
 		return
 	}
+	done, ok := s.Queue.Playing(id)
+	if !ok {
+		writeError(w, conflict("This video is moving. Try again in a moment."))
+		return
+	}
+	defer time.AfterFunc(30*time.Second, done) // keep the claim between range or piece requests
 	source, err := s.openVideo(r.Context(), id)
 	if err != nil {
 		writeError(w, err)

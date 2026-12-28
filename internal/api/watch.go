@@ -221,6 +221,10 @@ func (s *Server) putProgress(_ http.ResponseWriter, r *http.Request) (any, error
 	if !(report.PositionSeconds >= 0 && report.PositionSeconds <= limit && report.DurationSeconds >= 0 && report.DurationSeconds <= limit) {
 		return nil, invalid("That is not a time in a video.")
 	}
+	// A browser can buffer the whole file well before it finishes playing.
+	if done, ok := s.Queue.Playing(id); ok {
+		time.AfterFunc(30*time.Second, done)
+	}
 	watched, err := s.Store.SaveProgress(r.Context(), id, inDuration(report.PositionSeconds), inDuration(report.DurationSeconds))
 	return ProgressSaved{Watched: watched}, err
 }

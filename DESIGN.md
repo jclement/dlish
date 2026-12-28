@@ -45,8 +45,8 @@ someone changing the code. Keep it true: a change that moves a boundary edits th
 3. **Staging is `<library>/.dlish/<job>-<video hash>/`,** so the final rename stays on one filesystem.
    Sidecars move first and the video last.
 4. **Never overwrite, never delete without being asked.** A library whose `.dlish-library` marker is
-   absent is treated as unmounted: change nothing. `filing.Remove` is the only thing that deletes a
-   filed video or a file of its show. See "How a video is deleted" and "How a show is deleted".
+   absent is treated as unmounted: change nothing. `filing.Remove` handles deletion. After an agreed
+   move, `filing.MoveFS.RemoveOriginal` checks the new copy before removing the earlier one. See "How a video is deleted" and "How a show is deleted".
 5. **Routing explains itself.** Evaluation returns a verdict for every rule, not only the winner.
 6. **Secrets** (cookies, API keys) never appear in logs, API responses, exports, `info.json` or media
    files.
@@ -172,6 +172,50 @@ nobody wanted, because that is how a check knows what is new.
   video has the site's own season and episode uses those. `series` keeps the choice for good, and a
   taken or missing number gets the next free one of its season. Season 0 is specials, filed in
   `Season 00`. An episode number without a season means nothing.
+
+## How an existing video moves
+
+- **Preview and agreement.** `queue.PlanMove` lists the paths, sidecars, shared files, NFO
+  rewrites and refusals. A saved show keeps its library even after a one-time download or
+  unsubscribe. Individual links use the first matching rule. An explicit target overrides both.
+  A yes repeats the preview and checks a digest of the ordered plan and answer. A change
+  returns a fresh question. Episode allocation during preview rolls back.
+- **One worker per pair of free libraries.** Moves that share either library wait their turn.
+  Stop skips unstarted videos. Playback can continue during a copy and during cleanup. The
+  worker checks for viewers and refuses new playback only around the video rename and switch.
+  The durable started flag protects the video from deletion and expiry. Other videos can still
+  expire. A missing-file check consults that flag before and after looking at the disk. Starting
+  a move takes the shelves lock briefly so it cannot start and undo during that look.
+- **Publish without replacing.** The preview checks link counts and space for copies. Check
+  again before copying. Probe exclusive rename or a hard link with provable identity on both
+  disks. Probe names derive from the journal under `.dlish` so a retry can clean those exact
+  names. Log both ends before a rename. A case change takes two hops. A pending rename
+  normally needs one matching end. Two names require a logged link attempt and proof of
+  identity. The video goes last. Only unsupported directory sync errors are tolerated.
+- **Read costs.** Local renames check size and time without reading file contents. A layout
+  change or different generated NFO length calls for new metadata. Preserve the older file
+  under `.dlish`. Between libraries, log the incomplete file before creation, hash the input
+  while copying and verify the flushed copy in one pass. A changed file or recovery can need
+  another read. The short catalog transaction checks settings, eligibility and prior records.
+  The item, arrival time and watch row survive.
+- **Cleanup and recovery.** After the switch, retire an original to its journalled private name.
+  Save that step before unlinking, so a retry never takes a later occupant of the public name.
+  Require separate single-link files, check the markers, compare byte for byte and verify the
+  digest during comparison. Save removal before advancing. A changed sidecar stays without
+  blocking the video. Before the switch, undo in reverse order and verify the survivor before
+  discarding a complete copy. If a sidecar's old name is taken, leave both files.
+- **Paused moves.** An untouched failure releases its row. An interrupted move that cannot
+  finish or undo keeps the plan, journal, phase, library references and reason in `refile`.
+  Retry after ten minutes or on request. Stop trying drops untouched work and undoes unfinished
+  publication when possible. Between libraries, if either disk is away before the switch, the old
+  names are still on record. Release the move and leave all files alone. Within one library the
+  only video may have a private name, so keep the undo request until that disk returns. After
+  the switch, release the recorded video without cleanup. Report possible paths from the journal.
+- **Whole shows.** Plan episodes first and check for remaining episodes before moving shared
+  files and again at the switch. If an episode stayed behind, a new preview can finish the
+  folder in another order. When leaving a show layout, save unchanged show files with no
+  public destination in `.dlish`. Leave changed artwork in place. Prune only empty directories
+  with a recorded identity from a successful mkdir.
 
 ## How a video is deleted
 

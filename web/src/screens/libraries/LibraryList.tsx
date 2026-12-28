@@ -1,4 +1,5 @@
 // The libraries, each opening into its own form.
+
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, type ReactNode, useState } from "react";
 import { request } from "../../api/client";
@@ -8,6 +9,7 @@ import { keys, refreshDecisions, useLibraries, useProfiles, useStatus } from "..
 import { bytes, count } from "../../lib/format";
 import { toast } from "../../ui/messages";
 import { Field, FormError, Icon, LoadError, Loading, Tape } from "../../ui/parts";
+import { Refile } from "../Refile";
 import { GetSubtitles } from "../Subtitles";
 
 const LAYOUTS: Record<Layout, [choice: string, summary: string]> = {
@@ -84,6 +86,9 @@ export function LibraryList() {
               <LibraryForm key={JSON.stringify(library)} library={library} />
               <div className="mt-3">
                 <GetSubtitles of={{ library: library.id }} />
+                <div className="mt-3">
+                  <Refile scope={{ library_id: library.id }} />
+                </div>
               </div>
             </Fold>
           ))}

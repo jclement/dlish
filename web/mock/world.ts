@@ -26,6 +26,9 @@ import type {
   ListingEntry,
   Lookup,
   LookupRequest,
+  MovePlan,
+  MoveRequest,
+  MoveScope,
   Pick,
   PickCount,
   PlannedVideo,
@@ -81,7 +84,13 @@ class Failure extends Error {
     readonly status: number,
     readonly code: string,
     message: string,
-    readonly extra: { class?: string; detail?: string; keep?: KeepPreview; delete?: DeletePlan } = {},
+    readonly extra: {
+      class?: string;
+      detail?: string;
+      keep?: KeepPreview;
+      delete?: DeletePlan;
+      move?: MovePlan;
+    } = {},
   ) {
     super(message);
   }
@@ -344,6 +353,22 @@ export class World {
   /** Moves every download on by one step. The plugin calls this each second; tests call it by hand. */
   tick() {
     this.deleteNext();
+    const move = this.moves.shift();
+    if (move && this.status.moving) {
+      const item = this.items.get(move.id);
+      if (item) {
+        item.files = filesOf(
+          item.media,
+          move.to.slice(0, move.to.lastIndexOf("/")),
+          move.to.slice(move.to.lastIndexOf("/") + 1),
+        );
+        item.library_id = move.library;
+        this.send({ type: "item", item });
+      }
+      this.status.moving.waiting--;
+      this.status.moving.moved++;
+      this.statusChanged();
+    }
     if (this.status.paused) return;
     for (const item of this.unfinished("running")) {
       const progress = item.job?.progress;
@@ -813,6 +838,47 @@ export class World {
     };
   }
 
+  private moves: Array<{ id: number; to: string; library: number }> = [];
+  private movePlan(scope: MoveScope) {
+    const items = scope.selection
+      ? this.covered(scope.selection).items
+      : [...this.items.values()].filter((i) => i.library_id === scope.library_id);
+    const plan: MovePlan = { videos: [], stay: 0, token: "" };
+    const work: typeof this.moves = [];
+    for (const item of items) {
+      if (item.state !== "have") continue;
+      const media = item.media;
+      const library =
+        scope.target ||
+        (scope.rules
+          ? decide(this.rules, { media, channelID: media.channel_id }, this.defaultLibrary().id).library_id
+          : item.library_id);
+      const dest = destinationOf(this.library(library), media);
+      const to = [dest.root, ...dest.folders, dest.file_name].join("/");
+      const from = item.files[0]?.path ?? "";
+      if (to === from) {
+        plan.stay++;
+        continue;
+      }
+      const why = item.job || item.is_doomed ? "This video is busy." : "";
+      const files = [`${from} → ${to}`];
+      if (scope.selection?.subscription_ids?.length)
+        files.push(`Move poster.jpg and tvshow.nfo to ${dest.root}`);
+      plan.videos.push({
+        id: item.id,
+        title: media.title,
+        from,
+        to: why ? "" : to,
+        why,
+        files,
+        removes: library !== item.library_id,
+      });
+      if (!why) work.push({ id: item.id, to, library });
+    }
+    plan.token = JSON.stringify(plan);
+    return { plan, work };
+  }
+
   private deletePlan(scope: DeleteScope): DeletePlan {
     const { items, ending, picked } = this.covered(scope);
     if (!items.length && !ending.length)
@@ -892,7 +958,12 @@ export class World {
     return this.statusChanged();
   }
 
-  /** Tests say here how far deleting is. */
+  /** Tests can report progress without waiting for a tick. */
+  reportMove(moving: Status["moving"]) {
+    this.status.moving = moving;
+    this.statusChanged();
+  }
+
   reportDeletion(deleting: Status["deleting"]) {
     this.status.deleting = deleting;
     this.statusChanged();
@@ -1047,6 +1118,34 @@ export class World {
         const subscription = this.shows.find(({ title }) => title === show.title);
         return { data: { ...show, ...(subscription ? { subscription_id: subscription.id } : {}) } };
       }
+      case "POST /move-preview":
+        return { data: this.movePlan(await body()).plan };
+      case "POST /moves": {
+        const { scope, token } = await body<MoveRequest>();
+        const { plan, work } = this.movePlan(scope);
+        if (plan.token !== token)
+          throw new Failure(409, "CONFLICT", "The list changed. Nothing moved.", { move: plan });
+        this.moves = work;
+        this.status.moving = { total: work.length, waiting: work.length, moved: 0, problems: [] };
+        return { data: this.statusChanged() };
+      }
+      case "POST /moves/give-up":
+        if (this.status.moving) this.status.moving.deferred = 0;
+        return { data: this.statusChanged() };
+      case "POST /moves/retry":
+        if (this.status.moving) {
+          this.status.moving.waiting += this.status.moving.deferred ?? 0;
+          this.status.moving.deferred = 0;
+          this.status.moving.problems = [];
+        }
+        return { data: this.status };
+      case "POST /moves/stop":
+        this.moves = [];
+        if (this.status.moving) this.status.moving.waiting = 0;
+        return { data: this.statusChanged() };
+      case "DELETE /moves":
+        delete this.status.moving;
+        return { data: this.statusChanged() };
       case "POST /delete-preview":
         return { data: this.deletePlan(await body()) };
       case "POST /deletions":

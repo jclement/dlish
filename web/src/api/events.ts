@@ -21,8 +21,9 @@ export function applyEvent(client: QueryClient, event: Event) {
     // the person asked, so it stays, and so do a list that someone reads before deleting and the session.
     client.invalidateQueries({
       predicate: ({ queryKey }) =>
-        ![keys.lookup[0], keys.deletePlan[0], keys.session[0]].some((kept) => kept === queryKey[0]) &&
-        isBrowsing({ queryKey }),
+        ![keys.lookup[0], keys.deletePlan[0], "move-preview", keys.session[0]].some(
+          (kept) => kept === queryKey[0],
+        ) && isBrowsing({ queryKey }),
     });
   }
   if (event.type === "status" && event.status) {

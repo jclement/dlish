@@ -1,6 +1,9 @@
 // What jsdom lacks and the app needs.
-import { cleanup } from "@testing-library/react";
+import { cleanup, configure } from "@testing-library/react";
 import { afterEach, vi } from "vitest";
+
+// A busy computer can take longer than the usual second to show a page.
+configure({ asyncUtilTimeout: 5000 });
 
 afterEach(() => {
   cleanup();

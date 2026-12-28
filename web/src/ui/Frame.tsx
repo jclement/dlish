@@ -7,6 +7,7 @@ import type { Status } from "../api/gen/api";
 import { useStatus } from "../api/queries";
 import { bytes, count, versionAge } from "../lib/format";
 import { SEARCH_BOX, TYPING } from "../lib/keys";
+import { Moving } from "../screens/Refile";
 import { Deleting } from "./Deleting";
 
 /** dlish pauses downloads below this, so that no file is cut off half way. */
@@ -184,6 +185,7 @@ export function Frame({ children }: { children: ReactNode }) {
         </div>
       </header>
       <Deleting />
+      <Moving />
       <main id="main" ref={main} tabIndex={-1}>
         {children}
       </main>

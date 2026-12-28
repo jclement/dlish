@@ -133,7 +133,15 @@ export function Selectable<T>({
 }
 
 /** What can be done with the selection. On a phone it takes the place of the navigation, under the thumb. */
-export function SelectionBar<T>({ selection, remove }: { selection: Selection<T>; remove: () => void }) {
+export function SelectionBar<T>({
+  selection,
+  remove,
+  move,
+}: {
+  selection: Selection<T>;
+  remove: () => void;
+  move: ReactNode;
+}) {
   const { picked, shown, isOn, stop, toggleAll } = selection;
   if (!isOn) return null;
   return (
@@ -141,7 +149,7 @@ export function SelectionBar<T>({ selection, remove }: { selection: Selection<T>
       aria-label="Selection"
       className="selection-bar fixed inset-x-0 bottom-0 z-20 border-t-2 border-ink bg-bg pb-[env(safe-area-inset-bottom)]"
     >
-      <div className="wrap flex h-[60px] items-center gap-2">
+      <div className="wrap flex min-h-[60px] flex-wrap items-center gap-1 py-1 sm:gap-2">
         <button type="button" className="btn btn-text -ml-2" onClick={stop}>
           Cancel
         </button>
@@ -153,6 +161,7 @@ export function SelectionBar<T>({ selection, remove }: { selection: Selection<T>
             ? "None"
             : `All ${shown.length.toLocaleString("en")}`}
         </button>
+        {move}
         <button type="button" className="btn btn-go" disabled={!picked.length} onClick={remove}>
           Delete
         </button>

@@ -18,6 +18,7 @@ import { bytes, count, published } from "../lib/format";
 import { toast } from "../ui/messages";
 import { FormError, Loading } from "../ui/parts";
 import { type Selection, SelectionBar } from "../ui/selecting";
+import { Refile } from "./Refile";
 
 /** A press meant for what was here before must not delete anything. */
 const REST_MS = 600;
@@ -37,6 +38,14 @@ export function DeleteSelected<T>({
   return (
     <>
       <SelectionBar
+        move={
+          <Refile
+            compact
+            disabled={!picked.length}
+            scope={{ selection: scopeOf(picked) }}
+            started={selection.stop}
+          />
+        }
         selection={selection}
         remove={() => ask({ scope: scopeOf(picked), name: nameOf(picked) })}
       />
