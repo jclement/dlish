@@ -152,6 +152,6 @@ func (s *Server) deleting(ctx context.Context) (*Deleting, error) {
 		return nil, err
 	}
 	ended, err := s.Store.EndedShows(ctx)
-	return &Deleting{Total: deletion.Total, Waiting: deletion.Waiting, Kept: deletion.Kept, Unseen: deletion.Unseen, Stopped: deletion.Stopped,
-		Stuck: deletion.Stuck, Unsubscribed: orEmpty(ended), Problem: problem}, err
+	return &Deleting{Total: deletion.Total, Waiting: deletion.Waiting, Kept: deletion.Kept, Unseen: deletion.Unseen,
+		Listed: deletion.Listed, Stopped: deletion.Stopped, Stuck: deletion.Stuck, Unsubscribed: orEmpty(ended), Problem: problem}, err
 }

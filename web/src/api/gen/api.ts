@@ -86,6 +86,7 @@ export interface Deleting {
   waiting: number /* int */; // still to go
   kept: number /* int */; // stayed after all, as their file was changed or moved meanwhile
   unseen: number /* int */; // stayed, as dlish could not look at their files
+  listed: number /* int */; // stayed, as a subscription came to want them by itself meanwhile
   stopped: number /* int */; // stayed, as someone stopped the deleting before their turn
   stuck: number /* int */; // files that could not be deleted yet; dlish tries again by itself
   /**

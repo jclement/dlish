@@ -124,7 +124,7 @@ interface Found {
 const isIn = (shown: ShownVideo[], video: PlannedVideo) =>
   shown.some((one) => one.item_id === video.item_id && one.key === video.key);
 
-const NONE_LEFT = { kept: 0, unseen: 0, stopped: 0, stuck: 0 };
+const NONE_LEFT = { kept: 0, unseen: 0, listed: 0, stopped: 0, stuck: 0 };
 
 export class World {
   private readonly items = new Map<number, Item>();
@@ -823,7 +823,7 @@ export class World {
       }
     this.status.deleting = this.doomed.length
       ? {
-          total: this.doomed.length,
+          total: chosen.length,
           waiting: this.doomed.length,
           unsubscribed: ending.map((show) => show.title),
           ...NONE_LEFT,

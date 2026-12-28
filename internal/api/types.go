@@ -74,6 +74,7 @@ type Deleting struct {
 	Waiting int `json:"waiting"` // still to go
 	Kept    int `json:"kept"`    // stayed after all, as their file was changed or moved meanwhile
 	Unseen  int `json:"unseen"`  // stayed, as dlish could not look at their files
+	Listed  int `json:"listed"`  // stayed, as a subscription came to want them by itself meanwhile
 	Stopped int `json:"stopped"` // stayed, as someone stopped the deleting before their turn
 	Stuck   int `json:"stuck"`   // files that could not be deleted yet; dlish tries again by itself
 	// Unsubscribed are the titles of the subscriptions that ended with it.
