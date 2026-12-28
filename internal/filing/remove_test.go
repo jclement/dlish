@@ -75,8 +75,18 @@ func TestRemoveDoesNotFollowSymlinks(t *testing.T) {
 	if err := errors.Join(os.Remove(video), os.Symlink(elsewhere, video)); err != nil {
 		t.Fatal(err)
 	}
-	if left, err := Remove(library, own(result.Files)); err != nil || len(left) != 1 {
+	// Its own size must not be what saves it.
+	files := own(result.Files)
+	link, err := os.Lstat(video)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files[len(files)-1].Size = link.Size()
+	if left, err := Remove(library, files); err != nil || len(left) != 1 {
 		t.Errorf("left %+v, %v", left, err)
+	}
+	if _, err := os.Lstat(video); err != nil {
+		t.Errorf("the link itself is gone: %v", err)
 	}
 	if _, err := os.Stat(elsewhere); err != nil {
 		t.Error(err)

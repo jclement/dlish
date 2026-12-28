@@ -114,7 +114,10 @@ func TestInterruptedDelete(t *testing.T) {
 	w.open(w.dir)
 	w.must(w.store.DeleteItem(t.Context(), gone.ID))
 	w.must(w.store.DeleteItem(t.Context(), back.ID))
-	w.again("https://example.test/back") // someone changed their mind, so its files must stay
+	w.again("https://example.test/back")                                 // someone changed their mind, so its files must stay
+	if _, err := w.queue.removeFiles(t.Context(), back.ID); err != nil { // as if it was next in line
+		t.Error(err)
+	}
 	w.queue.tidy(t.Context(), true)
 	if tree := w.tree(); len(tree) == 0 || slices.ContainsFunc(tree, func(name string) bool { return !strings.Contains(name, "back") }) {
 		t.Errorf("on disk: %q", tree)
