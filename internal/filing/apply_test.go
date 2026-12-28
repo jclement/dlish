@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jclement/dlish/internal/model"
 )
@@ -149,7 +150,7 @@ func TestResumeAfterACrashAtEveryStep(t *testing.T) {
 				if err != nil {
 					t.Fatalf("crash %d, resuming: %v", crashes, err)
 				}
-				if tree := readTree(t, req.Library); !reflect.DeepEqual(tree, wantTree) || !reflect.DeepEqual(got, want) {
+				if tree := readTree(t, req.Library); !reflect.DeepEqual(tree, wantTree) || !isSameResult(t, got, want) {
 					t.Fatalf("crash %d: tree %q\nresult %+v", crashes, tree, got)
 				}
 			}
@@ -232,7 +233,7 @@ func TestNeverOverwrites(t *testing.T) {
 		if _, err := Apply(t.Context(), jobID, req, &memoryJournal{}); !errors.As(err, &already) || already.Path != base+" [dQx3].mkv" {
 			t.Fatalf("err = %v", err)
 		}
-		if last := len(already.Files) - 1; last != 4 || already.Files[last] != (File{Path: already.Path, Kind: FileMedia, Size: 9, Found: true}) {
+		if last := len(already.Files) - 1; last != 4 || timeless(t, already.Files)[last] != (File{Path: already.Path, Kind: FileMedia, Size: 9, Found: true}) {
 			t.Errorf("files there = %+v", already.Files)
 		}
 		if after := readTree(t, req.Library); after[base+" [dQx3].mkv"] != before[base+" [dQx3].mkv"] {
@@ -767,4 +768,23 @@ func TestRewrittenSidecarWithItsStagedCopy(t *testing.T) {
 			t.Error(err)
 		}
 	})
+}
+
+// timeless returns files without their times, which differ between two runs, after checking that all have one.
+func timeless(t *testing.T, files []File) []File {
+	t.Helper()
+	files = slices.Clone(files)
+	for i := range files {
+		if files[i].ModifiedAt.IsZero() {
+			t.Errorf("nobody noted when %s was changed", files[i].Path)
+		}
+		files[i].ModifiedAt = time.Time{}
+	}
+	return files
+}
+
+func isSameResult(t *testing.T, a, b Result) bool {
+	t.Helper()
+	a.Files, b.Files = timeless(t, a.Files), timeless(t, b.Files)
+	return reflect.DeepEqual(a, b)
 }

@@ -113,10 +113,13 @@ nobody wanted, because that is how a check knows what is new.
   was set by a wrong clock, and counts as now.
 - **Order.** Pasted links, then new videos from checks, then the rest of a show that was added.
   Pasting the link of a video that waits with a show moves it to the front, however old it is.
-- **Members-only videos** of a subscription are counted there and are not raised one by one.
+- **Members-only videos** of a subscription are counted there and are not raised one by one. One that is
+  left out only for that may open up later. dlish looks again after a day, then after 2, 4, 8 and so on, two
+  videos a check at most, by queueing it as if it were new (`show_entry.look_at`).
 - **Skipping** (`model.Skip`) is decided from the listing where it says enough, and again once the
   video's own page was read. What a site does not say never counts against a video. It is dropped only
-  if every show that wants it skips it, and is then noted like any other that nobody chose. New filters
+  if every show that wants it skips it. `show_entry.left_out` says why, and the subscription shows how
+  many. New filters
   apply to new and waiting videos, never to filed ones.
 - **A channel's pictures** (`queue/artwork.go`) come with the first video filed where the show's folder
   has none. They belong to the folder, so deleting videos leaves them. A failure is only logged.
@@ -133,19 +136,36 @@ nobody wanted, because that is how a check knows what is new.
   files are gone. If dlish stops in between, the next round finishes it. If someone asks for the video
   again first, nothing is deleted. Files are not filed and deleted at the same time (`Queue.shelves`).
 - **Only dlish's own files.** `file.found` marks one that was in the library before dlish came to file
-  it. That one stays, and so does one whose size has changed, a symlink, whatever else is in the folder,
-  and what the show shares. The folder goes only when it is empty.
+  it. That one stays, and so does one whose size or time has changed, a symlink, whatever else is in the
+  folder, and what the show shares. The folder goes only when it is empty. The time is read back from the
+  disk after filing, and 2 seconds of difference count as none, because FAT and some network shares round.
+- **The question comes from the same code.** `filing.Examine` says for each file what `filing.Remove` would
+  do. If no file is where dlish put it, perhaps because another disk is mounted there, nothing is deleted and
+  the record stays. Files that cannot be deleted stay on record, and the video's sheet says so until they
+  are gone.
+- **Which are the newest** (`isNewer`). Dates decide. Where they are equal or missing, the order of the
+  listing does (`show_entry.place`): the first is the newest, unless dates or episode numbers in it run the
+  other way. A new video has a place only if it was listed above all known ones. If a playlist grows at its
+  other end, its places are forgotten. A limit deletes a video only if N others are certainly newer, so one
+  whose place is unclear stays.
+- **What was told is what is saved.** Counting and deleting use one function (`findSpare`). A change of the
+  limits names the videos a person agreed to lose, and is refused with a fresh count if it would now delete
+  another. Other changes never carry the limits, so an old page cannot bring one back.
 - **What a subscription no longer keeps** is deleted every hour and after each of its downloads: beyond
-  the newest N by the date of publishing, or N days after arriving. It spares what a person asked for
+  the newest N, or N days after arriving. An arrival from before the subscription or before the video was
+  published was noted by a wrong clock and does not count. It spares what a person asked for
   (`item.asked`: pasted, moved up, or part of a list downloaded once), what another show wants, what
   came before the present subscription, what has an open download, and what is on a disk that is away.
   Paused subscriptions delete nothing. Ages count only once the machine's date has been steady for an
   hour. A video that nobody has watched here stays too, unless the subscription says it may go
   (`show.delete_unwatched`), and so does one that someone watched or marked within a day: it counts as
-  watched at 90 % and may still be playing. Files recorded before dlish noted who wrote them (`found = 2`) are left to a person.
+  watched at 90 % and may still be playing. Files recorded before dlish noted who wrote them (`found = 2`) or when they were changed are left to
+  a person. A video whose own file someone changed, replaced or moved is passed over whole, with its
+  sidecars, its record and its place on the Watch page.
 - **Nothing is left to watch.** Everything on the Watch page is an item in state `have`, so a deleted video
   is gone from it at once. Its `watch` row goes with it, and it starts afresh if it is fetched again.
-- **No download for the bin.** A video that has N newer ones already is dropped before it downloads. Its
+- **No download for the bin.** A video that a limit would delete at once is dropped before it downloads, by
+  the same rules, so not while unwatched ones stay. Its
   page is still read, because only that has the true date.
 
 ## How a video plays

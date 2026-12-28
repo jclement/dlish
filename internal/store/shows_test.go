@@ -26,9 +26,18 @@ func listed(ids ...string) []Entry {
 
 const longest = 7 * time.Hour // between two checks
 
+// keysOf is the order of a listing whose newest comes first.
+func keysOf(entries []Entry) []string {
+	keys := make([]string, len(entries))
+	for i, entry := range entries {
+		keys[i] = entry.Key()
+	}
+	return keys
+}
+
 func addShow(t *testing.T, s *Store, listing model.Listing, subscribe bool, entries []Entry) (Show, Tally) {
 	t.Helper()
-	show, tally, err := s.AddShow(t.Context(), NewShow{Listing: listing, Entries: entries, Route: Route{LibraryID: 2, Reason: "test"},
+	show, tally, err := s.AddShow(t.Context(), NewShow{Listing: listing, Entries: entries, Order: keysOf(entries), Route: Route{LibraryID: 2, Reason: "test"},
 		Subscribe: subscribe, NextCheck: s.now().Add(time.Hour)})
 	must(t, err)
 	return show, tally
@@ -141,7 +150,7 @@ func TestMigrationKeepsStep3(t *testing.T) {
 	// Nobody noted whether dlish wrote an old file. A person may delete it, but nothing does so by itself.
 	show.Keep = Keep{Days: 1, Unwatched: true}
 	must(t, s.SaveSubscription(ctx, show))
-	if gone, err := s.Expire(ctx, 1, nil, true); err != nil || len(gone) != 0 {
+	if gone, err := s.Expire(ctx, 1, []int64{4}, true); err != nil || len(gone) != 0 {
 		t.Errorf("deleted %v, %v", gone, err)
 	}
 	if files, err := s.ListFiles(ctx, 4); err != nil || len(files) != 1 || files[0].Found {

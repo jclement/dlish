@@ -86,22 +86,30 @@ func (p Pick) apply(listing model.Listing, skip model.Skip) []store.Entry {
 	for i, entry := range listing.Entries {
 		entries[i] = store.Entry{ListingEntry: entry, JobSite: jobSite(entry, listing)}
 	}
+	want := func(at int) bool {
+		entries[at].LeftOut = leftOutBy(skip, listing.Entries[at])
+		entries[at].Wanted = entries[at].LeftOut == ""
+		return entries[at].Wanted
+	}
 	newest := byDate(listing.Entries)
 	switch p.What {
 	case PickAll:
 		for i := range entries {
-			entries[i].Wanted = !skip.Entry(entries[i].ListingEntry)
+			want(i)
 		}
 	case PickNewest:
 		left := p.Newest
 		for _, at := range newest {
-			if left > 0 && !skip.Entry(listing.Entries[at]) {
-				entries[at].Wanted, left = true, left-1
+			if left > 0 && want(at) {
+				left--
 			}
 		}
 	case PickSince:
 		for i, entry := range listing.Entries {
-			entries[i].Wanted, entries[i].NotBefore = !isBefore(entry, p.Since) && !skip.Entry(entry), p.Since
+			entries[i].NotBefore = p.Since
+			if !isBefore(entry, p.Since) {
+				want(i)
+			}
 		}
 	case PickChosen:
 		for _, at := range p.Chosen {
@@ -127,6 +135,59 @@ func byDate(entries []model.ListingEntry) []int {
 	}
 	slices.SortStableFunc(order, func(a, b int) int { return entries[b].PublishedAt.Compare(entries[a].PublishedAt) })
 	return order
+}
+
+// newestFirst returns the keys of a listing from the newest video to the oldest, going by the order it has
+// them in. The first is the newest, unless their dates or numbers run the other way. It returns nothing
+// for a listing made of several, since nothing tells how those fit together.
+func newestFirst(entries []model.ListingEntry) []string {
+	keys := make([]string, len(entries))
+	for i, entry := range entries {
+		if entry.Tab != entries[0].Tab {
+			return nil
+		}
+		keys[i] = entry.Key()
+	}
+	if startsWithOldest(entries) {
+		slices.Reverse(keys)
+	}
+	return keys
+}
+
+func startsWithOldest(entries []model.ListingEntry) bool {
+	isRising := false
+	for i := 1; i < len(entries); i++ {
+		switch order := compareAge(entries[i-1], entries[i]); {
+		case order > 0:
+			return false
+		case order < 0:
+			isRising = true
+		}
+	}
+	return isRising
+}
+
+// compareAge is negative if a is the older of two entries, and 0 if nothing in them tells.
+func compareAge(a, b model.ListingEntry) int {
+	switch {
+	case !a.PublishedAt.IsZero() && !b.PublishedAt.IsZero():
+		return a.PublishedAt.Compare(b.PublishedAt)
+	case a.Episode > 0 && b.Episode > 0:
+		return cmp.Or(cmp.Compare(a.Season, b.Season), cmp.Compare(a.Episode, b.Episode))
+	}
+	return 0
+}
+
+// leftOutBy says why a subscription does not want a listed video, or nothing if it may.
+func leftOutBy(skip model.Skip, entry model.ListingEntry) store.LeftOut {
+	if !skip.Entry(entry) {
+		return ""
+	}
+	entry.IsMembersOnly = false
+	if skip.Entry(entry) {
+		return store.LeftOutSkipped
+	}
+	return store.LeftOutMembers
 }
 
 // isBefore reports whether an entry is certainly older than a time. One without a date is not.
@@ -221,7 +282,8 @@ func (q *Queue) AddShow(ctx context.Context, wanted NewShow) (store.Show, store.
 	if !wanted.Subscribe {
 		wanted.Skip = model.Skip{}
 	}
-	request := store.NewShow{Listing: wanted.Listing, Entries: wanted.Pick.apply(wanted.Listing, wanted.Skip), Skip: wanted.Skip, Route: wanted.Route,
+	request := store.NewShow{Listing: wanted.Listing, Entries: wanted.Pick.apply(wanted.Listing, wanted.Skip),
+		Order: newestFirst(wanted.Listing.Entries), Skip: wanted.Skip, Route: wanted.Route,
 		ProfileID: wanted.ProfileID, Subscribe: wanted.Subscribe, Since: wanted.Pick.checksSince(wanted.Listing, time.Now()),
 		// An empty answer can be a passing fault. What the site lists after it is not new.
 		Unlisted: len(wanted.Listing.Entries) == 0 && (wanted.Pick.What == PickNone || wanted.Pick.What == PickNewest)}

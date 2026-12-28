@@ -19,6 +19,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/jclement/dlish/internal/model"
 )
@@ -38,6 +39,8 @@ type File struct {
 	Size   int64
 	Shared bool // belongs to the show, not to this video
 	Found  bool // dlish did not write it, or someone has changed it since. Remove leaves it alone
+	// ModifiedAt is when it was last changed, by the disk's own account. Zero if unknown.
+	ModifiedAt time.Time
 }
 
 // Result is what Apply did.
@@ -167,6 +170,14 @@ func (f *filer) confirmAll(entry *journalEntry) (allThere bool, err error) {
 		}
 		present = append(present, move)
 	}
+	for i, move := range present {
+		// The time in staging will not do, as some network shares round it on the way.
+		info, err := f.root.Lstat(move.To)
+		if err != nil {
+			return false, fmt.Errorf("checking %s: %w", move.To, err)
+		}
+		present[i].modified = info.ModTime()
+	}
 	entry.Moves = present
 	return allThere, nil
 }
@@ -174,7 +185,8 @@ func (f *filer) confirmAll(entry *journalEntry) (allThere bool, err error) {
 func (e journalEntry) result() Result {
 	result := Result{ShowFolder: e.ShowFolder, Rejected: e.Rejected}
 	for _, move := range e.Moves {
-		result.Files = append(result.Files, File{Path: move.To, Kind: move.Kind, Size: move.Size, Shared: move.Shared, Found: move.Found})
+		result.Files = append(result.Files, File{Path: move.To, Kind: move.Kind, Size: move.Size, Shared: move.Shared, Found: move.Found,
+			ModifiedAt: move.modified})
 	}
 	return result
 }
@@ -401,7 +413,7 @@ func (f *filer) describe(folder, base string, names []string) []File {
 		if !known || err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		files = append(files, File{Path: path.Join(folder, name), Kind: kind, Size: info.Size(), Found: true})
+		files = append(files, File{Path: path.Join(folder, name), Kind: kind, Size: info.Size(), Found: true, ModifiedAt: info.ModTime()})
 	}
 	slices.SortStableFunc(files, func(a, b File) int {
 		return boolToInt(a.Kind == FileMedia) - boolToInt(b.Kind == FileMedia)

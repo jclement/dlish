@@ -7,13 +7,60 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"time"
 
 	"github.com/jclement/dlish/internal/model"
 )
 
+// Fate is what Remove does with a file.
+type Fate int
+
+// The fates.
+const (
+	FateGoes  Fate = iota // Remove deletes it
+	FateStays             // dlish did not write it, or it has changed since
+	FateGone              // it is not there
+)
+
+// sameTime is how far apart two times of one unchanged file can be. FAT and some network shares keep only
+// every second one.
+const sameTime = 2 * time.Second
+
+// Examine says what Remove would do now with each of the files, and changes nothing.
+func Examine(library model.Library, files []File) ([]Fate, error) {
+	root, err := openLibrary(library)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	fates := make([]Fate, len(files))
+	for i, file := range files {
+		if fates[i], err = fateOf(root, file); err != nil {
+			return nil, err
+		}
+	}
+	return fates, nil
+}
+
+func fateOf(root *os.Root, file File) (Fate, error) {
+	info, err := root.Lstat(file.Path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return FateGone, nil
+	}
+	if err != nil {
+		return FateStays, fmt.Errorf("looking at %s: %w", file.Path, err)
+	}
+	isChanged := info.Size() != file.Size || !file.ModifiedAt.IsZero() && info.ModTime().Sub(file.ModifiedAt).Abs() > sameTime
+	if file.Found || file.Shared || !info.Mode().IsRegular() || isChanged {
+		return FateStays, nil
+	}
+	return FateGoes, nil
+}
+
 // Remove deletes the files of one video from a library, and the folders that this leaves empty. files
 // must come from Apply. A file that dlish did not write, or that has changed since, stays, and so does
-// everything else in the folder: those left are returned. One that is gone already is no error.
+// everything else in the folder: those left are returned. Where nobody noted when a file was last changed,
+// only its size tells. One that is gone already is no error.
 //
 // It returns ErrNotMounted, and touches nothing, if the library is not there. After any other error it
 // can be called again.
@@ -25,20 +72,18 @@ func Remove(library model.Library, files []File) (left []File, err error) {
 	defer func() { _ = root.Close() }()
 	folders := map[string]bool{}
 	for _, file := range files {
-		info, err := root.Lstat(file.Path)
-		if errors.Is(err, fs.ErrNotExist) {
-			folders[path.Dir(file.Path)] = true
-			continue
-		}
+		fate, err := fateOf(root, file)
 		if err != nil {
-			return left, fmt.Errorf("looking at %s: %w", file.Path, err)
+			return left, err
 		}
-		if file.Found || file.Shared || !info.Mode().IsRegular() || info.Size() != file.Size {
+		if fate == FateStays {
 			left = append(left, file)
 			continue
 		}
-		if err := root.Remove(file.Path); err != nil {
-			return left, fmt.Errorf("deleting %s: %w", file.Path, err)
+		if fate == FateGoes {
+			if err := root.Remove(file.Path); err != nil {
+				return left, fmt.Errorf("deleting %s: %w", file.Path, err)
+			}
 		}
 		folders[path.Dir(file.Path)] = true
 	}

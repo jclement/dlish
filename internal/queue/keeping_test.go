@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -321,5 +322,228 @@ func TestArtwork(t *testing.T) {
 	}
 	if got := posters(); len(got) != 1 {
 		t.Errorf("after deleting its videos: %q", w.tree())
+	}
+}
+
+// Without dates the listing's order is all there is, and its first video is the newest.
+func TestKeepsTheNewestWithoutDates(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.noFeed()
+	undated := func(name string) string {
+		return w.fake.Video("www.youtube.com", name, map[string]any{"timestamp": nil, "upload_date": nil, "channel": "Films", "channel_id": filmsID})
+	}
+	old := []any{undated("old1"), undated("old2")}
+	show, _ := w.addShow(w.films(old...), Pick{What: PickAll}, true)
+	w.start()
+	w.untilHave(show, "old1", "old2")
+	w.films(append([]any{undated("new1"), undated("new2")}, old...)...)
+	w.untilHealthy()
+	w.must(w.queue.CheckNow(t.Context(), show.ID))
+	w.untilHave(show, "new1", "new2", "old1", "old2")
+	w.keep(show, store.Keep{Last: 3, Unwatched: true}, model.Skip{})
+	w.until("the oldest to go", func() bool { return len(w.ids(show, model.ItemDeleted)) > 0 })
+	w.keep(show, store.Keep{Last: 2, Unwatched: true}, model.Skip{})
+	w.untilHave(show, "new1", "new2")
+}
+
+func TestNewestFirst(t *testing.T) {
+	day := func(n int) time.Time { return time.Date(2026, 12, n, 0, 0, 0, 0, time.UTC) }
+	for name, test := range map[string]struct {
+		entries []model.ListingEntry
+		want    string
+	}{
+		"nothing known":     {[]model.ListingEntry{{ID: "a"}, {ID: "b"}}, "a b"},
+		"the newest first":  {[]model.ListingEntry{{ID: "a", PublishedAt: day(2)}, {ID: "b", PublishedAt: day(1)}}, "a b"},
+		"the oldest first":  {[]model.ListingEntry{{ID: "a", PublishedAt: day(1)}, {ID: "b", PublishedAt: day(1)}, {ID: "c", PublishedAt: day(2)}}, "c b a"},
+		"episodes count up": {[]model.ListingEntry{{ID: "a", Season: 1, Episode: 9}, {ID: "b", Season: 2, Episode: 1}}, "b a"},
+		"mixed":             {[]model.ListingEntry{{ID: "a", PublishedAt: day(1)}, {ID: "b", PublishedAt: day(3)}, {ID: "c", PublishedAt: day(2)}}, "a b c"},
+		"several lists":     {[]model.ListingEntry{{ID: "a", Tab: 1}, {ID: "b", Tab: 2}}, ""},
+		"empty":             {nil, ""},
+	} {
+		if got := strings.ReplaceAll(strings.Join(newestFirst(test.entries), ""), " ", ""); got != strings.ReplaceAll(test.want, " ", "") {
+			t.Errorf("%s: %s, want %s", name, got, test.want)
+		}
+	}
+}
+
+// path returns the full path of the one file on disk that has both texts in its name.
+func (w *world) path(name, extension string) string {
+	w.t.Helper()
+	for _, file := range w.tree() {
+		if strings.Contains(file, name) && strings.HasSuffix(file, extension) {
+			return filepath.Join(w.library.Path, file)
+		}
+	}
+	w.t.Fatalf("no %s of %s in %q", extension, name, w.tree())
+	return ""
+}
+
+// A video that a person changed, replaced or moved is passed over, with everything that belongs to it.
+func TestKeepingPassesOverWhatSomeoneChanged(t *testing.T) {
+	t.Parallel()
+	for name, change := range map[string]func(w *world, video string) error{
+		"replaced": func(_ *world, video string) error { return os.WriteFile(video, []byte("a better copy"), 0o644) },
+		"edited, of the same size": func(_ *world, video string) error {
+			at := time.Now().Add(time.Hour)
+			return os.Chtimes(video, at, at)
+		},
+		"moved": func(w *world, video string) error { return os.Rename(video, filepath.Join(w.dir, "elsewhere.mkv")) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := newWorld(t)
+			w.noFeed()
+			show, _ := w.addShow(w.films(w.filmsVideo("a", time.Now()), w.filmsVideo("b", time.Now().AddDate(0, 0, -1)),
+				w.filmsVideo("c", time.Now().AddDate(0, 0, -2))), Pick{What: PickAll}, true)
+			w.start()
+			w.untilHave(show, "a", "b", "c")
+			w.must(w.stop())
+			w.must(change(w, w.path("[b]", ".mkv")))
+			before := len(w.tree())
+			w.keep(show, store.Keep{Last: 1, Unwatched: true}, model.Skip{})
+			if comes, err := w.queue.Excess(t.Context(), w.show(show.ID)); err != nil || len(comes) != 1 {
+				t.Errorf("would delete %+v, %v", comes, err)
+			}
+			w.queue.tidy(t.Context(), true)
+			if got := w.ids(show, model.ItemHave); !slices.Equal(got, []string{"a", "b"}) {
+				t.Errorf("have %v", got)
+			}
+			if after := w.tree(); len(after) >= before || !slices.ContainsFunc(after, func(file string) bool {
+				return strings.Contains(file, "[b]") && strings.HasSuffix(file, ".info.json")
+			}) {
+				t.Errorf("on disk: %q", after)
+			}
+		})
+	}
+}
+
+// Another disk of dlish's can be where the right one was.
+func TestDeleteFindsNothing(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.start()
+	item := w.add(w.fake.Video("example.test", "one", nil))
+	w.untilJob(item, model.JobDone)
+	w.must(w.stop())
+	files, err := w.store.ListFiles(t.Context(), item.ID)
+	w.must(err)
+	for _, file := range files {
+		from := filepath.Join(w.library.Path, file.Path)
+		w.must(os.Rename(from, from+".away"))
+	}
+	doomed, err := w.queue.PreviewDelete(t.Context(), item.ID)
+	if err != nil || slices.ContainsFunc(doomed, func(one Doomed) bool { return one.Fate != filing.FateGone }) {
+		t.Errorf("preview %+v, %v", doomed, err)
+	}
+	if _, err := w.queue.Delete(t.Context(), item.ID); !isKnown(err) || err.Error() != NoneFound {
+		t.Errorf("err = %v", err)
+	}
+	kept, err := w.store.ListFiles(t.Context(), item.ID)
+	w.must(err)
+	if got, err := w.store.GetItem(t.Context(), item.ID); err != nil || got.State != model.ItemHave || len(kept) != len(files) {
+		t.Errorf("%s with %d files, %v", got.State, len(kept), err)
+	}
+}
+
+// Files that cannot be deleted yet stay on record, so that the video's page can say so.
+func TestDeleteThatFails(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("nothing stops root from deleting")
+	}
+	w := newWorld(t)
+	w.start()
+	item := w.add(w.fake.Video("example.test", "one", nil))
+	w.untilJob(item, model.JobDone)
+	w.must(w.stop())
+	folder := filepath.Dir(w.path("one", ".mkv"))
+	w.must(os.Chmod(folder, 0o555))
+	defer func() { _ = os.Chmod(folder, 0o755) }()
+	if deleted, err := w.queue.Delete(t.Context(), item.ID); err != nil || deleted.Problem == "" {
+		t.Errorf("%+v, %v", deleted, err)
+	}
+	w.queue.tidy(t.Context(), true)
+	if files, err := w.store.ListFiles(t.Context(), item.ID); err != nil || len(files) == 0 {
+		t.Errorf("forgot files that are still there: %v, %v", files, err)
+	}
+	w.must(os.Chmod(folder, 0o755))
+	w.queue.tidy(t.Context(), true)
+	if files, err := w.store.ListFiles(t.Context(), item.ID); err != nil || len(files) != 0 || len(w.tree()) != 0 {
+		t.Errorf("still %v on record, %q on disk, %v", files, w.tree(), err)
+	}
+}
+
+// A folder that leads out of the library cannot be looked into, so nothing in it is marked as deleted.
+func TestDeleteBehindALink(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.library.Layout = model.LayoutShow
+	w.must(w.store.UpdateLibrary(t.Context(), w.library))
+	w.start()
+	item := w.add(w.fake.Video("example.test", "one", nil))
+	w.untilJob(item, model.JobDone)
+	folder := filepath.Dir(w.path("one", ".mkv"))
+	outside := filepath.Join(w.dir, "outside")
+	w.must(os.Rename(folder, outside))
+	w.must(os.Symlink(outside, folder))
+	if _, err := w.queue.Delete(t.Context(), item.ID); !isKnown(err) || !strings.Contains(err.Error(), "Nothing was deleted") {
+		t.Errorf("err = %v", err)
+	}
+	if got, err := w.store.GetItem(t.Context(), item.ID); err != nil || got.State != model.ItemHave {
+		t.Errorf("%s, %v", got.State, err)
+	}
+}
+
+// Without the word to delete unwatched videos, older ones that wait are fetched all the same.
+func TestRoomForUnwatched(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.noFeed()
+	now := time.Now()
+	show, _ := w.addShow(w.films(w.filmsVideo("a", now), w.filmsVideo("b", now.AddDate(0, 0, -1)), w.filmsVideo("c", now.AddDate(0, 0, -2))),
+		Pick{What: PickAll}, true)
+	w.keep(show, store.Keep{Last: 1}, model.Skip{})
+	w.start()
+	w.untilHave(show, "a", "b", "c")
+}
+
+// A members-only video that opens up is fetched after all.
+func TestMembersOnlyVideoOpens(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.noFeed()
+	closed := w.fake.Video("www.youtube.com", "early", map[string]any{"channel": "Films", "channel_id": filmsID, "timestamp": time.Now().Unix(),
+		"availability": "subscriber_only"})
+	probe, err := w.queue.Probe(t.Context(), w.films(w.filmsVideo("a", time.Now()), closed))
+	w.must(err)
+	show, _, err := w.queue.AddShow(t.Context(), NewShow{Listing: *probe.Listing, Pick: Pick{What: PickAll}, Subscribe: true,
+		Route: store.Route{LibraryID: w.library.ID}, Skip: model.Skip{MembersOnly: true}})
+	w.must(err)
+	w.start()
+	w.untilHave(show, "a")
+	membersLeftOut := func() int {
+		totals, err := w.store.TotalsByShow(t.Context())
+		w.must(err)
+		return totals[show.ID].LeftOut[store.LeftOutMembers]
+	}
+	w.until("it to be left out", func() bool { return membersLeftOut() == 1 })
+
+	w.filmsVideo("early", time.Now())
+	tally, err := w.store.RecordCheck(t.Context(), show.ID, store.Check{Next: time.Now().Add(time.Hour)}, subscriptionRoute)
+	if err != nil || len(tally.Added) != 0 {
+		t.Errorf("asked again at once: %+v, %v", tally, err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(w.dir, "dlish.db"))
+	w.must(err)
+	defer func() { _ = db.Close() }()
+	_, err = db.Exec("PRAGMA busy_timeout = 5000; UPDATE show_entry SET look_at = 1 WHERE look_at IS NOT NULL")
+	w.must(err)
+	_, err = w.store.RecordCheck(t.Context(), show.ID, store.Check{Next: time.Now().Add(time.Hour)}, subscriptionRoute)
+	w.must(err)
+	w.queue.Wake()
+	w.untilHave(show, "a", "early")
+	if membersLeftOut() != 0 {
+		t.Error("it still counts as left out")
 	}
 }

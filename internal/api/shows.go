@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -219,6 +220,7 @@ func (s *Server) showSubscriptions(ctx context.Context, shows []store.Show, late
 			LibraryID: show.LibraryID, ProfileID: show.ProfileID, Paused: show.Paused,
 			Skip: showSkip(show.Skip), KeepLast: show.Keep.Last, KeepDays: show.Keep.Days, DeleteUnwatched: show.Keep.Unwatched, Checking: s.Queue.IsChecking(show.ID),
 			EveryHours: int(queue.CheckEvery(show.Listing).Hours()), Problem: show.Problem, ItemCount: total.Items,
+			LeftOut:      LeftOut{Members: total.LeftOut[store.LeftOutMembers], Skipped: total.LeftOut[store.LeftOutSkipped], NoRoom: total.LeftOut[store.LeftOutNoRoom]},
 			MembersCount: total.MembersOnly, LoginSite: show.LoginSite, WaitingCount: total.Waiting, NewCount: total.Recent, SizeBytes: total.Bytes,
 		}
 		if place, isFiled := places[show.ID]; isFiled {
@@ -286,12 +288,42 @@ func (s *Server) putSubscription(_ http.ResponseWriter, r *http.Request) (any, e
 		if show.Skip, err = readSkip(&wanted.Skip); err != nil {
 			return err
 		}
-		if show.Keep, err = readKeep(wanted.KeepLast, wanted.KeepDays, wanted.DeleteUnwatched); err != nil {
-			return err
+		if wanted.Keep != nil {
+			if show.Keep, err = readKeep(wanted.Keep.KeepLast, wanted.Keep.KeepDays, wanted.Keep.DeleteUnwatched); err != nil {
+				return err
+			}
+			if err := s.checkAgreed(ctx, show, wanted.Keep.Agreed); err != nil {
+				return err
+			}
 		}
 		show.LibraryID, show.ProfileID, show.Paused = wanted.LibraryID, wanted.ProfileID, wanted.Paused
 		return s.Store.SaveSubscription(ctx, show)
 	})
+}
+
+// checkAgreed refuses limits that would delete a video nobody agreed to.
+func (s *Server) checkAgreed(ctx context.Context, show store.Show, agreed []int64) error {
+	comes, err := s.previewKeep(ctx, show)
+	if err != nil {
+		return err
+	}
+	for _, id := range comes.ItemIDs {
+		if !slices.Contains(agreed, id) {
+			return &failure{http.StatusConflict, Error{Code: codeConflict, Keep: &comes,
+				Message: "This would now delete other videos than you agreed to. Nothing was changed. Look at the new number and choose again."}}
+		}
+	}
+	return nil
+}
+
+func (s *Server) previewKeep(ctx context.Context, show store.Show) (KeepPreview, error) {
+	excess, err := s.Queue.Excess(ctx, show)
+	comes := KeepPreview{Count: len(excess), ItemIDs: []int64{}}
+	for _, one := range excess {
+		comes.SizeBytes += one.Bytes
+		comes.ItemIDs = append(comes.ItemIDs, one.ItemID)
+	}
+	return comes, err
 }
 
 func (s *Server) postKeepPreview(_ http.ResponseWriter, r *http.Request) (any, error) {
@@ -310,8 +342,7 @@ func (s *Server) postKeepPreview(_ http.ResponseWriter, r *http.Request) (any, e
 	if show.Keep, err = readKeep(wanted.KeepLast, wanted.KeepDays, wanted.DeleteUnwatched); err != nil {
 		return nil, err
 	}
-	excess, err := s.Store.CountExcess(r.Context(), show)
-	return KeepPreview{Count: excess.Items, SizeBytes: excess.Bytes}, err
+	return s.previewKeep(r.Context(), show)
 }
 
 func (s *Server) postCheck(_ http.ResponseWriter, r *http.Request) (any, error) {

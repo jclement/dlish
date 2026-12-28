@@ -57,7 +57,8 @@ type Move struct {
 	// Found is set when a file was at To before this job came to it.
 	Found bool `json:"found,omitempty"`
 
-	content []byte // for files dlish writes itself
+	modified time.Time // read from the disk once the file is in place
+	content  []byte    // for files dlish writes itself
 }
 
 // Plan is every path one video will occupy, sidecars first and the video last.

@@ -481,18 +481,26 @@ type File struct {
 	Kind      string // filing.FileKind
 	Size      int64
 	ProfileID int64 // the quality it was downloaded with; zero if unknown
-	// Found is set if it was there before dlish came to file it, so that dlish never deletes it. Of files
-	// from before dlish noted this, nobody knows; they count as dlish's, but only a person deletes them.
+	// Found is set if it was there before dlish came to file it, so that dlish never deletes it.
 	Found bool
+	// IsUnsure is set if nobody noted that, as for files from before dlish did. They count as dlish's, but
+	// only a person deletes them.
+	IsUnsure bool
+	// ModifiedAt is when it was last changed, by the disk's own account after filing. Zero if unknown.
+	ModifiedAt time.Time
 }
+
+// sameTime is how far apart two times of one unchanged file can be. FAT and some network shares keep
+// only every second one.
+const sameTime = 2 * time.Second
 
 // ListFiles returns an item's files by path.
 func (s *Store) ListFiles(ctx context.Context, itemID int64) ([]File, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT library_id, rel_path, kind, size, profile_id, found = 1 FROM file WHERE item_id = ? ORDER BY rel_path", itemID)
+	rows, err := s.db.QueryContext(ctx, "SELECT library_id, rel_path, kind, size, profile_id, found = 1, found = 2, modified_at FROM file WHERE item_id = ? ORDER BY rel_path", itemID)
 	files, err := collect(rows, err, func(row scanner) (file File, err error) {
-		var profile sql.NullInt64
-		err = row.Scan(&file.LibraryID, &file.Path, &file.Kind, &file.Size, &profile, &file.Found)
-		file.ProfileID = profile.Int64
+		var profile, modified sql.NullInt64
+		err = row.Scan(&file.LibraryID, &file.Path, &file.Kind, &file.Size, &profile, &file.Found, &file.IsUnsure, &modified)
+		file.ProfileID, file.ModifiedAt = profile.Int64, fromMillis(modified)
 		return file, err
 	})
 	if err != nil {
@@ -508,8 +516,8 @@ func (s *Store) ListFiles(ctx context.Context, itemID int64) ([]File, error) {
 func replaceFiles(ctx context.Context, tx *sql.Tx, itemID int64, files []File) error {
 	for i, file := range files {
 		if err := tx.QueryRowContext(ctx, `SELECT ? AND NOT EXISTS (SELECT 1 FROM file
-			WHERE item_id = ? AND library_id = ? AND rel_path = ? AND size = ? AND found = 0)`,
-			file.Found, itemID, file.LibraryID, file.Path, file.Size).Scan(&files[i].Found); err != nil {
+			WHERE item_id = ? AND library_id = ? AND rel_path = ? AND size = ? AND found = 0 AND ABS(modified_at - ?) <= ?)`,
+			file.Found, itemID, file.LibraryID, file.Path, file.Size, millis(file.ModifiedAt), sameTime.Milliseconds()).Scan(&files[i].Found); err != nil {
 			return err
 		}
 	}
@@ -520,8 +528,8 @@ func replaceFiles(ctx context.Context, tx *sql.Tx, itemID int64, files []File) e
 		if err := takePath(ctx, tx, itemID, file); err != nil {
 			return fmt.Errorf("taking over %s: %w", file.Path, err)
 		}
-		if _, err := insert(ctx, tx, "INSERT INTO file (item_id, library_id, rel_path, kind, size, profile_id, found) VALUES (?, ?, ?, ?, ?, ?, ?)",
-			itemID, file.LibraryID, file.Path, file.Kind, file.Size, nullID(file.ProfileID), file.Found); err != nil {
+		if _, err := insert(ctx, tx, "INSERT INTO file (item_id, library_id, rel_path, kind, size, profile_id, found, modified_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+			itemID, file.LibraryID, file.Path, file.Kind, file.Size, nullID(file.ProfileID), file.Found, millis(file.ModifiedAt)); err != nil {
 			return fmt.Errorf("recording %s: %w", file.Path, err)
 		}
 	}

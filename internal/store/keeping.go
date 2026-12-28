@@ -5,9 +5,11 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jclement/dlish/internal/model"
@@ -15,7 +17,7 @@ import (
 
 // Keep limits what a subscription holds on to. Zero means no limit.
 type Keep struct {
-	Last int // its newest videos, by the day they were published
+	Last int // its newest videos. See isNewer
 	Days int // since a video arrived
 	// Unwatched lets the limits delete videos that nobody has watched here. Without it those stay.
 	Unwatched bool
@@ -28,66 +30,125 @@ const justWatched = 24 * time.Hour
 // IsZero reports whether everything is kept.
 func (k Keep) IsZero() bool { return k.Last <= 0 && k.Days <= 0 }
 
-// Excess is what a limit would delete.
-type Excess struct {
-	Items int
-	Bytes int64
+// Spare is a video that a limit would delete.
+type Spare struct {
+	ItemID int64
+	Bytes  int64
 }
 
-// spare selects the videos of a show beyond its limits that nothing else wants: they came from this
-// subscription, nobody asked for them, no other show does, and dlish itself wrote the file. Those that
-// nobody has watched stay too, unless the limits say otherwise. Those on a disk that is away wait until
-// it is back.
-func spare(show Show, now time.Time, away []int64) (query string, args []any) {
-	query = `WITH mine AS (SELECT id, arrived_at,
-			ROW_NUMBER() OVER (ORDER BY COALESCE(published_at, created_at) DESC, id DESC) AS place
-		FROM item WHERE state = 'have' AND id IN (SELECT item_id FROM show_entry WHERE show_id = ? AND wanted = 1))
-	SELECT mine.id, (SELECT COALESCE(SUM(size), 0) FROM file WHERE item_id = mine.id)
-	FROM mine JOIN item ON item.id = mine.id JOIN show ON show.id = item.show_id
-	WHERE show.id = ? AND item.asked = 0 AND item.created_at >= show.subscribed_at
-		AND (? > 0 AND mine.place > ? OR ? > 0 AND mine.arrived_at < ?)
-		AND (? OR EXISTS (SELECT 1 FROM watch WHERE item_id = mine.id AND watched_at IS NOT NULL))
-		AND NOT EXISTS (SELECT 1 FROM watch WHERE item_id = mine.id AND updated_at > ?)
-		AND NOT EXISTS (SELECT 1 FROM show_entry WHERE item_id = mine.id AND show_id <> show.id AND wanted = 1)
-		AND NOT EXISTS (SELECT 1 FROM job WHERE item_id = mine.id AND state IN ('queued', 'running', 'waiting', 'needs_user'))
-		AND NOT EXISTS (SELECT 1 FROM file WHERE item_id = mine.id AND (found <> 0 AND kind = 'media' OR library_id IN (` +
-		placeholders(len(away)) + `)))`
-	args = []any{show.ID, show.ID, show.Keep.Last, show.Keep.Last, show.Keep.Days, now.AddDate(0, 0, -show.Keep.Days).UnixMilli(),
-		show.Keep.Unwatched, now.Add(-justWatched).UnixMilli()}
+// held is a video that a show has, with what decides whether it goes.
+type held struct {
+	Spare
+	published sql.NullInt64
+	place     sql.NullInt64 // see placeEntries
+	// mayGo is set if nothing but the limits keeps it, and isOld if it has been here for too long.
+	mayGo, isOld bool
+}
+
+// listHeld reads the videos of a show. One may go if nothing else wants it: it came from this
+// subscription, nobody asked for it, no other show does, and dlish itself wrote its files and noted when.
+// One that nobody has watched stays too, unless the limits say otherwise. Those on a disk that is away
+// wait until it is back.
+//
+// An arrival from before the subscription, or before the video itself, was noted by a wrong clock.
+func listHeld(ctx context.Context, q querier, show Show, now time.Time, away []int64) ([]held, error) {
+	args := []any{show.Keep.Unwatched, now.Add(-justWatched).UnixMilli()}
 	for _, id := range away {
 		args = append(args, id)
 	}
-	return query, args
-}
-
-func findSpare(ctx context.Context, q querier, show Show, now time.Time, away []int64) (ids []int64, excess Excess, err error) {
-	if show.Keep.IsZero() {
-		return nil, excess, nil
-	}
-	query, args := spare(show, now, away)
-	rows, err := q.QueryContext(ctx, query, args...)
-	ids, err = collect(rows, err, func(row scanner) (id int64, err error) {
-		var size int64
-		err = row.Scan(&id, &size)
-		excess.Items, excess.Bytes = excess.Items+1, excess.Bytes+size
-		return id, err
+	args = append(args, show.Keep.Days, now.AddDate(0, 0, -show.Keep.Days).UnixMilli(), show.ID, show.ID)
+	rows, err := q.QueryContext(ctx, `SELECT item.id, (SELECT COALESCE(SUM(size), 0) FROM file WHERE item_id = item.id), item.published_at,
+			(SELECT MAX(place) FROM show_entry WHERE show_id = show.id AND item_id = item.id),
+			item.show_id IS show.id AND item.asked = 0 AND item.created_at >= show.subscribed_at
+				AND (? OR EXISTS (SELECT 1 FROM watch WHERE item_id = item.id AND watched_at IS NOT NULL))
+				AND NOT EXISTS (SELECT 1 FROM watch WHERE item_id = item.id AND updated_at > ?)
+				AND NOT EXISTS (SELECT 1 FROM show_entry WHERE item_id = item.id AND show_id <> show.id AND wanted = 1)
+				AND NOT EXISTS (SELECT 1 FROM job WHERE item_id = item.id AND state IN ('queued', 'running', 'waiting', 'needs_user'))
+				AND NOT EXISTS (SELECT 1 FROM file WHERE item_id = item.id
+					AND (found <> 0 AND kind = 'media' OR modified_at IS NULL OR library_id IN (`+placeholders(len(away))+`))),
+			COALESCE(? > 0 AND item.arrived_at < ?
+				AND item.arrived_at >= MAX(show.subscribed_at, item.created_at, COALESCE(item.published_at, 0)), 0)
+		FROM show JOIN item ON item.id IN (SELECT item_id FROM show_entry WHERE show_id = ? AND wanted = 1)
+		WHERE show.id = ? AND item.state = 'have'
+		ORDER BY item.published_at DESC, item.id`, args...)
+	return collect(rows, err, func(row scanner) (one held, err error) {
+		err = row.Scan(&one.ItemID, &one.Bytes, &one.published, &one.place, &one.mayGo, &one.isOld)
+		return one, err
 	})
-	return ids, excess, err
 }
 
-// CountExcess says what a limit would delete from a subscription now, without changing anything.
-func (s *Store) CountExcess(ctx context.Context, show Show) (Excess, error) {
-	_, excess, err := findSpare(ctx, s.db, show, s.now(), nil)
-	if err != nil {
-		return excess, fmt.Errorf("counting what subscription %d would delete: %w", show.ID, err)
+const day = 24 * 60 * 60 * 1000 // in milliseconds
+
+// isNewer reports whether a video is certainly newer than another. Dates decide, and where they are equal
+// or missing the listing's order does, unless that contradicts the dates elsewhere: see isInOrder. A date
+// without a time of day says nothing about other videos of that day.
+//
+// It never runs in a circle, so of any number of videos at least one has none newer.
+func isNewer(a, b held, isOrdered bool) bool {
+	isPlaced := a.place.Valid && b.place.Valid && a.place.Int64 > b.place.Int64
+	if !a.published.Valid || !b.published.Valid {
+		return isOrdered && isPlaced
 	}
-	return excess, nil
+	one, other := a.published.Int64, b.published.Int64
+	if one == other {
+		return isPlaced
+	}
+	isWholeDay := one%day == 0 || other%day == 0
+	return one > other && (!isWholeDay || one/day != other/day)
 }
 
-// Expire marks as deleted what a subscription no longer keeps, and returns those videos. One that is
-// paused or has ended deletes nothing, and neither does it touch videos in the libraries away. Without
-// useDays only the number of videos counts.
-func (s *Store) Expire(ctx context.Context, showID int64, away []int64, useDays bool) (ids []int64, err error) {
+// isInOrder reports whether the order of the listing agrees with the dates there are.
+func isInOrder(videos []held) bool {
+	placed := slices.DeleteFunc(slices.Clone(videos), func(one held) bool { return !one.place.Valid || !one.published.Valid })
+	slices.SortFunc(placed, func(a, b held) int { return cmp.Compare(b.place.Int64, a.place.Int64) })
+	return slices.IsSortedFunc(placed, func(a, b held) int { return cmp.Compare(b.published.Int64, a.published.Int64) })
+}
+
+// hasNewer reports whether at least count videos are certainly newer than one.
+func hasNewer(videos []held, one held, count int, isOrdered bool) bool {
+	for _, other := range videos {
+		if count <= 0 {
+			break
+		}
+		if isNewer(other, one, isOrdered) {
+			count--
+		}
+	}
+	return count <= 0
+}
+
+// findSpare is the one place that decides what a limit deletes, for counting and for deleting.
+func findSpare(ctx context.Context, q querier, show Show, now time.Time, away []int64) ([]Spare, error) {
+	if show.Keep.IsZero() {
+		return nil, nil
+	}
+	videos, err := listHeld(ctx, q, show, now, away)
+	if err != nil {
+		return nil, err
+	}
+	var spare []Spare
+	isOrdered := isInOrder(videos)
+	for _, one := range videos {
+		if one.mayGo && (one.isOld || show.Keep.Last > 0 && hasNewer(videos, one, show.Keep.Last, isOrdered)) {
+			spare = append(spare, one.Spare)
+		}
+	}
+	return spare, nil
+}
+
+// ListSpare returns what the limits of show, as it is given, would delete now. It leaves out videos in the
+// libraries away.
+func (s *Store) ListSpare(ctx context.Context, show Show, away []int64) ([]Spare, error) {
+	spare, err := findSpare(ctx, s.db, show, s.now(), away)
+	if err != nil {
+		return nil, fmt.Errorf("looking for what subscription %d would delete: %w", show.ID, err)
+	}
+	return spare, nil
+}
+
+// Expire marks as deleted those of the given videos that a subscription still does not keep, and returns
+// them. One that is paused or has ended deletes nothing. Without useDays only the number of videos counts.
+func (s *Store) Expire(ctx context.Context, showID int64, among []int64, useDays bool) (ids []int64, err error) {
 	err = s.inTx(ctx, func(tx *sql.Tx) error {
 		show, err := scanShow(tx.QueryRowContext(ctx, "SELECT "+showColumns+" FROM show WHERE id = ?", showID))
 		if err != nil || !show.Subscribed || show.Paused {
@@ -96,13 +157,18 @@ func (s *Store) Expire(ctx context.Context, showID int64, away []int64, useDays 
 		if !useDays {
 			show.Keep.Days = 0
 		}
-		if ids, _, err = findSpare(ctx, tx, show, s.now(), away); err != nil {
+		spare, err := findSpare(ctx, tx, show, s.now(), nil)
+		if err != nil {
 			return err
 		}
-		for _, id := range ids {
-			if err := s.bury(ctx, tx, id); err != nil {
+		for _, one := range spare {
+			if !slices.Contains(among, one.ItemID) {
+				continue
+			}
+			if err := s.bury(ctx, tx, one.ItemID); err != nil {
 				return err
 			}
+			ids = append(ids, one.ItemID)
 		}
 		return nil
 	})
@@ -112,18 +178,26 @@ func (s *Store) Expire(ctx context.Context, showID int64, away []int64, useDays 
 	return ids, nil
 }
 
-// HasRoom reports whether a video would be among those a subscription keeps, going by its date. A
-// download that would be deleted at once is not worth starting.
+// HasRoom reports whether a subscription would keep a video once it is downloaded. A download that would
+// be deleted at once is not worth starting. It is as careful as findSpare: what a limit would not delete
+// has room.
 func (s *Store) HasRoom(ctx context.Context, show Show, item Item) (bool, error) {
-	if show.Keep.Last <= 0 {
+	if show.Keep.Last <= 0 || !show.Keep.Unwatched || show.Paused || item.ShowID != show.ID {
 		return true, nil
 	}
-	date, newer := item.episodeDate(), 0
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM item WHERE state = 'have' AND id <> ? AND COALESCE(published_at, created_at) > ?
-		AND id IN (SELECT item_id FROM show_entry WHERE show_id = ? AND wanted = 1)`, item.ID, date.UnixMilli(), show.ID).Scan(&newer); err != nil {
+	one := held{published: sql.NullInt64{Int64: item.Media.PublishedAt.UnixMilli(), Valid: !item.Media.PublishedAt.IsZero()}}
+	var isEarlier bool
+	err := s.db.QueryRowContext(ctx, `SELECT item.created_at < show.subscribed_at, (SELECT MAX(place) FROM show_entry WHERE show_id = show.id AND item_id = item.id)
+		FROM show JOIN item ON item.id = ? WHERE show.id = ?`, item.ID, show.ID).Scan(&isEarlier, &one.place)
+	if err != nil {
+		return false, fmt.Errorf("finding the place of item %d: %w", item.ID, err)
+	}
+	videos, err := listHeld(ctx, s.db, show, s.now(), nil)
+	if err != nil {
 		return false, fmt.Errorf("counting newer videos of show %d: %w", show.ID, err)
 	}
-	return newer < show.Keep.Last, nil
+	videos = slices.DeleteFunc(videos, func(other held) bool { return other.ItemID == item.ID })
+	return isEarlier || !hasNewer(videos, one, show.Keep.Last, isInOrder(append(videos, one))), nil
 }
 
 // ShowsWanting returns the shows that want an item, rather than only list it.

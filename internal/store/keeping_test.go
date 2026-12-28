@@ -2,22 +2,23 @@ package store
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/jclement/dlish/internal/model"
 )
 
-// arrive gives a show's items a date, "days ago", and files them. IDs count up from the newest.
+// arrive files a show's items. The first was published and arrived today, the next a day before, and so on.
 func arrive(t *testing.T, s *Store, ids ...int64) {
 	t.Helper()
 	for i, id := range ids {
-		_, err := s.db.Exec("UPDATE item SET state = 'have', library_id = 2, published_at = ?, arrived_at = ? WHERE id = ?",
-			s.now().AddDate(0, 0, -i).UnixMilli(), s.now().AddDate(0, 0, -i).UnixMilli(), id)
+		at := s.now().AddDate(0, 0, -i).UnixMilli()
+		_, err := s.db.Exec("UPDATE item SET state = 'have', library_id = 2, published_at = ?, arrived_at = ?, created_at = ? WHERE id = ?", at, at, at, id)
 		must(t, err)
 		_, err = s.db.Exec("UPDATE job SET state = 'done' WHERE item_id = ?", id)
 		must(t, err)
-		_, err = s.db.Exec("INSERT INTO file (item_id, library_id, rel_path, kind, size) VALUES (?, 2, 'f' || ?, 'media', 10)", id, id)
+		_, err = s.db.Exec("INSERT INTO file (item_id, library_id, rel_path, kind, size, modified_at) VALUES (?, 2, 'f' || ?, 'media', 10, 1)", id, id)
 		must(t, err)
 	}
 }
@@ -27,9 +28,33 @@ func keeping(t *testing.T, s *Store, keep Keep) (Show, []int64) {
 	t.Helper()
 	show, tally := addShow(t, s, films, true, listed("a", "b", "c", "d", "e"))
 	arrive(t, s, tally.Added...)
+	_, err := s.db.Exec("UPDATE show SET subscribed_at = ? WHERE id = ?", s.now().AddDate(0, 0, -100).UnixMilli(), show.ID)
+	must(t, err)
 	show.Keep = keep
 	must(t, s.SaveSubscription(t.Context(), show))
 	return show, tally.Added
+}
+
+// expire does what the queue does, without a look at the disk.
+func expire(t *testing.T, s *Store, showID int64, away []int64, useDays bool) []int64 {
+	t.Helper()
+	show, err := s.GetShow(t.Context(), showID)
+	must(t, err)
+	spare, err := s.ListSpare(t.Context(), show, away)
+	must(t, err)
+	var among []int64
+	for _, one := range spare {
+		among = append(among, one.ItemID)
+	}
+	gone, err := s.Expire(t.Context(), showID, among, useDays)
+	must(t, err)
+	return gone
+}
+
+func change(t *testing.T, s *Store, query string, args ...any) {
+	t.Helper()
+	_, err := s.db.Exec(query, args...)
+	must(t, err)
 }
 
 // watch notes that someone watched a video some time ago, to its end or only a part.
@@ -107,6 +132,39 @@ func TestExpire(t *testing.T) {
 		"playing now, although unwatched ones may go": {Keep{Last: 3, Unwatched: true}, func(t *testing.T, s *Store, _ Show, ids []int64) {
 			watch(t, s, ids[3], time.Minute, false)
 		}, nil, []int{4}},
+		"no dates, so the listing's order counts": {Keep{Last: 3, Unwatched: true}, func(t *testing.T, s *Store, _ Show, _ []int64) {
+			change(t, s, "UPDATE item SET published_at = NULL")
+		}, nil, []int{3, 4}},
+		"all of one moment": {Keep{Last: 3, Unwatched: true}, func(t *testing.T, s *Store, _ Show, _ []int64) {
+			change(t, s, "UPDATE item SET published_at = 7")
+		}, nil, []int{3, 4}},
+		"neither dates nor an order": {Keep{Last: 3, Unwatched: true}, func(t *testing.T, s *Store, _ Show, _ []int64) {
+			change(t, s, "UPDATE item SET published_at = NULL")
+			change(t, s, "UPDATE show_entry SET place = NULL")
+		}, nil, nil},
+		"one without a date, in its place": {Keep{Last: 3, Unwatched: true}, func(t *testing.T, s *Store, _ Show, ids []int64) {
+			change(t, s, "UPDATE item SET published_at = NULL WHERE id = ?", ids[3])
+		}, nil, []int{3, 4}},
+		"one without a date, in a list that is not by date": {Keep{Last: 2, Unwatched: true}, func(t *testing.T, s *Store, _ Show, ids []int64) {
+			change(t, s, "UPDATE item SET published_at = NULL WHERE id = ?", ids[4])
+			change(t, s, "UPDATE show_entry SET place = 99 WHERE item_id = ?", ids[1])
+		}, nil, []int{2, 3}},
+		"a day without a time says nothing about that day": {Keep{Last: 1, Unwatched: true}, func(t *testing.T, s *Store, _ Show, ids []int64) {
+			change(t, s, "UPDATE item SET published_at = published_at / 86400000 * 86400000 WHERE id = ?", ids[1])
+			change(t, s, "UPDATE item SET published_at = (SELECT published_at FROM item WHERE id = ?) + 5 WHERE id = ?", ids[1], ids[0])
+		}, nil, []int{2, 3, 4}},
+		"nobody noted when its file was changed": {Keep{Last: 3, Unwatched: true}, func(t *testing.T, s *Store, _ Show, ids []int64) {
+			change(t, s, "UPDATE file SET modified_at = NULL WHERE item_id = ?", ids[3])
+		}, nil, []int{4}},
+		"it arrived in 1970": {Keep{Days: 30, Unwatched: true}, func(t *testing.T, s *Store, _ Show, ids []int64) {
+			change(t, s, "UPDATE item SET arrived_at = 5, published_at = NULL WHERE id = ?", ids[1])
+		}, nil, nil},
+		"it arrived before it was published": {Keep{Days: 30, Unwatched: true}, func(t *testing.T, s *Store, _ Show, ids []int64) {
+			change(t, s, "UPDATE item SET arrived_at = ?, created_at = ? WHERE id = ?", s.now().AddDate(0, 0, -50).UnixMilli(), s.now().AddDate(0, 0, -50).UnixMilli(), ids[1])
+		}, nil, nil},
+		"it will arrive": {Keep{Days: 3, Unwatched: true}, func(t *testing.T, s *Store, _ Show, ids []int64) {
+			change(t, s, "UPDATE item SET arrived_at = ? WHERE id = ?", s.now().AddDate(1, 0, 0).UnixMilli(), ids[4])
+		}, nil, nil},
 		"deleted ones leave room": {Keep{Last: 3, Unwatched: true}, func(t *testing.T, s *Store, _ Show, ids []int64) {
 			must(t, s.DeleteItem(t.Context(), ids[0]))
 		}, nil, []int{0, 4}},
@@ -117,8 +175,7 @@ func TestExpire(t *testing.T) {
 			if test.change != nil {
 				test.change(t, s, show, ids)
 			}
-			_, err := s.Expire(t.Context(), show.ID, test.away, true)
-			must(t, err)
+			expire(t, s, show.ID, test.away, true)
 			var gone []int
 			for i, id := range ids {
 				item, err := s.GetItem(t.Context(), id)
@@ -146,25 +203,28 @@ func TestExpireSparesAnEarlierSubscription(t *testing.T) {
 	}
 	again.Keep = Keep{Last: 1, Unwatched: true}
 	must(t, s.SaveSubscription(t.Context(), again))
-	if gone, err := s.Expire(t.Context(), again.ID, nil, true); err != nil || len(gone) != 0 {
-		t.Errorf("deleted %v, %v", gone, err)
+	if gone := expire(t, s, again.ID, nil, true); len(gone) != 0 {
+		t.Errorf("deleted %v", gone)
 	}
 }
 
-func TestCountExcess(t *testing.T) {
+func TestListSpare(t *testing.T) {
 	s, _ := openTest(t)
-	show, _ := keeping(t, s, Keep{})
+	show, ids := keeping(t, s, Keep{})
 	show.Keep = Keep{Last: 2, Days: 300, Unwatched: true}
-	if got, err := s.CountExcess(t.Context(), show); err != nil || got != (Excess{Items: 3, Bytes: 30}) {
+	if got, err := s.ListSpare(t.Context(), show, nil); err != nil || len(got) != 3 || got[0] != (Spare{ids[2], 10}) {
 		t.Errorf("%+v, %v", got, err)
 	}
-	if gone, err := s.Expire(t.Context(), show.ID, nil, true); err != nil || len(gone) != 0 {
-		t.Errorf("counting saved the limit: %v, %v", gone, err)
+	if gone := expire(t, s, show.ID, nil, true); len(gone) != 0 {
+		t.Errorf("counting saved the limit: %v", gone)
 	}
 	show.Keep = Keep{Days: 2, Unwatched: true}
 	must(t, s.SaveSubscription(t.Context(), show))
-	if gone, err := s.Expire(t.Context(), show.ID, nil, false); err != nil || len(gone) != 0 {
-		t.Errorf("counted days although the clock may be wrong: %v, %v", gone, err)
+	if gone := expire(t, s, show.ID, nil, false); len(gone) != 0 {
+		t.Errorf("counted days although the clock may be wrong: %v", gone)
+	}
+	if gone, err := s.Expire(t.Context(), show.ID, ids[:1], true); err != nil || len(gone) != 0 {
+		t.Errorf("deleted what it keeps: %v, %v", gone, err)
 	}
 }
 
@@ -178,6 +238,138 @@ func TestHasRoom(t *testing.T) {
 		if got, err := s.HasRoom(t.Context(), show, item); err != nil || got != want {
 			t.Errorf("number %d: %t, %v", i, got, err)
 		}
+	}
+	// What a limit would not delete has room.
+	oldest, err := s.GetItem(t.Context(), ids[4])
+	must(t, err)
+	for name, test := range map[string]struct {
+		show func(*Show)
+		item func(*Item)
+		want bool
+	}{
+		"the oldest":                      {func(*Show) {}, func(*Item) {}, false},
+		"unwatched ones stay":             {func(show *Show) { show.Keep.Unwatched = false }, func(*Item) {}, true},
+		"paused":                          {func(show *Show) { show.Paused = true }, func(*Item) {}, true},
+		"it came with another show":       {func(*Show) {}, func(item *Item) { item.ShowID = 0 }, true},
+		"no date, but a place at the end": {func(*Show) {}, func(item *Item) { item.Media.PublishedAt = time.Time{} }, false},
+	} {
+		show, item := show, oldest
+		item.Media.PublishedAt = s.now().AddDate(0, 0, -4)
+		test.show(&show)
+		test.item(&item)
+		if got, err := s.HasRoom(t.Context(), show, item); err != nil || got != test.want {
+			t.Errorf("%s: %t, %v", name, got, err)
+		}
+	}
+	change(t, s, "UPDATE show_entry SET place = NULL WHERE item_id = ?", oldest.ID)
+	oldest.Media.PublishedAt = time.Time{}
+	if got, err := s.HasRoom(t.Context(), show, oldest); err != nil || !got {
+		t.Errorf("no date and no place: %t, %v", got, err)
+	}
+}
+
+// Where a listing puts new videos says how old they are, as far as that can be told.
+func TestPlaces(t *testing.T) {
+	keys := func(ids ...string) (keys []string) {
+		for _, id := range ids {
+			keys = append(keys, "youtube "+id)
+		}
+		return keys
+	}
+	for name, test := range map[string]struct {
+		source model.Source
+		then   []string
+		want   string // from the newest; those without a place are left out
+	}{
+		"new ones on top":              {model.SourcePlaylist, []string{"d", "c", "a", "b"}, "dcab"},
+		"one further down":             {model.SourcePlaylist, []string{"d", "a", "c", "b"}, "dab"},
+		"nothing new":                  {model.SourcePlaylist, []string{"b", "a"}, "ab"},
+		"nothing familiar":             {model.SourcePlaylist, []string{"c", "d"}, "ab"},
+		"order unclear":                {model.SourcePlaylist, nil, "ab"},
+		"a playlist grows at the end":  {model.SourcePlaylist, []string{"a", "b", "c", "d"}, ""},
+		"more of a channel than first": {model.SourceChannel, []string{"a", "b", "c", "d"}, "ab"},
+	} {
+		s, _ := openTest(t)
+		listing := films
+		listing.Source = test.source
+		show, _ := addShow(t, s, listing, true, listed("a", "b"))
+		_, err := s.RecordCheck(t.Context(), show.ID, Check{Entries: listed("c", "d"), Order: keys(test.then...)}, func(Show) Route { return Route{LibraryID: 2} })
+		must(t, err)
+		rows, err := s.db.Query("SELECT entry_key FROM show_entry WHERE place IS NOT NULL ORDER BY place DESC")
+		got, err := collect(rows, err, func(row scanner) (key string, err error) { err = row.Scan(&key); return key, err })
+		must(t, err)
+		if joined := strings.ReplaceAll(strings.Join(got, ""), "youtube ", ""); joined != test.want {
+			t.Errorf("%s: %s, want %s", name, joined, test.want)
+		}
+	}
+}
+
+// A members-only video may become public, so dlish looks again: ever more seldom, and a few at a time.
+func TestLooksAgainAtMembersOnly(t *testing.T) {
+	s, clock := openTest(t)
+	ctx := t.Context()
+	entries := listed("a", "b", "c", "short", "fine")
+	for i, why := range []LeftOut{LeftOutMembers, LeftOutMembers, LeftOutMembers, LeftOutSkipped} {
+		entries[i].Wanted, entries[i].LeftOut = false, why
+	}
+	entries[0].IsMembersOnly = true
+	show, _ := addShow(t, s, films, true, entries)
+	fine := claim(t, s)
+	must(t, s.CompleteJob(ctx, fine, 2, nil))
+	check := func(problem string) []int64 {
+		t.Helper()
+		tally, err := s.RecordCheck(ctx, show.ID, Check{Problem: problem}, func(Show) Route { return Route{LibraryID: 2} })
+		must(t, err)
+		return tally.Added
+	}
+	leftOut := func(members int) {
+		t.Helper()
+		totals, err := s.TotalsByShow(ctx)
+		must(t, err)
+		if got := totals[show.ID].LeftOut; got[LeftOutMembers] != members || got[LeftOutSkipped] != 1 {
+			t.Errorf("left out: %+v", got)
+		}
+	}
+	leftOut(3)
+	if got := check(""); len(got) != 0 {
+		t.Errorf("looked again at once: %v", got)
+	}
+	clock.advance(25 * time.Hour)
+	if got := check("The site is down."); len(got) != 0 {
+		t.Errorf("looked although the site is down: %v", got)
+	}
+	added := check("")
+	if len(added) != looksAtOnce {
+		t.Fatalf("looked at %v", added)
+	}
+	leftOut(1)
+	item, err := s.GetItem(ctx, added[0])
+	must(t, err)
+	if item.Media.URL == "" || item.Media.IsMembersOnly || item.Asked {
+		t.Errorf("item: %+v", item)
+	}
+	// Still for members only, so the wait doubles.
+	for range added {
+		job := claim(t, s)
+		must(t, s.LeaveOut(ctx, job, Judged{Shows: 1, Why: map[int64]LeftOut{show.ID: LeftOutMembers}}))
+	}
+	leftOut(3)
+	if got := check(""); len(got) != 1 {
+		t.Errorf("the third: %v", got)
+	}
+	must(t, s.LeaveOut(ctx, claim(t, s), Judged{Shows: 1, Why: map[int64]LeftOut{show.ID: LeftOutMembers}}))
+	clock.advance(25 * time.Hour)
+	if got := check(""); len(got) != 0 {
+		t.Errorf("looked again after a day: %v", got)
+	}
+	clock.advance(25 * time.Hour)
+	if got := check(""); len(got) != looksAtOnce {
+		t.Errorf("after two days: %v", got)
+	}
+	// Whoever subscribes afresh without skipping them is not told that they are left out.
+	addShow(t, s, films, true, nil)
+	if totals, err := s.TotalsByShow(ctx); err != nil || len(totals[show.ID].LeftOut) != 0 {
+		t.Errorf("after subscribing again: %+v, %v", totals[show.ID], err)
 	}
 }
 
@@ -223,17 +415,19 @@ func TestFoundFiles(t *testing.T) {
 	ctx := t.Context()
 	item := addItem(t, s, "a", boxingDay)
 	file := func(name string, size int64, found bool) File {
-		return File{LibraryID: 1, Path: name, Kind: "media", Size: size, Found: found}
+		return File{LibraryID: 1, Path: name, Kind: "media", Size: size, Found: found, ModifiedAt: boxingDay}
 	}
+	edited := file("d", 1, true)
+	edited.ModifiedAt = boxingDay.Add(time.Minute)
 	enqueue(t, s, item.ID, "youtube.com")
-	must(t, s.CompleteJob(ctx, claim(t, s), 1, []File{file("a", 1, false), file("b", 1, false), file("c", 1, true)}))
+	must(t, s.CompleteJob(ctx, claim(t, s), 1, []File{file("a", 1, false), file("b", 1, false), file("c", 1, true), file("d", 1, false)}))
 	must(t, s.MarkMissing(ctx, item.ID))
 	must(t, s.WantItem(ctx, item.ID, Route{LibraryID: 1}))
 	enqueue(t, s, item.ID, "youtube.com")
-	must(t, s.CompleteJob(ctx, claim(t, s), 1, []File{file("a", 1, true), file("b", 2, true), file("c", 1, true)}))
+	must(t, s.CompleteJob(ctx, claim(t, s), 1, []File{file("a", 1, true), file("b", 2, true), file("c", 1, true), edited}))
 	files, err := s.ListFiles(ctx, item.ID)
 	must(t, err)
-	if len(files) != 3 || files[0].Found || !files[1].Found || !files[2].Found {
+	if len(files) != 4 || files[0].Found || !files[1].Found || !files[2].Found || !files[3].Found || !files[0].ModifiedAt.Equal(boxingDay) {
 		t.Errorf("files: %+v", files)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/jclement/dlish/internal/model"
 )
@@ -66,6 +67,42 @@ func TestRemoveLeavesWhatIsNotOurs(t *testing.T) {
 	}
 }
 
+// An edit can leave the size as it was. Then the time tells, but not to the second.
+func TestRemoveLeavesAnEditOfTheSameSize(t *testing.T) {
+	library, result := filed(t, episode(), nil)
+	files := own(result.Files)
+	touch := func(file File, by time.Duration) {
+		t.Helper()
+		at := file.ModifiedAt.Add(by)
+		if err := os.Chtimes(filepath.Join(library.Path, file.Path), at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, file := range files {
+		if file.ModifiedAt.IsZero() {
+			t.Fatalf("nobody noted when %s was changed", file.Path)
+		}
+	}
+	video := len(files) - 1
+	touch(files[0], 2*time.Second) // as a network share rounds it
+	touch(files[video], 3*time.Second)
+	fates, err := Examine(library, files)
+	if err != nil || fates[0] != FateGoes || fates[video] != FateStays {
+		t.Errorf("fates %v, %v", fates, err)
+	}
+	if left, err := Remove(library, files); err != nil || len(left) != 1 || left[0] != files[video] {
+		t.Errorf("left %+v, %v", left, err)
+	}
+	if fates, err = Examine(library, files); err != nil || fates[0] != FateGone {
+		t.Errorf("fates %v, %v", fates, err)
+	}
+	// Of a file from before dlish noted the time, only the size tells.
+	files[video].ModifiedAt = time.Time{}
+	if left, err := Remove(library, files); err != nil || len(left) != 0 {
+		t.Errorf("left %+v, %v", left, err)
+	}
+}
+
 // A symlink can lead to a file of someone else's.
 func TestRemoveDoesNotFollowSymlinks(t *testing.T) {
 	library, result := filed(t, episode(), nil)
@@ -81,7 +118,7 @@ func TestRemoveDoesNotFollowSymlinks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	files[len(files)-1].Size = link.Size()
+	files[len(files)-1].Size, files[len(files)-1].ModifiedAt = link.Size(), link.ModTime()
 	if left, err := Remove(library, files); err != nil || len(left) != 1 {
 		t.Errorf("left %+v, %v", left, err)
 	}

@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/jclement/dlish/internal/model"
@@ -123,7 +125,19 @@ type Entry struct {
 	JobSite string
 	// NotBefore leaves it out after all, if its page shows that it is older.
 	NotBefore time.Time
+	// LeftOut says why the subscription does not want it. Empty if that is not the reason.
+	LeftOut LeftOut
 }
+
+// LeftOut is why a subscription does not download a video it lists.
+type LeftOut string
+
+// The reasons. A video with several has the one that lasts.
+const (
+	LeftOutMembers LeftOut = "members" // only because it is for paying members, which can change
+	LeftOutSkipped LeftOut = "skipped" // it is of another kind that the subscription skips
+	LeftOutNoRoom  LeftOut = "no_room" // it is older than all that the subscription keeps
+)
 
 // Tally is what became of the wanted entries.
 type Tally struct {
@@ -137,6 +151,7 @@ type Tally struct {
 type NewShow struct {
 	Listing   model.Listing // its Entries are not used
 	Entries   []Entry       // everything listed, in the order to download
+	Order     []string      // see placeEntries
 	Route     Route
 	ProfileID int64
 	Subscribe bool
@@ -185,11 +200,24 @@ func (s *Store) AddShow(ctx context.Context, request NewShow) (show Show, tally 
 		if err != nil {
 			return err
 		}
-		tally, err = s.addEntries(ctx, tx, show, request.Entries, request.Route, request.ProfileID, PriorityBackfill)
-		if err == nil && !request.Subscribe {
-			err = markAsked(ctx, tx, show.ID, request.Entries)
+		if request.Subscribe { // what an earlier choice left out is not what this one does
+			if _, err := tx.ExecContext(ctx, "UPDATE show_entry SET left_out = '', looks = 0, look_at = NULL WHERE show_id = ?", show.ID); err != nil {
+				return err
+			}
 		}
-		return err
+		place, err := placeEntries(ctx, tx, show, request.Order)
+		if err != nil {
+			return err
+		}
+		if tally, err = s.addEntries(ctx, tx, show, request.Entries, request.Route, request.ProfileID, PriorityBackfill); err != nil {
+			return err
+		}
+		if !request.Subscribe {
+			if err := markAsked(ctx, tx, show.ID, request.Entries); err != nil {
+				return err
+			}
+		}
+		return place()
 	})
 	if err != nil {
 		return show, tally, fmt.Errorf("adding %q: %w", about.Title, err)
@@ -230,12 +258,97 @@ func (s *Store) addEntries(ctx context.Context, tx *sql.Tx, show Show, entries [
 			tally.Removed++
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO show_entry (show_id, entry_key, item_id, wanted) VALUES (?, ?, ?, ?)
-			ON CONFLICT (show_id, entry_key) DO UPDATE SET item_id = COALESCE(item_id, excluded.item_id), wanted = MAX(wanted, excluded.wanted)`,
+			ON CONFLICT (show_id, entry_key) DO UPDATE SET item_id = COALESCE(item_id, excluded.item_id), wanted = MAX(wanted, excluded.wanted),
+				left_out = CASE WHEN excluded.wanted THEN '' ELSE left_out END`,
 			show.ID, entry.Key(), nullID(found.ItemID), entry.Wanted); err != nil {
 			return tally, err
 		}
+		if !entry.Wanted && entry.LeftOut != "" {
+			if err := s.noteLeftOut(ctx, tx, show.ID, entry, 0); err != nil {
+				return tally, err
+			}
+		}
 	}
 	return tally, nil
+}
+
+// placeEntries notes how old the videos of a show are among each other, by the order its listing has them
+// in. order holds their keys from the newest to the oldest, or nothing if that is unclear. It looks at
+// what the show listed so far, so call it before addEntries, and what it returns after.
+//
+// Only new videos above all the old ones are certainly newer. One that appears further down can be
+// anything, and has no place. If a playlist grows at its other end, it runs the other way than thought,
+// or was cut short before. Then no place in it is certain any more.
+func placeEntries(ctx context.Context, tx *sql.Tx, show Show, order []string) (place func() error, err error) {
+	before, err := seenEntries(ctx, tx, show.ID)
+	if err != nil {
+		return nil, err
+	}
+	fresh := 0
+	for fresh < len(order) && !before[order[fresh]] {
+		fresh++
+	}
+	isUnrelated := fresh == len(order) && len(before) > 0
+	growsBelow := fresh < len(order) && !before[order[len(order)-1]]
+	return func() error {
+		if growsBelow && show.Listing.Source == model.SourcePlaylist {
+			_, err := tx.ExecContext(ctx, "UPDATE show_entry SET place = NULL WHERE show_id = ?", show.ID)
+			return err
+		}
+		if isUnrelated || fresh == 0 {
+			return nil
+		}
+		var top int64
+		if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(place), 0) FROM show_entry WHERE show_id = ?", show.ID).Scan(&top); err != nil {
+			return err
+		}
+		for i, key := range order[:fresh] {
+			if _, err := tx.ExecContext(ctx, "UPDATE show_entry SET place = ? WHERE show_id = ? AND entry_key = ?",
+				top+int64(fresh-i), show.ID, key); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, nil
+}
+
+const (
+	// firstLook is how long after a members-only video was left out dlish looks whether it still is one.
+	// The wait doubles each time, so a video that stays closed is asked for about ten times in three years.
+	firstLook = 24 * time.Hour
+	mostLooks = 12 // from here on the wait stays the same
+	// looksAtOnce is how many of them one check of a show looks at.
+	looksAtOnce = 2
+)
+
+// noteLeftOut records why a show does not want an entry, and when to look again if that can change. looks
+// is how often dlish has looked at it already.
+func (s *Store) noteLeftOut(ctx context.Context, tx *sql.Tx, showID int64, entry Entry, looks int) error {
+	var next, encoded any = nil, ""
+	if entry.LeftOut == LeftOutMembers {
+		next = s.now().Add(firstLook << min(looks, mostLooks)).UnixMilli()
+		again := entry
+		again.Wanted, again.LeftOut, again.IsMembersOnly = true, "", false // which is what is to be found out
+		var err error
+		if encoded, err = toJSON(again); err != nil {
+			return err
+		}
+	}
+	return execOne(ctx, tx, "UPDATE show_entry SET left_out = ?, looks = ?, look_at = ?, entry_json = ? WHERE show_id = ? AND entry_key = ?",
+		entry.LeftOut, looks, next, encoded, showID, entry.Key())
+}
+
+// lookAgain returns a few members-only videos that a show left out and whose time to be looked at has come.
+func (s *Store) lookAgain(ctx context.Context, tx *sql.Tx, showID int64) ([]Entry, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT entry_json FROM show_entry WHERE show_id = ? AND left_out = ? AND item_id IS NULL AND look_at <= ?
+		ORDER BY look_at LIMIT ?`, showID, LeftOutMembers, s.now().UnixMilli(), looksAtOnce)
+	return collect(rows, err, func(row scanner) (entry Entry, err error) {
+		var encoded string
+		if err = row.Scan(&encoded); err == nil {
+			err = json.Unmarshal([]byte(encoded), &entry)
+		}
+		return entry, err
+	})
 }
 
 // markAsked notes that a person asked for the wanted entries.
@@ -286,6 +399,8 @@ var ErrWanted = errors.New("this video is wanted after all")
 type Judged struct {
 	NotBefore time.Time // the item's
 	Shows     int       // how many want it
+	// Why says for each show why it does not want the video after all.
+	Why map[int64]LeftOut
 	// IsTooOld is set if the video is older than NotBefore. That limit belongs to what was asked for, so
 	// it holds for a list that a person downloads once too.
 	IsTooOld bool
@@ -303,8 +418,39 @@ func (s *Store) LeaveOut(ctx context.Context, job Job, judged Judged) error {
 		if item.Asked && !judged.IsTooOld || shows != judged.Shows || !item.NotBefore.Equal(judged.NotBefore) {
 			return ErrWanted
 		}
-		return nil
+		return s.noteReasons(ctx, tx, job, item, judged)
 	})
+}
+
+// noteReasons records why each show leaves out an item that is about to go.
+func (s *Store) noteReasons(ctx context.Context, tx *sql.Tx, job Job, item Item, judged Judged) error {
+	type line struct {
+		showID int64
+		key    string
+		looks  int
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT show_id, entry_key, looks FROM show_entry WHERE item_id = ? AND wanted = 1", item.ID)
+	lines, err := collect(rows, err, func(row scanner) (one line, err error) {
+		err = row.Scan(&one.showID, &one.key, &one.looks)
+		return one, err
+	})
+	if err != nil {
+		return err
+	}
+	for _, one := range lines {
+		why := judged.Why[one.showID]
+		if why == "" {
+			continue
+		}
+		entry := Entry{ListingEntry: model.ListingEntry{URL: item.Media.URL, Title: item.Media.Title, Duration: item.Media.Duration,
+			Thumbnail: item.Media.Thumbnail, PublishedAt: item.Media.PublishedAt, Season: item.Media.Season, Episode: item.Media.Episode,
+			IsSpecial: item.Media.IsSpecial, IsShort: item.Media.IsShort}, JobSite: job.Site, NotBefore: item.NotBefore, LeftOut: why}
+		entry.Extractor, entry.ID, _ = strings.Cut(one.key, " ") // the listing's name for it
+		if err := s.noteLeftOut(ctx, tx, one.showID, entry, one.looks+1); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // MergeItem ends a running job whose video turned out to be one dlish knows under another identity. The
@@ -369,7 +515,11 @@ func (s *Store) DueShows(ctx context.Context, longest time.Duration) ([]Show, er
 
 // SeenEntries returns the keys of everything a show has listed so far.
 func (s *Store) SeenEntries(ctx context.Context, showID int64) (map[string]bool, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT entry_key FROM show_entry WHERE show_id = ?", showID)
+	return seenEntries(ctx, s.db, showID)
+}
+
+func seenEntries(ctx context.Context, q querier, showID int64) (map[string]bool, error) {
+	rows, err := q.QueryContext(ctx, "SELECT entry_key FROM show_entry WHERE show_id = ?", showID)
 	seen := map[string]bool{}
 	_, err = collect(rows, err, func(row scanner) (key string, err error) {
 		err = row.Scan(&key)
@@ -384,15 +534,17 @@ func (s *Store) SeenEntries(ctx context.Context, showID int64) (map[string]bool,
 
 // Check is the result of looking for new videos. One can fail and still have found some.
 type Check struct {
-	Entries []Entry // those not seen before
-	Listed  bool    // it read a listing, not only a feed
-	Problem string  // why it failed; empty if it worked
+	Entries []Entry  // those not seen before
+	Order   []string // of all that was listed; see placeEntries
+	Listed  bool     // it read a listing, not only a feed
+	Problem string   // why it failed; empty if it worked
 	// Poster and Fanart are a channel's pictures now, if the listing named any.
 	Poster, Fanart string
 	Next           time.Time
 }
 
-// RecordCheck saves a check and queues what it found, all or nothing. If the subscription was paused
+// RecordCheck saves a check and queues what it found, all or nothing. A check that worked also queues a few
+// members-only videos left out before, to see whether they still are. If the subscription was paused
 // or ended meanwhile it changes nothing.
 func (s *Store) RecordCheck(ctx context.Context, showID int64, check Check, route func(Show) Route) (Tally, error) {
 	var tally Tally
@@ -405,7 +557,22 @@ func (s *Store) RecordCheck(ctx context.Context, showID int64, check Check, rout
 		if err != nil {
 			return err
 		}
-		if tally, err = s.addEntries(ctx, tx, show, check.Entries, route(show), show.ProfileID, PriorityNew); err != nil {
+		place, err := placeEntries(ctx, tx, show, check.Order)
+		if err != nil {
+			return err
+		}
+		entries := check.Entries
+		if check.Problem == "" {
+			again, err := s.lookAgain(ctx, tx, showID)
+			if err != nil {
+				return err
+			}
+			entries = slices.Concat(entries, again)
+		}
+		if tally, err = s.addEntries(ctx, tx, show, entries, route(show), show.ProfileID, PriorityNew); err != nil {
+			return err
+		}
+		if err := place(); err != nil {
 			return err
 		}
 		if check.Problem != "" {
@@ -464,6 +631,7 @@ type ShowTotals struct {
 	Items, Waiting, Recent int // Recent ones arrived in the last day
 	MembersOnly            int // see Job.IsNoted; not in Waiting
 	Bytes                  int64
+	LeftOut                map[LeftOut]int
 }
 
 // GetShow returns one show, subscribed or not.
@@ -514,6 +682,23 @@ func (s *Store) TotalsByShow(ctx context.Context) (map[int64]ShowTotals, error) 
 	})
 	if err != nil {
 		return nil, fmt.Errorf("adding up subscriptions: %w", err)
+	}
+	rows, err = s.db.QueryContext(ctx, `SELECT show_id, left_out, COUNT(*) FROM show_entry
+		WHERE left_out <> '' AND item_id IS NULL GROUP BY show_id, left_out`)
+	_, err = collect(rows, err, func(row scanner) (id int64, err error) {
+		var why LeftOut
+		var number int
+		err = row.Scan(&id, &why, &number)
+		total := totals[id]
+		if total.LeftOut == nil {
+			total.LeftOut = map[LeftOut]int{}
+		}
+		total.LeftOut[why] = number
+		totals[id] = total
+		return id, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("counting what subscriptions leave out: %w", err)
 	}
 	return totals, nil
 }

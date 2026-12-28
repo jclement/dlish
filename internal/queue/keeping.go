@@ -36,20 +36,18 @@ func (q *Queue) Delete(ctx context.Context, itemID int64) (Deleted, error) {
 		return Deleted{}, err
 	}
 	if item.State != model.ItemHave && item.State != model.ItemMissing {
-		return Deleted{}, &Refusal{Known: true, Text: "There is nothing to delete: dlish has no file of this video."}
+		return Deleted{}, errNothingToDelete
 	}
 	files, err := q.Store.ListFiles(ctx, itemID)
 	if err != nil {
 		return Deleted{}, err
 	}
-	for _, libraryID := range librariesOf(files) {
-		library, err := q.Store.GetLibrary(ctx, libraryID)
-		if err != nil {
-			return Deleted{}, err
-		}
-		if problem := q.checkLibrary(library, false).Problem; problem != "" {
-			return Deleted{}, &Refusal{Known: true, Text: problem + " Nothing was deleted."}
-		}
+	fates, err := q.examine(ctx, files)
+	if err != nil {
+		return Deleted{}, err
+	}
+	if len(files) > 0 && !slices.ContainsFunc(fates, func(fate filing.Fate) bool { return fate != filing.FateGone }) {
+		return Deleted{}, &Refusal{Known: true, Text: NoneFound}
 	}
 	if err := q.Store.DeleteItem(ctx, itemID); errors.Is(err, store.ErrJobOpen) {
 		return Deleted{}, &Refusal{Known: true, Text: "This is being downloaded again. Take it out of the queue first."}
@@ -65,6 +63,78 @@ func (q *Queue) Delete(ctx context.Context, itemID int64) (Deleted, error) {
 	q.Changes.Shows()
 	q.Changes.Setup()
 	return deleted, nil
+}
+
+// NoneFound says that a video has no file where dlish put it. It may be another disk that is there.
+const NoneFound = "None of this video's files are where dlish put them. Someone may have moved them, or another disk is in place of the " +
+	"right one. Nothing was deleted, and dlish keeps its record of them."
+
+// Doomed is one file of a video, and what deleting the video would do with it.
+type Doomed struct {
+	Path string // in full
+	File store.File
+	Fate filing.Fate
+}
+
+// PreviewDelete says what Delete would do now, file by file, and changes nothing. A *Refusal explains why
+// it would do nothing.
+func (q *Queue) PreviewDelete(ctx context.Context, itemID int64) ([]Doomed, error) {
+	item, err := q.Store.GetItem(ctx, itemID)
+	if err != nil {
+		return nil, err
+	}
+	if item.State != model.ItemHave && item.State != model.ItemMissing {
+		return nil, errNothingToDelete
+	}
+	files, err := q.Store.ListFiles(ctx, itemID)
+	if err != nil {
+		return nil, err
+	}
+	fates, err := q.examine(ctx, files)
+	if err != nil {
+		return nil, err
+	}
+	doomed := make([]Doomed, len(files))
+	for i, file := range files {
+		library, err := q.Store.GetLibrary(ctx, file.LibraryID)
+		if err != nil {
+			return nil, err
+		}
+		doomed[i] = Doomed{Path: filepath.Join(library.Path, filepath.FromSlash(file.Path)), File: file, Fate: fates[i]}
+	}
+	return doomed, nil
+}
+
+var errNothingToDelete = &Refusal{Known: true, Text: "There is nothing to delete: dlish has no file of this video."}
+
+// examine says what deleting would do with each file. A *Refusal says that one cannot be looked at, as
+// when its disk is away.
+func (q *Queue) examine(ctx context.Context, files []store.File) ([]filing.Fate, error) {
+	fates := make([]filing.Fate, len(files))
+	for _, id := range librariesOf(files) {
+		library, err := q.Store.GetLibrary(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if problem := q.checkLibrary(library, false).Problem; problem != "" {
+			return nil, &Refusal{Known: true, Text: problem + " Nothing was deleted."}
+		}
+		for i, file := range files {
+			if file.LibraryID != id {
+				continue
+			}
+			found, err := filing.Examine(library, []filing.File{asFiled(file)})
+			if err != nil {
+				return nil, &Refusal{Known: true, Text: Sentence(err) + " Nothing was deleted."}
+			}
+			fates[i] = found[0]
+		}
+	}
+	return fates, nil
+}
+
+func asFiled(file store.File) filing.File {
+	return filing.File{Path: file.Path, Kind: filing.FileKind(file.Kind), Size: file.Size, Found: file.Found, ModifiedAt: file.ModifiedAt}
 }
 
 func librariesOf(files []store.File) []int64 {
@@ -100,7 +170,7 @@ func (q *Queue) removeFiles(ctx context.Context, itemID int64) (Deleted, error) 
 		var files []filing.File
 		for _, file := range recorded {
 			if file.LibraryID == id {
-				files = append(files, filing.File{Path: file.Path, Kind: filing.FileKind(file.Kind), Size: file.Size, Found: file.Found})
+				files = append(files, asFiled(file))
 			}
 		}
 		left, err := filing.Remove(library, files)
@@ -194,6 +264,48 @@ func (q *Queue) awayLibraries(ctx context.Context) ([]int64, error) {
 	return away, nil
 }
 
+// Excess returns what the limits of a subscription, as it is given, would delete. Videos on a disk that is
+// away count, because they go once it is back.
+func (q *Queue) Excess(ctx context.Context, show store.Show) ([]store.Spare, error) {
+	if show.Keep.IsZero() {
+		return nil, nil
+	}
+	away, err := q.awayLibraries(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return q.spare(ctx, show, nil, away)
+}
+
+// spare returns what limits delete, without the videos in the libraries skip. It passes over a video whose
+// own file someone has changed, replaced or moved: that is not dlish's to judge, so all of the video stays.
+// Of videos in the libraries unseen, that cannot be told.
+func (q *Queue) spare(ctx context.Context, show store.Show, skip, unseen []int64) ([]store.Spare, error) {
+	found, err := q.Store.ListSpare(ctx, show, skip)
+	if err != nil {
+		return nil, err
+	}
+	var spare []store.Spare
+	for _, one := range found {
+		files, err := q.Store.ListFiles(ctx, one.ItemID)
+		if err != nil {
+			return nil, err
+		}
+		if !slices.ContainsFunc(librariesOf(files), func(id int64) bool { return slices.Contains(unseen, id) }) && !q.isAsFiled(ctx, files) {
+			continue
+		}
+		spare = append(spare, one)
+	}
+	return spare, nil
+}
+
+// isAsFiled reports whether a video's own file is certainly there as dlish left it.
+func (q *Queue) isAsFiled(ctx context.Context, files []store.File) bool {
+	files = slices.DeleteFunc(slices.Clone(files), func(file store.File) bool { return file.Kind != string(filing.FileMedia) })
+	fates, err := q.examine(ctx, files)
+	return err == nil && len(files) > 0 && !slices.ContainsFunc(fates, func(fate filing.Fate) bool { return fate != filing.FateGoes })
+}
+
 // expire marks what the limits of subscriptions leave over. Where a disk is away nothing is marked.
 func (q *Queue) expire(ctx context.Context, useDays bool) error {
 	shows, err := q.Store.ListSubscriptions(ctx)
@@ -209,7 +321,21 @@ func (q *Queue) expire(ctx context.Context, useDays bool) error {
 		return err
 	}
 	for _, show := range shows {
-		gone, err := q.Store.Expire(ctx, show.ID, away, useDays)
+		if !useDays {
+			show.Keep.Days = 0
+		}
+		spare, err := q.spare(ctx, show, away, nil)
+		if err != nil {
+			return err
+		}
+		if len(spare) == 0 {
+			continue
+		}
+		ids := make([]int64, len(spare))
+		for i, one := range spare {
+			ids[i] = one.ItemID
+		}
+		gone, err := q.Store.Expire(ctx, show.ID, ids, useDays)
 		if err != nil {
 			return err
 		}
@@ -263,30 +389,44 @@ func (q *Queue) leaveUnwanted(r *run) error {
 	if err != nil {
 		return err
 	}
+	var why map[int64]store.LeftOut
 	if !isTooOld {
-		if isWanted, err := q.isWantedBy(r, shows); err != nil || isWanted {
+		if why, err = q.reasonsAgainst(r, shows); err != nil || len(why) < max(len(shows), 1) {
 			return err
 		}
 	}
-	err = q.Store.LeaveOut(r.ctx, r.job, store.Judged{NotBefore: r.item.NotBefore, Shows: len(shows), IsTooOld: isTooOld})
+	err = q.Store.LeaveOut(r.ctx, r.job, store.Judged{NotBefore: r.item.NotBefore, Shows: len(shows), IsTooOld: isTooOld, Why: why})
 	if errors.Is(err, store.ErrWanted) {
 		return nil // someone came to want it since this run began
 	}
 	return cmp.Or(err, errLeftOut)
 }
 
-// isWantedBy reports whether any of the shows neither skips the video nor has enough newer ones. A video
-// of no show at all is wanted.
-func (q *Queue) isWantedBy(r *run, shows []store.Show) (bool, error) {
+// reasonsAgainst says for each show that does not want the video why. A limit counts only if no other show
+// lists the video as wanted, because that is also when it deletes.
+func (q *Queue) reasonsAgainst(r *run, shows []store.Show) (map[int64]store.LeftOut, error) {
+	why := map[int64]store.LeftOut{}
 	for _, show := range shows {
-		if show.Skip.Media(r.item.Media) {
+		media := r.item.Media
+		if show.Skip.Media(media) {
+			why[show.ID] = store.LeftOutSkipped
+			if media.IsMembersOnly = false; !show.Skip.Media(media) {
+				why[show.ID] = store.LeftOutMembers
+			}
 			continue
 		}
-		if hasRoom, err := q.Store.HasRoom(r.ctx, show, r.item); err != nil || hasRoom {
-			return hasRoom, err
+		if len(shows) > 1 {
+			continue
+		}
+		hasRoom, err := q.Store.HasRoom(r.ctx, show, r.item)
+		if err != nil {
+			return nil, err
+		}
+		if !hasRoom {
+			why[show.ID] = store.LeftOutNoRoom
 		}
 	}
-	return len(shows) == 0, nil
+	return why, nil
 }
 
 // membersOnly leaves a video out that only paying members may watch, if all of its shows skip those.

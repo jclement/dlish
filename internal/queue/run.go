@@ -231,7 +231,7 @@ func (q *Queue) complete(ctx context.Context, r *run, library model.Library, fil
 	for _, file := range filed {
 		if !file.Shared {
 			files = append(files, store.File{LibraryID: library.ID, Path: file.Path, Kind: string(file.Kind),
-				Size: file.Size, ProfileID: cmp.Or(r.job.ProfileID, library.ProfileID), Found: file.Found})
+				Size: file.Size, ProfileID: cmp.Or(r.job.ProfileID, library.ProfileID), Found: file.Found, ModifiedAt: file.ModifiedAt})
 		}
 	}
 	return q.Store.CompleteJob(ctx, r.job, library.ID, files)

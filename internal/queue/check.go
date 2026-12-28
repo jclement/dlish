@@ -145,7 +145,7 @@ func (q *Queue) look(ctx context.Context, show store.Show) (store.Check, error) 
 			return result, err
 		}
 	}
-	result.Entries, result.Listed = unseen(listing.Entries, show, seen), true
+	result.Entries, result.Order, result.Listed = unseen(listing.Entries, show, seen), newestFirst(listing.Entries), true
 	result.Poster, result.Fanart = listing.Poster, listing.Fanart
 	return result, nil
 }
@@ -205,13 +205,17 @@ func (q *Queue) list(ctx context.Context, known model.Listing, only int) (model.
 }
 
 // unseen returns new entries in the order to download. Those too old for the subscription, or of a kind
-// it skips, are noted, so that they are not looked at again.
+// it skips, are noted, so that they do not count as new again.
 func unseen(listed []model.ListingEntry, show store.Show, seen map[string]bool) []store.Entry {
 	var fresh []store.Entry
 	for _, entry := range listed {
 		if !seen[entry.Key()] {
-			fresh = append(fresh, store.Entry{ListingEntry: entry, JobSite: jobSite(entry, show.Listing),
-				Wanted: !show.Unlisted && !isBefore(entry, show.Since) && !show.Skip.Entry(entry), NotBefore: show.Since})
+			one := store.Entry{ListingEntry: entry, JobSite: jobSite(entry, show.Listing), NotBefore: show.Since}
+			if !show.Unlisted && !isBefore(entry, show.Since) {
+				one.LeftOut = leftOutBy(show.Skip, entry)
+				one.Wanted = one.LeftOut == ""
+			}
+			fresh = append(fresh, one)
 		}
 	}
 	return fresh

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jclement/dlish/internal/filing"
 	"github.com/jclement/dlish/internal/model"
 	"github.com/jclement/dlish/internal/queue"
 	"github.com/jclement/dlish/internal/store"
@@ -271,6 +272,31 @@ func (s *Server) getItem(_ http.ResponseWriter, r *http.Request) (any, error) {
 		return nil, err
 	}
 	return s.itemByID(r.Context(), id)
+}
+
+func (s *Server) getDeletePreview(_ http.ResponseWriter, r *http.Request) (any, error) {
+	id, err := pathID(r)
+	if err != nil {
+		return nil, err
+	}
+	doomed, err := s.Queue.PreviewDelete(r.Context(), id)
+	if err != nil {
+		return nil, err
+	}
+	shown := DeletePreview{Goes: []File{}, Stays: []File{}, Missing: []File{}}
+	for _, one := range doomed {
+		file := File{Path: one.Path, Kind: one.File.Kind, SizeBytes: one.File.Size}
+		switch one.Fate {
+		case filing.FateGoes:
+			shown.Goes = append(shown.Goes, file)
+			shown.IsUnsure = shown.IsUnsure || one.File.IsUnsure
+		case filing.FateStays:
+			shown.Stays = append(shown.Stays, file)
+		case filing.FateGone:
+			shown.Missing = append(shown.Missing, file)
+		}
+	}
+	return shown, nil
 }
 
 func (s *Server) deleteItem(_ http.ResponseWriter, r *http.Request) (any, error) {

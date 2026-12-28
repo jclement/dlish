@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -76,10 +77,26 @@ func TestSkipKeepAndDelete(t *testing.T) {
 		t.Errorf("preview: %+v", comes)
 	}
 	b.want(http.StatusBadRequest, "POST", path+"/keep-preview", KeepRequest{KeepDays: -1}, nil)
-	change := SubscriptionChange{LibraryID: subscription.LibraryID, KeepLast: 1, KeepDays: 30, DeleteUnwatched: true, Skip: Skip{Shorts: true, LongerThanSeconds: 3600}}
+	change := SubscriptionChange{LibraryID: subscription.LibraryID, Skip: Skip{Shorts: true, LongerThanSeconds: 3600},
+		Keep: &KeepChange{KeepLast: 1, KeepDays: 30, DeleteUnwatched: true}}
+	refused := b.want(http.StatusConflict, "PUT", path, change, nil)
+	if refused.Keep == nil || refused.Keep.Count != 1 || !slices.Equal(refused.Keep.ItemIDs, comes.ItemIDs) {
+		t.Errorf("refused with %+v", refused)
+	}
+	b.want(http.StatusOK, "GET", path, nil, &subscription)
+	if subscription.KeepLast != 0 || subscription.ItemCount != 2 {
+		t.Errorf("a refused change was saved: %+v", subscription)
+	}
+	change.Keep.Agreed = comes.ItemIDs
 	b.want(http.StatusOK, "PUT", path, change, &subscription)
 	if subscription.KeepLast != 1 || subscription.KeepDays != 30 || !subscription.DeleteUnwatched || !subscription.Skip.Shorts || len(subscription.Skip.Words) != 0 {
 		t.Errorf("changed: %+v", subscription)
+	}
+	// Another change, as from a page that was opened before, leaves the limits alone.
+	change.Keep = nil
+	b.want(http.StatusOK, "PUT", path, change, &subscription)
+	if subscription.KeepLast != 1 {
+		t.Errorf("another change took the limit away: %+v", subscription)
 	}
 	export := untilExport(w, "keep_last: 1", "keep_days: 30", "delete_unwatched: true", "skip_shorts: true", "skip_longer_than_seconds: 3600", `id: "two"`, `state: "deleted"`)
 	if strings.Contains(export, `id: "one"`) {
@@ -91,6 +108,11 @@ func TestSkipKeepAndDelete(t *testing.T) {
 	if len(items) != 1 {
 		t.Fatalf("items: %+v", items)
 	}
+	var question DeletePreview
+	b.want(http.StatusOK, "GET", fmt.Sprintf("/items/%d/delete-preview", items[0].ID), nil, &question)
+	if len(question.Goes) != len(items[0].Files) || len(question.Stays) != 0 || len(question.Missing) != 0 || question.IsUnsure {
+		t.Errorf("question: %+v", question)
+	}
 	var deleted DeletedItem
 	remove := fmt.Sprintf("/items/%d", items[0].ID)
 	b.want(http.StatusOK, "DELETE", remove, nil, &deleted)
@@ -98,6 +120,7 @@ func TestSkipKeepAndDelete(t *testing.T) {
 		t.Errorf("deleted: %+v", deleted)
 	}
 	b.want(http.StatusConflict, "DELETE", remove, nil, nil)
+	b.want(http.StatusConflict, "GET", remove+"/delete-preview", nil, nil)
 	b.want(http.StatusNotFound, "DELETE", "/items/999", nil, nil)
 	untilExport(w, `id: "one"`)
 }

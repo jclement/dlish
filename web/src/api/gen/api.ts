@@ -26,6 +26,10 @@ export interface Error {
    * Detail is yt-dlp's own text, folded away in the interface.
    */
   detail?: string;
+  /**
+   * Keep is set if a change was refused because it would delete videos nobody agreed to: what it comes to now.
+   */
+  keep?: KeepPreview;
 }
 /**
  * Meta comes beside "data" in answers that have pages: {"data": [...], "meta": {...}}.
@@ -315,9 +319,13 @@ export interface Subscription {
   item_count: number /* int */;
   waiting_count: number /* int */;
   /**
-   * MembersCount is how many videos only paying members may watch. They are left alone.
+   * MembersCount is how many videos dlish tried and only paying members may watch. They are left alone.
    */
   members_count: number /* int */;
+  /**
+   * LeftOut is how many listed videos the settings leave out, by why.
+   */
+  left_out: LeftOut;
   /**
    * LoginSite is a site that wants a signed-in account before the rest is downloaded.
    */
@@ -334,6 +342,17 @@ export interface Subscription {
   latest: Item[];
 }
 /**
+ * LeftOut counts the videos that a subscription lists and does not download.
+ */
+export interface LeftOut {
+  /**
+   * Members are left out only because they are for paying members. dlish looks again whether they still are.
+   */
+  members: number /* int */;
+  skipped: number /* int */; // of another kind that it skips
+  no_room: number /* int */; // older than all that it keeps
+}
+/**
  * ShowPlace is what GET /shows wants to know.
  */
 export interface ShowPlace {
@@ -341,18 +360,28 @@ export interface ShowPlace {
   key: string;
 }
 /**
- * SubscriptionChange is what can be changed about a subscription. It replaces every setting. Videos
- * already filed stay put, but those beyond keep_last or keep_days are deleted; ask first what that
- * comes to, with KeepRequest.
+ * SubscriptionChange is what can be changed about a subscription. It replaces every setting except what it
+ * keeps, which stays as it is without "keep". Videos already filed stay put.
  */
 export interface SubscriptionChange {
   library_id: number /* int64 */;
   profile_id: number /* int64 */;
   paused: boolean;
   skip: Skip;
+  /**
+   * Keep changes what it keeps.
+   */
+  keep?: KeepChange;
+}
+/**
+ * KeepChange sets the limits of a subscription, which deletes the videos beyond them. If that would delete
+ * one that is not in agreed, nothing changes, and the answer is an error with a fresh preview.
+ */
+export interface KeepChange {
   keep_last: number /* int */;
   keep_days: number /* int */;
   delete_unwatched: boolean; // whether those limits also delete videos nobody has watched
+  agreed: number /* int64 */[]; // item_ids of the KeepPreview that a person said yes to
 }
 /**
  * KeepRequest asks what a subscription would delete if it kept only so much. It changes nothing.
@@ -368,6 +397,7 @@ export interface KeepRequest {
 export interface KeepPreview {
   count: number /* int */;
   size_bytes: number /* int64 */;
+  item_ids: number /* int64 */[];
 }
 /**
  * Item is a video dlish knows, with its unfinished job if there is one.
@@ -381,6 +411,22 @@ export interface Item {
   added_at: string;
   files: File[];
   job?: Job;
+}
+/**
+ * DeletePreview says what deleting a video would do now, file by file. If goes and stays are both empty,
+ * none of its files are where dlish put them, and deleting is refused.
+ */
+export interface DeletePreview {
+  goes: File[];
+  /**
+   * Stays are files that dlish did not write, or that have changed since.
+   */
+  stays: File[];
+  missing: File[];
+  /**
+   * IsUnsure is set if nobody noted whether dlish wrote those that go, as for videos from before it did.
+   */
+  is_unsure: boolean;
 }
 /**
  * DeletedItem is what came of deleting a video. Its entry stays, so that it is not fetched again.
