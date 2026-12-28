@@ -146,7 +146,9 @@ own browser about each, starts with the first it accepts, and steps down by itse
   itself: an element forgets it with every new source, and Firefox takes a lost connection for the end of
   the video.
 - **Sound may outlast the picture.** A conversion repeats the last picture until the sound ends. One that
-  begins after the picture's end has none to repeat, and shows black.
+  begins after the picture's end has none to repeat, and shows black. Only for such files does ffmpeg wait
+  for the slower of the two (`-max_interleave_delta 0`): where the sound ends first, it would convert all
+  the rest before it gave out another piece.
 - **Specials (season 0) are played last,** and never start by themselves after a regular episode.
 - **Subtitles are text.** They are parsed and written again with everything escaped; the page shows
   them as text and never as HTML.
@@ -185,7 +187,7 @@ time, so a new arrival does not wait for the first run through a large library.
   video. It is due again after 10 minutes, then after twice as long each time, 8 times in 21 hours, and
   what could be read is found meanwhile. The page says how many videos are still to be read, and how many
   could not be. A file that ffprobe calls invalid is passed over at once, and other files start afresh.
-- **A library whose disk is away** is asked once in 10 minutes, not once for each video. That is not a try.
+- **A library whose disk is away,** or whose share answers with an error, is asked once in 10 minutes, not once for each video. That is not a try.
 - **Stopping does not wait for a share that hangs:** 3 seconds, and then dlish ends without the indexer.
 - **A passage is up to 8 lines,** so words on either side of a line break are found together. It keeps the
   time of each line. The video opens at the line whose different found words have the most letters, so

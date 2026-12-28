@@ -34,8 +34,8 @@ type Video struct {
 	Width, Height int
 	Rate          float64 // pictures a second
 	IsReordered   bool    // it has B-frames, so pictures are stored in another order than shown
-	// Duration is how long there are pictures, which may be less than the file goes on. Zero if it does not say.
-	Duration time.Duration
+	// End is when the pictures end, which may be before the file does. Zero if it does not say.
+	End time.Duration
 }
 
 // Audio is a file's sound.
@@ -91,6 +91,7 @@ type probed struct {
 		Width       int
 		Height      int
 		FrameRate   string `json:"avg_frame_rate"`
+		Start       string `json:"start_time"`
 		Duration    string
 		Tags        struct{ Duration string } // where Matroska has it, as 01:02:03.456
 		Disposition struct {
@@ -103,6 +104,7 @@ type probed struct {
 	}
 	Format struct {
 		Name     string `json:"format_name"`
+		Start    string `json:"start_time"`
 		Duration string
 	}
 }
@@ -157,9 +159,14 @@ func (p probed) info() Info {
 		switch {
 		case stream.Type == "video" && info.Video == nil && stream.Disposition.AttachedPicture == 0:
 			info.Video = &Video{Codec: stream.Codec, Width: stream.Width, Height: stream.Height, Rate: rate(stream.FrameRate),
-				IsReordered: stream.Reordered > 0, Duration: cmp.Or(seconds(stream.Duration), clockTime(stream.Tags.Duration)),
+				IsReordered: stream.Reordered > 0, End: clockTime(stream.Tags.Duration),
 				Tag: videoTag(stream.Codec, stream.Profile, stream.Level, depth(stream.PixelFormat),
 					float64(stream.Width*stream.Height), rate(stream.FrameRate))}
+			// Matroska's tag is the end, and beside it ffprobe may give the length of the whole file. Others
+			// have only a length, which counts from the first picture.
+			if length := seconds(stream.Duration); info.Video.End == 0 && length > 0 {
+				info.Video.End = seconds(stream.Start) - seconds(p.Format.Start) + length
+			}
 		case stream.Type == "audio" && info.Audio == nil:
 			info.Audio = &Audio{Codec: stream.Codec, Tag: audioTags[stream.Codec]}
 		}

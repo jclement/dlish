@@ -42,11 +42,22 @@ func TestChaptersAreCut(t *testing.T) {
 
 // Its library is asked once, not every video in it.
 func TestALibraryThatIsAway(t *testing.T) {
+	broken := filepath.Join(t.TempDir(), "broken")
+	if err := os.WriteFile(broken, nil, 0o600); err != nil { // opening it as a folder is an error, as on a share that is down
+		t.Fatal(err)
+	}
+	for name, folder := range map[string]string{"gone": filepath.Join(t.TempDir(), "gone"), "broken": broken} {
+		t.Run(name, func(t *testing.T) { testAway(t, folder) })
+	}
+}
+
+func testAway(t *testing.T, folder string) {
+	t.Helper()
 	var log bytes.Buffer
 	old := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
 	defer slog.SetDefault(old)
-	db := libraryWith(t, 5)
+	db := libraryWith(t, folder, 5)
 	x := New(db, playback.Tools{})
 	for range 3 {
 		if err := x.readAll(t.Context()); err != nil {
@@ -56,13 +67,16 @@ func TestALibraryThatIsAway(t *testing.T) {
 	if lines := strings.Count(log.String(), "\n"); lines != 1 {
 		t.Errorf("%d lines in the log:\n%s", lines, log.String())
 	}
+	if _, err := db.NextUnread(t.Context(), nil); err != nil {
+		t.Errorf("a try was used up: %v", err)
+	}
 	if found, err := db.Search(t.Context(), ""); err != nil || found.Unread != 5 {
 		t.Errorf("unread: %+v, %v", found, err)
 	}
 }
 
-// libraryWith returns a store with this many videos in a library whose folder is not there.
-func libraryWith(t *testing.T, videos int) *store.Store {
+// libraryWith returns a store with this many videos in a library at this folder.
+func libraryWith(t *testing.T, folder string, videos int) *store.Store {
 	t.Helper()
 	ctx := t.Context()
 	must := func(err error) {
@@ -71,7 +85,7 @@ func libraryWith(t *testing.T, videos int) *store.Store {
 			t.Fatal(err)
 		}
 	}
-	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "dlish.db"), filepath.Join(t.TempDir(), "gone"))
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "dlish.db"), folder)
 	must(err)
 	t.Cleanup(func() { must(db.Close()) })
 	libraries, err := db.ListLibraries(ctx)

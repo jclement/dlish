@@ -126,9 +126,9 @@ func (x *Indexer) read(ctx context.Context, id int64) error {
 		switch {
 		case ctx.Err() != nil:
 			return ctx.Err()
-		case errors.Is(err, filing.ErrNotMounted):
+		case err != nil && filing.CheckMounted(library.Path) != nil: // also a share that answers with an error
 			if _, isKnown := x.away[library.ID]; !isKnown {
-				slog.Warn("chapters and subtitles of a library are not read while its disk is away", "library", library.Name)
+				slog.Warn("chapters and subtitles of a library are not read while its disk is away", "library", library.Name, "error", err)
 			}
 			x.away[library.ID] = time.Now().Add(awayFor)
 			return nil

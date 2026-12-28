@@ -439,16 +439,20 @@ func convertOutput(info Info, start time.Duration) []string {
 		// moment before the picture and a time cannot be negative.
 		args = append(args, "-output_ts_offset", inSeconds(start), "-avoid_negative_ts", "disabled")
 	}
-	// Else ffmpeg writes sound without its picture once that is 10 seconds behind, as happens where the picture
-	// ends first. The sound would then be in the wrong piece.
-	args = append(args, "-max_interleave_delta", "0")
+	if info.Video != nil && info.Video.End > 0 && info.Video.End+time.Second < info.Duration {
+		// Else ffmpeg writes sound without its picture once that is 10 seconds behind, as happens where the
+		// picture ends first. The sound would then be in the wrong piece. Never for other videos: where the
+		// sound ends first, ffmpeg would convert all the rest before it gives out another piece.
+		args = append(args, "-max_interleave_delta", "0")
+	}
 	return append(args, "-f", "mp4", "-movflags", flags, "pipe:1")
 }
 
-// pictureIsOver says whether only sound is left at a time.
+// pictureIsOver says whether only sound is left at a time. From the start there is always a picture, be it
+// a single one.
 func (i Info) pictureIsOver(at time.Duration) bool {
 	twoPictures := time.Duration(2 / i.Video.Rate * float64(time.Second))
-	return i.Video.Duration > 0 && at+twoPictures > i.Video.Duration
+	return at > 0 && i.Video.End > 0 && at+twoPictures > i.Video.End
 }
 
 // ---- The cache ----

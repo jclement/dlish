@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -347,6 +349,84 @@ func TestConvertSoundLongerThanPicture(t *testing.T) {
 						}
 					}
 				}
+			}
+		})
+	}
+}
+
+// Where the sound ends first, ffmpeg must give out pieces as it goes, not convert the whole video for one.
+func TestConvertSoundEndsEarly(t *testing.T) {
+	t.Parallel()
+	tools := realTools(t)
+	path := filepath.Join(t.TempDir(), "a.mkv")
+	if said, err := exec.Command(tools.FFmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=25:duration=800",
+		"-f", "lavfi", "-i", "sine=duration=6", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", path).CombinedOutput(); err != nil {
+		t.Fatalf("making a video: %v: %s", err, said)
+	}
+	source := openSource(t, tools, path)
+	progress := filepath.Join(t.TempDir(), "progress")
+	script := fmt.Sprintf("#!/bin/sh\nexec '%s' -stats_period 0.1 -progress '%s' \"$@\"\n", tools.FFmpeg, progress)
+	tools.FFmpeg = filepath.Join(t.TempDir(), "ffmpeg")
+	if err := os.WriteFile(tools.FFmpeg, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	file, err := newTestConverter(t, tools).Piece(t.Context(), source, first, 0)
+	readAll(t, file, err)
+	said, err := os.ReadFile(progress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pictures int
+	for _, line := range strings.Split(string(said), "\n") {
+		if count, isCount := strings.CutPrefix(line, "frame="); isCount {
+			pictures, _ = strconv.Atoi(strings.TrimSpace(count))
+		}
+	}
+	// It may be 30 pieces ahead, which is 3,000 pictures, and a little more is on its way.
+	t.Logf("%d of 20000 pictures were converted before the first piece came", pictures)
+	if pictures > 8000 {
+		t.Errorf("the first piece waited for %d pictures", pictures)
+	}
+}
+
+// Black is only for what comes after the last picture, which files tell in different ways.
+func TestConvertPictureThatStartsLateOrStandsStill(t *testing.T) {
+	t.Parallel()
+	tools := realTools(t)
+	for _, test := range []struct {
+		name, file, offset, length string
+		piece                      int
+		isBlack                    bool
+	}{
+		{"one picture from the start", "a.mp4", "0", "0.04", 0, false},
+		{"late, while it lasts", "a.mp4", "8", "10", 3, false},
+		{"late, afterwards", "a.mp4", "8", "10", 5, true},
+		{"late in Matroska, while it lasts", "a.mkv", "8", "10", 3, false},
+		{"late in Matroska, afterwards", "a.mkv", "8", "10", 5, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), test.file)
+			if said, err := exec.Command(tools.FFmpeg, "-v", "error", "-itsoffset", test.offset, "-f", "lavfi", "-i", "testsrc=size=160x90:rate=25:duration="+test.length,
+				"-f", "lavfi", "-i", "sine=duration=30", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-max_interleave_delta", "0", path).CombinedOutput(); err != nil {
+				t.Fatalf("making a video: %v: %s", err, said)
+			}
+			source := openSource(t, tools, path)
+			converter := newTestConverter(t, tools)
+			file, err := converter.Header(t.Context(), source, first, test.piece)
+			content := readAll(t, file, err)
+			file, err = converter.Piece(t.Context(), source, first, test.piece)
+			piece := filepath.Join(t.TempDir(), "piece.mp4")
+			if err := os.WriteFile(piece, append(content, readAll(t, file, err)...), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			light, err := exec.Command(tools.FFmpeg, "-v", "error", "-i", piece, "-map", "0:v", "-frames:v", "1", "-vf", "scale=1:1:flags=area,format=gray",
+				"-f", "rawvideo", "-").Output()
+			if err != nil || len(light) != 1 {
+				t.Fatalf("no picture: %v, %v", light, err)
+			}
+			if isBlack := light[0] < 30; isBlack != test.isBlack {
+				t.Errorf("light %d of 255, want black: %v", light[0], test.isBlack)
 			}
 		})
 	}
