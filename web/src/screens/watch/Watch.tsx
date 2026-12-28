@@ -7,6 +7,7 @@ import { type CardSearch, useWatchCards, useWatchFront } from "../../api/watch";
 import { count } from "../../lib/format";
 import { Card, CardLink, CardPicture } from "../../ui/cards";
 import { Field, LoadError, Loading, Tick, useTitle } from "../../ui/parts";
+import { Results, SearchBox } from "./Search";
 
 export const SORTS: [string, string][] = [
   ["", "Newest first"],
@@ -17,26 +18,25 @@ export const SORTS: [string, string][] = [
 const GRID_SIZES = "(min-width: 1000px) 290px, (min-width: 761px) 30vw, 46vw";
 const STRIP_SIZES = "280px";
 
-export function Watch({ search }: { search: CardSearch }) {
-  useTitle("Watch");
+export function Watch({ words, search }: { words: string; search: CardSearch }) {
+  useTitle(words ? `“${words}”` : "Watch");
+  return (
+    <div className="wrap pt-5 md:pt-7">
+      <h1 className="sr-only">Watch</h1>
+      <SearchBox words={words} />
+      {words ? <Results words={words} /> : <Front search={search} />}
+    </div>
+  );
+}
+
+function Front({ search }: { search: CardSearch }) {
   const front = useWatchFront();
   const [last, ...started] = front.data?.started ?? [];
   const newest = front.data?.newest ?? [];
-  if (front.isPending)
-    return (
-      <div className="wrap">
-        <Loading />
-      </div>
-    );
-  if (front.isError)
-    return (
-      <div className="wrap">
-        <LoadError error={front.error} retry={front.refetch} />
-      </div>
-    );
+  if (front.isPending) return <Loading />;
+  if (front.isError) return <LoadError error={front.error} retry={front.refetch} />;
   return (
-    <div className="wrap pt-5 md:pt-7">
-      <h1 className={newest.length ? "sr-only" : "mb-3"}>Watch</h1>
+    <>
       {!newest.length && (
         <p className="max-w-[60ch]">
           Nothing has arrived yet. <Link to="/">Paste a link on Home</Link>, and once it is downloaded you can
@@ -46,7 +46,7 @@ export function Watch({ search }: { search: CardSearch }) {
       {last && <GoOn card={last} others={started} />}
       {newest.length > 0 && <Strip title="New" cards={newest} />}
       {newest.length > 0 && <Everything search={search} />}
-    </div>
+    </>
   );
 }
 

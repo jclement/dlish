@@ -1,11 +1,12 @@
 // What surrounds every screen: the bar at the top, the navigation (at the bottom on a phone), and
 // the short state of the disk and yt-dlp.
-import { Link, useRouterState } from "@tanstack/react-router";
+import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
 import { type ReactNode, useEffect, useRef } from "react";
 import { useIsLive } from "../api/events";
 import type { Status } from "../api/gen/api";
 import { useStatus } from "../api/queries";
 import { bytes, count, versionAge } from "../lib/format";
+import { SEARCH_BOX, TYPING } from "../lib/keys";
 
 /** dlish pauses downloads below this, so that no file is cut off half way. */
 export const LOW_SPACE_BYTES = 5e9;
@@ -100,6 +101,24 @@ function SystemState() {
   );
 }
 
+/** `/` goes to the search box from anywhere, except while someone is typing. */
+function useSearchKey() {
+  const navigate = useNavigate();
+  useEffect(() => {
+    const onKey = async (event: KeyboardEvent) => {
+      if (event.key !== "/" || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey)
+        return;
+      const target = event.target instanceof Element ? event.target : document.body;
+      if (target.closest(TYPING) || document.querySelector("dialog[open]")) return;
+      event.preventDefault();
+      if (!document.getElementById(SEARCH_BOX)) await navigate({ to: "/watch" });
+      document.getElementById(SEARCH_BOX)?.focus();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [navigate]);
+}
+
 export function Frame({ children }: { children: ReactNode }) {
   const path = useRouterState({ select: (state) => state.location.pathname });
   const main = useRef<HTMLElement>(null);
@@ -112,6 +131,8 @@ export function Frame({ children }: { children: ReactNode }) {
     window.scrollTo(0, 0);
     if (!main.current?.contains(document.activeElement)) main.current?.focus({ preventScroll: true });
   }, [path]);
+
+  useSearchKey();
 
   return (
     <>

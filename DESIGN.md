@@ -15,6 +15,7 @@ someone changing the code. Keep it true: a change that moves a boundary edits th
 | `internal/filing` | Templates, safe names, sidecars, and moving files into place | `model` |
 | `internal/playback` | Read stored videos, and repackage or convert them for a browser with ffmpeg | nothing of ours |
 | `internal/captions` | Turn subtitle files into plain text with times | nothing of ours |
+| `internal/indexer` | Read chapters and subtitles from disk for the search, in the background | `store`, `filing`, `playback`, `captions` |
 | `internal/store` | SQLite and migrations. All SQL lives here | `model` |
 | `internal/queue` | Schedule and run jobs, retries, per-site limits, crash recovery | all above |
 | `internal/api` | HTTP, sign-in, server-sent events, embedded web UI | `queue`, `store`, `routing`, `filing`, `ytdlp`, `playback`, `captions` |
@@ -119,6 +120,21 @@ source; full screen, picture in picture and the lock screen there.
 **Speed.** H.264 costs 0.55 seconds of processor time for each second of the VP9 file and 1.5 for the 4K AV1
 file, on an Apple laptop core. Half of a 10-core server is five cores, so a core there may be three times
 slower than that before the 4K file falls behind. It was not measured on such a server or a network share.
+
+## How the search works
+
+SQLite's FTS5, in two indexes. Titles, channels and descriptions are kept true by triggers. Chapters and
+subtitles come from the files: `internal/indexer` reads one video after another, newest first, rests as
+long as it worked, and saves each in one short transaction. A video whose files change is read again, a
+damaged file is passed over, and one whose disk is away is tried again after 10 minutes. The page says how
+many videos are still to be read.
+
+- **A passage is up to 8 lines,** so words on either side of a line break are found together. It keeps the
+  time of each line, and the first line with a found word is where the video opens.
+- **Only letters and digits reach FTS5,** each word in quotes, so nothing typed can be an operator.
+- **Lines are text.** The server sends a line in parts, some marked as found, and never as HTML.
+- **Not found:** words from the middle of a sentence in languages written without spaces, such as Japanese,
+  and words that are partly in the title and partly in what is said.
 
 ## What the API protects
 

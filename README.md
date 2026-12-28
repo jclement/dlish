@@ -13,6 +13,8 @@ that Jellyfin reads without a plugin.
 - **An archive that outlives the app.** Video, metadata, artwork and subtitles as ordinary files.
 - **Watch it here.** Shows and videos with pictures, a player that goes on where you stopped, on any
   device, with captions, chapters and the next episode. Every current browser can play every video.
+- **Find what was said.** Search titles, channels, descriptions, chapters and subtitles, and open the video
+  at that moment.
 - **Jellyfin friendly.** Names, folders and NFO files it reads without a plugin.
 - **Keeps yt-dlp current,** with signature checks, a test run and rollback.
 - **Careful with what it downloads.** yt-dlp cannot reach your home network unless you allow it.

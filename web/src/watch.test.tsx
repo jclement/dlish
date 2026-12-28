@@ -43,6 +43,34 @@ it("shows what was begun, what is new, and everything, and filters it", async ()
   expect(await screen.findByRole("heading", { name: "Otter & Bean", level: 1 })).toBeDefined();
 });
 
+it("finds what is said, and opens the video there", async () => {
+  const { user, router } = openApp("/settings");
+  await screen.findByRole("heading", { name: "Settings" });
+  await user.keyboard("/");
+  const box = await screen.findByRole("searchbox");
+  await waitFor(() => expect(document.activeElement).toBe(box));
+  await user.keyboard("kettle learned/"); // the second one is only a letter
+  expect((box as HTMLInputElement).value).toBe("kettle learned/");
+  await user.keyboard("{Backspace}");
+  const [line] = await screen.findAllByRole("link", {
+    name: /^0:21.*kettle learned/,
+  });
+  expect(line?.querySelector("mark")?.textContent).toBe("kettle learned");
+  expect(router.state.location.search).toMatchObject({ q: "kettle learned" });
+  await user.click(line as HTMLElement);
+  expect(await video()).toBeDefined();
+  expect(router.state.location.search).toEqual({ t: 21 });
+});
+
+it("finds shows by name, and says when nothing is found", async () => {
+  const { user } = openApp("/watch?q=otter");
+  expect(await within(await screen.findByRole("list", { name: "Shows" })).findByRole("link")).toBeDefined();
+  await user.clear(screen.getByRole("searchbox"));
+  expect(await screen.findByRole("heading", { name: "Continue watching" })).toBeDefined();
+  await user.type(screen.getByRole("searchbox"), "zebra");
+  expect(await screen.findByText("Nothing on disk has “zebra”.")).toBeDefined();
+});
+
 it("says what to do while there is nothing to watch", async () => {
   openApp("/watch", "empty");
   expect(await screen.findByText(/Nothing has arrived yet/)).toBeDefined();

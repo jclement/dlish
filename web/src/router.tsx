@@ -147,14 +147,15 @@ const settingsRoute = createRoute({
 const watchRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/watch",
-  validateSearch: (search: Search): { library?: number; unwatched?: boolean; sort?: string } => ({
+  validateSearch: (search: Search): { q?: string; library?: number; unwatched?: boolean; sort?: string } => ({
+    q: text(search.q),
     library: id(search.library),
     unwatched: search.unwatched === true || undefined,
     sort: SORTS.some(([sort]) => sort && sort === search.sort) ? text(search.sort) : undefined,
   }),
   component: function WatchRoute() {
-    const { library, unwatched, sort } = watchRoute.useSearch();
-    return <Watch search={{ library, unwatched, sort }} />;
+    const { q, ...search } = watchRoute.useSearch();
+    return <Watch words={q ?? ""} search={search} />;
   },
 });
 

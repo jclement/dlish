@@ -1,7 +1,7 @@
 // Reads and changes for browsing and playing. See queries.ts for how the cache is used.
 import { keepPreviousData, useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { type Page, request, requestPage } from "./client";
-import type { Playback, WatchCard, WatchedMark, WatchFront, WatchShow } from "./gen/api";
+import type { Playback, WatchCard, WatchedMark, WatchFound, WatchFront, WatchShow } from "./gen/api";
 import { useChange } from "./queries";
 
 /** Everything about watching lives under one key, as one mark changes most of it. */
@@ -34,6 +34,15 @@ export function useWatchCards({ library, unwatched, sort }: CardSearch) {
     placeholderData: keepPreviousData,
   });
 }
+
+/** Finds videos by words. What was found last stays until the next answer, so that typing does not flicker. */
+export const useSearch = (words: string) =>
+  useQuery({
+    queryKey: [...watchKey, "search", words],
+    queryFn: () => request<WatchFound>("GET", `/watch/search?${new URLSearchParams({ q: words })}`),
+    enabled: words !== "",
+    placeholderData: (last) => (words ? last : undefined),
+  });
 
 export const useShow = (library: number, key: string) =>
   useQuery({
