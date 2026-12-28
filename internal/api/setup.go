@@ -181,7 +181,7 @@ func (s *Server) libraryChanged(ctx context.Context, id int64) (any, error) {
 
 func (s *Server) deleteLibrary(_ http.ResponseWriter, r *http.Request) (any, error) {
 	return s.remove(r, s.Store.DeleteLibrary,
-		"A rule, a video or a download still uses this library. Change those first.")
+		"A rule, a subscription, a video or a download still uses this library. Change those first.")
 }
 
 func (s *Server) postDefaultLibrary(_ http.ResponseWriter, r *http.Request) (any, error) {

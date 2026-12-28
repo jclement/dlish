@@ -4,21 +4,30 @@
 // Each world is separate, and a scenario decides how it starts. Single links fail on purpose when
 // they carry ?fail=<error class>, as in https://video.example/x?fail=needs_login.
 import type {
+  AddedShow,
   AddRequest,
+  AddShowRequest,
   Cookies,
   Credentials,
   Event,
+  Hold,
   Item,
   Job,
   Library,
   Listing,
+  ListingEntry,
   Lookup,
   LookupRequest,
+  Pick,
+  PickCount,
+  PreviewRequest,
   Profile,
   Rule,
   RuleOrder,
   Settings,
   Status,
+  Subscription,
+  SubscriptionChange,
 } from "../src/api/gen/api";
 import {
   channelID,
@@ -47,6 +56,7 @@ export const SCENARIOS = {
   stale: "yt-dlp is old and six downloads failed",
   paused: "Downloads are paused",
   unmounted: "The disk of one library is missing, and the last yt-dlp update was rolled back",
+  "sign-in": "One site refuses the videos of a subscription until someone signs in",
   broken: "Every request after sign-in fails",
 } as const;
 
@@ -78,6 +88,13 @@ const LOOKUP_WORDS: Record<string, [string, string]> = {
 };
 
 const MINUTE = 60_000;
+const HELD_UNTIL_SIGN_IN = 57;
+
+const jobPlace = (site: string) => ({ site, behind: false, noted: false });
+const ENTRIES_SHOWN = 20;
+
+/** A subscription without what is counted when it is asked for. */
+type Show = Omit<Subscription, "latest" | "item_count" | "waiting_count" | "new_count" | "size_bytes">;
 
 interface Found {
   subject: Subject;
@@ -101,6 +118,7 @@ export class World {
   private status: Status;
   private username: string | undefined = "sam";
   private signedIn = true;
+  private shows: Show[] = [];
   private lastID = 100;
 
   constructor(
@@ -156,15 +174,27 @@ export class World {
         );
       return;
     }
+    if (this.scenario === "sign-in") {
+      const [refusal] = FAILURES;
+      for (const key of ["tram", "sneeze", "shoe"])
+        this.fail(key, "needs_login", "needs_user", refusal?.error ?? "", refusal?.detail ?? "");
+      this.follow("Otter & Bean", 1, { login_site: "youtube.com", members_count: 3 });
+      return;
+    }
     const active = this.scenario === "paused" ? "queued" : "running";
     this.start("dovetail", active, 62);
     this.start("float", active, 18);
     if (this.scenario !== "paused") this.start("harbour", "running", 0);
     for (const key of ["steam", "sneeze", "shoe", "box"]) this.start(key, "queued");
-    if (this.scenario === "unmounted")
+    const isAway = this.scenario === "unmounted";
+    if (isAway) this.start("tram", "queued"); // for the library that is away
+    if (isAway)
       this.status.ytdlp.problem =
         "The newest version could not download a test video, so dlish went back to the one before it.";
-    for (const failure of FAILURES.slice(0, 2))
+    this.follow("Otter & Bean", 1, {});
+    this.follow("Kettle Physics", 1, { problem: "The site had a problem or could not be reached." });
+    this.follow("Gravel Almanac", 5, { paused: true });
+    for (const failure of FAILURES.slice(isAway ? 1 : 0, 2))
       this.fail(failure.video, failure.class, failure.state, failure.error, failure.detail);
   }
 
@@ -198,7 +228,11 @@ export class World {
       added_at: new Date(this.now() - minutesAgo * MINUTE).toISOString(),
       files:
         state === "have" ? filesOf(media, [place.root, ...place.folders].join("/"), place.file_name) : [],
-      ...(job ? { job: { id: id + 1000, item_id: id, state: "queued", attempt: 1, ...job } } : {}),
+      ...(job
+        ? {
+            job: { id: id + 1000, item_id: id, state: "queued", attempt: 1, ...jobPlace(media.site), ...job },
+          }
+        : {}),
     };
     this.items.set(id, item);
     return item;
@@ -235,6 +269,21 @@ export class World {
     return [...this.items.values()].filter((item) => item.job && states.includes(item.job.state));
   }
 
+  private problemOf(item: Item): string | undefined {
+    return this.status.libraries.find(({ library_id: id }) => id === item.library_id)?.problem;
+  }
+
+  private holds(): Hold[] {
+    const holds: Hold[] = this.shows.flatMap(({ login_site: site }) =>
+      site ? [{ count: HELD_UNTIL_SIGN_IN, site }] : [],
+    );
+    for (const { library_id: id, problem } of this.status.libraries) {
+      const count = this.unfinished("queued").filter((item) => item.library_id === id).length;
+      if (problem && count) holds.push({ count, library_id: id, problem });
+    }
+    return holds;
+  }
+
   private home() {
     const arrived = [...this.items.values()].filter((item) => item.state === "have");
     arrived.sort((a, b) => b.added_at.localeCompare(a.added_at));
@@ -242,6 +291,8 @@ export class World {
       needs_you: this.unfinished("needs_user"),
       downloading: this.unfinished("running"),
       waiting: this.unfinished("queued", "waiting"),
+      queued_count: this.unfinished("queued").length,
+      holds: this.holds(),
       arrived,
     };
   }
@@ -257,7 +308,7 @@ export class World {
       else item.job.progress = progressAt(item.media.size_bytes, Math.min(100, progress.percent + 1.5));
       this.send({ type: "item", item });
     }
-    const [next] = this.unfinished("queued");
+    const next = this.unfinished("queued").find((item) => !this.problemOf(item));
     if (next?.job && this.unfinished("running").length < this.settings.max_downloads) {
       next.job.state = "running";
       next.job.progress = progressAt(next.media.size_bytes, 0);
@@ -327,7 +378,7 @@ export class World {
       return { subject: { listing: listingAt(url, site), channelID: channelID("Otter & Bean") } };
     }
     const key = link.searchParams.get("v")?.replace("MOCK-", "");
-    const video = VIDEOS.find((candidate) => candidate.key === key) ?? {
+    const video = VIDEOS.find((candidate) => candidate.key === key?.replace(/-\d+$/, "")) ?? {
       ...this.videoNamed("depot"),
       key: key ?? "depot",
       site,
@@ -351,9 +402,22 @@ export class World {
       id,
       decision,
       ...(media ? { media, destination: destinationOf(this.library(decision.library_id), media) } : {}),
-      ...(listing ? { listing } : {}),
+      ...(listing
+        ? {
+            listing: { ...this.listed(found), entries: this.listed(found).entries.slice(0, ENTRIES_SHOWN) },
+            destination: this.example(found, decision.library_id),
+          }
+        : {}),
       ...(existing ? { existing } : {}),
     };
+  }
+
+  /** Where the first video of a listing would go. */
+  private example(found: Found, libraryID: number) {
+    const listing = found.subject.listing ?? fail(notFound("lookup"));
+    const media = { ...mediaOf(this.videoNamed("wave"), this.now()), title: listing.entries[0]?.title ?? "" };
+    if (listing.source === "playlist") media.channel = listing.title;
+    return destinationOf(this.library(libraryID), media);
   }
 
   private add(request: AddRequest): Item {
@@ -362,6 +426,11 @@ export class World {
     const { media } = found.subject;
     if (!media || !found.video) throw invalid("Downloading lists is coming next.");
     const { existing, decision } = this.answer("", found, request.library_id);
+    if (existing?.job?.behind) {
+      existing.job.behind = false;
+      this.send({ type: "item", item: existing });
+      return existing;
+    }
     if (existing && (existing.state === "have" || existing.job || !request.again))
       throw new Failure(409, "CONFLICT", "You already have this video.");
     const item = this.put(found.video, "wanted", 0, {
@@ -374,6 +443,130 @@ export class World {
     if (existing) this.items.delete(existing.id);
     this.send({ type: "item", item });
     return item;
+  }
+
+  // ---- Shows ----
+
+  private follow(title: string, libraryID: number, rest: Partial<Show>): Show {
+    const show: Show = {
+      id: ++this.lastID,
+      title,
+      source: "channel",
+      site: "youtube.com",
+      url: `https://www.youtube.com/channel/${channelID(title)}`,
+      library_id: libraryID,
+      profile_id: 0,
+      paused: false,
+      checking: false,
+      checked_at: new Date(this.now() - 20 * MINUTE).toISOString(),
+      every_hours: 1,
+      members_count: 0,
+      ...rest,
+    };
+    this.shows.push(show);
+    return show;
+  }
+
+  private subscription(show: Show, latest: number): Subscription {
+    const items = [...this.items.values()]
+      .filter(
+        (item) =>
+          item.media.channel === show.title ||
+          (item.media.channel === "Otter & Bean" && show.title === "River stories"),
+      )
+      .reverse();
+    const have = items.filter((item) => item.state === "have");
+    return {
+      ...show,
+      latest: items.slice(0, latest),
+      item_count: have.length,
+      waiting_count: items.filter((item) => item.job).length,
+      new_count: have.filter((item) => Date.parse(item.added_at) > this.now() - 1440 * MINUTE).length,
+      size_bytes: have.reduce((sum, item) => sum + item.media.size_bytes, 0),
+    };
+  }
+
+  private known(entry: ListingEntry): ListingEntry {
+    const item = [...this.items.values()].find((candidate) => candidate.media.url === entry.url);
+    if (!item) return entry;
+    return { ...entry, known: item.state === "have" ? "have" : item.job ? "queued" : "removed" };
+  }
+
+  private listed(found: Found): Listing {
+    const listing = found.subject.listing ?? fail(invalid("This is one video, not a list."));
+    const subscription = this.shows.find((show) => show.title === listing.title);
+    return {
+      ...listing,
+      entries: listing.entries.map((entry) => this.known(entry)),
+      ...(subscription ? { subscription_id: subscription.id } : {}),
+    };
+  }
+
+  private picked(listing: Listing, pick: Pick): { wanted: ListingEntry[]; counts: PickCount } {
+    const chosen = {
+      all: listing.entries,
+      newest: listing.entries.slice(0, pick.newest),
+      since: pick.since ? listing.entries.slice(0, 8) : [],
+      chosen: listing.entries.filter((entry) => pick.entries?.includes(entry.index)),
+      none: [],
+    }[pick.what];
+    if (!chosen) throw invalid("Choose which videos to download.");
+    const those = (known?: string) => chosen.filter((entry) => entry.known === known);
+    return {
+      wanted: those(),
+      counts: {
+        new: those().length,
+        is_limit: pick.what === "since",
+        have: those("have").length,
+        queued: those("queued").length,
+        removed: those("removed").length,
+      },
+    };
+  }
+
+  private addShow(request: AddShowRequest): AddedShow {
+    const found = this.lookups.get(request.lookup_id) ?? fail(notFound("lookup"));
+    const listing = this.listed(found);
+    const { decision } = this.answer("", found, request.library_id);
+    const { wanted, counts } = this.picked(listing, request.pick);
+    for (const entry of wanted) {
+      const key = new URL(entry.url).searchParams.get("v")?.replace("MOCK-", "") ?? "";
+      const item = this.put(
+        { ...this.videoNamed(key.replace(/-\d+$/, "")), key, title: entry.title },
+        "wanted",
+        0,
+        { state: "queued", behind: true },
+      );
+      item.library_id = decision.library_id;
+    }
+    const show = request.subscribe
+      ? this.follow(listing.title, decision.library_id, {
+          source: listing.source,
+          url: listing.url,
+          profile_id: request.profile_id ?? 0,
+          checked_at: new Date(this.now()).toISOString(),
+          every_hours: listing.source === "channel" ? 1 : 6,
+        })
+      : undefined;
+    this.send({ type: "resync" });
+    return { counts, ...(show ? { subscription_id: show.id } : {}) };
+  }
+
+  private async changeShow(method: string, id: number, request: Request) {
+    const show =
+      this.shows.find((candidate) => candidate.id === id) ??
+      fail(new Failure(404, "NOT_FOUND", "You are not subscribed to this any more."));
+    if (method === "DELETE") {
+      this.shows = this.shows.filter((other) => other !== show);
+      return { data: null };
+    }
+    if (method === "PUT") Object.assign(show, (await request.json()) as SubscriptionChange);
+    if (method === "POST") {
+      show.checked_at = new Date(this.now()).toISOString();
+      delete show.problem;
+    }
+    if (method !== "GET") this.send({ type: "subscriptions" });
+    return { data: this.subscription(show, 20) };
   }
 
   // ---- HTTP ----
@@ -453,8 +646,30 @@ export class World {
       }
       case "POST /lookup/#/preview": {
         const found = this.lookups.get(segment) ?? fail(notFound("lookup"));
-        return { data: this.answer(segment, found, (await body<{ library_id: number }>()).library_id) };
+        const { library_id: wanted, pick } = await body<PreviewRequest>();
+        const answer = this.answer(segment, found, wanted);
+        return {
+          data: { ...answer, ...(pick ? { picked: this.picked(this.listed(found), pick).counts } : {}) },
+        };
       }
+      case "GET /lookup/#/entries": {
+        const found = this.lookups.get(segment) ?? fail(notFound("lookup"));
+        const { entries } = this.listed(found);
+        const page = Number(query.get("page") ?? 1);
+        return {
+          data: entries.slice((page - 1) * ENTRIES_SHOWN, page * ENTRIES_SHOWN),
+          meta: { total: entries.length, page, per_page: ENTRIES_SHOWN },
+        };
+      }
+      case "POST /shows":
+        return { data: this.addShow(await body()) };
+      case "GET /subscriptions":
+        return { data: this.shows.map((show) => this.subscription(show, 2)) };
+      case "GET /subscriptions/#":
+      case "PUT /subscriptions/#":
+      case "DELETE /subscriptions/#":
+      case "POST /subscriptions/#/check":
+        return this.changeShow(method, id, request);
       case "GET /cookies":
         return { data: this.cookies };
       case "POST /ytdlp/update":
@@ -473,6 +688,10 @@ export class World {
     }
     if (path.startsWith("/cookies/"))
       return this.changeCookies(method, decodeURIComponent(segment), await request.text());
+    if (method === "POST" && path.startsWith("/sites/")) {
+      this.retrySite(decodeURIComponent(segment));
+      return { data: null };
+    }
     return this.crud(method, path.split("/")[1] ?? "", id, request);
   }
 
@@ -520,7 +739,7 @@ export class World {
     const item =
       [...this.items.values()].find((candidate) => candidate.job?.id === jobID) ?? fail(notFound("download"));
     if (isRetry) {
-      item.job = { id: jobID, item_id: item.id, state: "queued", attempt: 1 };
+      item.job = { id: jobID, item_id: item.id, state: "queued", attempt: 1, ...jobPlace(item.media.site) };
     } else {
       delete item.job;
       item.state = "ignored";
@@ -568,11 +787,17 @@ export class World {
       throw invalid("That is not a cookies.txt file. Export it in the Netscape format.");
     const saved: Cookies = { site, last_ok_at: undefined };
     this.cookies.push(saved);
-    for (const { job, media } of this.items.values()) {
-      const wantsSignIn = job?.error_class === "needs_login" || job?.error_class === "members_only";
-      if (job && wantsSignIn && media.site === site) this.changeJob(job.id, true);
-    }
+    this.retrySite(site, "members_only");
     return { data: saved };
+  }
+
+  /** Tries what wants a sign-in at a site again, and lets the shows go on that wait for one. */
+  private retrySite(site: string, ...alsoClasses: string[]) {
+    const classes = ["needs_login", ...alsoClasses];
+    for (const { job } of this.items.values())
+      if (job?.site === site && classes.includes(job.error_class ?? "")) this.changeJob(job.id, true);
+    for (const show of this.shows) if (show.login_site === site) delete show.login_site;
+    this.send({ type: "subscriptions" });
   }
 
   private async crud(method: string, kind: string, id: number, request: Request) {
@@ -640,15 +865,17 @@ function progressAt(total: number, percent: number) {
   };
 }
 
+/** A list, or an empty one if the link has "list=EMPTY". */
 function listingAt(url: string, site: string): Listing {
   const isPlaylist = url.includes("list=");
   const episodes = VIDEOS.filter((video) => video.channel === "Otter & Bean");
-  const entries = Array.from({ length: 26 }, (_, index) => {
+  const entries = Array.from({ length: url.includes("EMPTY") ? 0 : 26 }, (_, index) => {
     const video = episodes[index % episodes.length] as Video;
     const again = Math.floor(index / episodes.length);
     return {
+      index,
       title: again ? `${video.title} (part ${again + 1})` : video.title,
-      url: mediaOf(video, 0).url,
+      url: mediaOf({ ...video, key: again ? `${video.key}-${again + 1}` : video.key }, 0).url,
       duration_seconds: video.seconds,
     };
   });
@@ -656,7 +883,7 @@ function listingAt(url: string, site: string): Listing {
     url,
     site,
     entries,
-    count: 26,
+    count: entries.length,
     title: isPlaylist ? "River stories" : "Otter & Bean",
     channel: "Otter & Bean",
     source: isPlaylist ? "playlist" : "channel",

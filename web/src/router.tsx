@@ -17,6 +17,7 @@ import { Home } from "./screens/Home";
 import { ItemSheet } from "./screens/ItemSheet";
 import { Libraries } from "./screens/libraries/Libraries";
 import { Settings } from "./screens/Settings";
+import { Subscriptions } from "./screens/Subscriptions";
 import { Videos } from "./screens/Videos";
 import { Frame } from "./ui/Frame";
 import { Messages } from "./ui/messages";
@@ -120,6 +121,15 @@ const librariesRoute = createRoute({
   },
 });
 
+const subscriptionsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/subscriptions",
+  validateSearch: (search: Search): { show?: number } => ({ show: id(search.show) }),
+  component: function SubscriptionsRoute() {
+    return <Subscriptions show={subscriptionsRoute.useSearch().show} />;
+  },
+});
+
 const cookiesRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/cookies",
@@ -145,6 +155,7 @@ const routeTree = rootRoute.addChildren([
   homeRoute,
   addRoute,
   videosRoute,
+  subscriptionsRoute,
   librariesRoute,
   cookiesRoute,
   settingsRoute,

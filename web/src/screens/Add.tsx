@@ -1,20 +1,22 @@
 // Add: what a link is, where it would go and why, then one button. Nothing is stored until then.
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { ApiError, request } from "../api/client";
-import type { AddRequest, Item, Listing, Lookup, Media, Rule } from "../api/gen/api";
-import { keys, lookupOptions, useLibraries, useProfiles, useRules, useStatus } from "../api/queries";
+import type { AddRequest, Item, Lookup, Media, Rule } from "../api/gen/api";
+import { keys, lookupOptions, useLibraries, useStatus } from "../api/queries";
 import { ACTION_TEXT, type Action, explainLookup } from "../lib/failures";
-import { bytes, clock, count, published } from "../lib/format";
+import { bytes, published } from "../lib/format";
 import { siteOf } from "../lib/link";
 import { placedBefore } from "../lib/rules";
 import { FolderTree } from "../ui/FolderTree";
 import { useYtdlpUpdate } from "../ui/jobs";
 import { toast, toastError } from "../ui/messages";
 import { PasteBox } from "../ui/PasteBox";
-import { Detail, Field, FormError, Loading, Tape, Thumb, Tick, useTitle } from "../ui/parts";
+import { Detail, FormError, Loading, Tape, Thumb, Tick, useTitle } from "../ui/parts";
 import { VideoLink } from "../ui/video";
+import { AddShow } from "./AddShow";
+import { ActionBar, LibraryChoice, QualityChoice, Reason, TwoColumns } from "./addParts";
 
 export function Add({ url }: { url: string }) {
   const lookup = useQuery(lookupOptions(url));
@@ -36,34 +38,12 @@ export function Add({ url }: { url: string }) {
         ) : lookup.isError ? (
           <Refused url={url} error={lookup.error} retry={() => lookup.refetch()} />
         ) : lookup.data?.listing ? (
-          <ListingPreview lookup={lookup.data} listing={lookup.data.listing} />
+          <AddShow key={lookup.data.id} lookup={lookup.data} listing={lookup.data.listing} url={url} />
         ) : lookup.data?.media ? (
           <MediaPreview key={lookup.data.id} lookup={lookup.data} media={lookup.data.media} url={url} />
         ) : null}
       </div>
     </>
-  );
-}
-
-const TwoColumns = ({ children }: { children: ReactNode }) => (
-  <div className="grid items-start gap-6.5 md:mt-8 md:grid-cols-2 md:gap-12">{children}</div>
-);
-
-// ---- Where it goes ----
-
-function Reason({ lookup }: { lookup: Lookup }) {
-  const { data: rules = [] } = useRules();
-  const { decision } = lookup;
-  const number = rules.findIndex((rule) => rule.id === decision.rule_id) + 1;
-  const why = decision.text.replace(/^Fits: /, "");
-  const tested = lookup.media?.url ?? lookup.listing?.url;
-  return (
-    <p className="my-4 max-w-[60ch]">
-      {number ? `Rule ${number} matched: ${why} ` : `${why} `}
-      <Link to="/libraries" search={{ test: tested }}>
-        See the rules
-      </Link>
-    </p>
   );
 }
 
@@ -115,7 +95,7 @@ function MediaPreview({ lookup, media, url }: { lookup: Lookup; media: Media; ur
       </div>
       <div>
         {isHere ? (
-          <AlreadyHere item={existing} />
+          <AlreadyHere item={existing} lookup={lookup} />
         ) : (
           <>
             <GoesTo lookup={lookup} media={media} choice={choice} change={change} />
@@ -164,23 +144,10 @@ function GoesTo({ lookup, media, choice, change }: ChoiceProps) {
           />
         </div>
       )}
-      <fieldset className="mt-4.5">
-        <legend className="mb-2 font-[650]">Change the library</legend>
-        <div className="flex flex-wrap gap-x-4.5 gap-y-1">
-          {libraries.map((library) => (
-            <label key={library.id} className="inline-flex min-h-11 cursor-pointer items-center gap-2.5">
-              <input
-                type="radio"
-                name="library"
-                className="tick"
-                checked={library.id === choice.libraryID}
-                onChange={() => change({ libraryID: library.id, always: false })}
-              />
-              {library.name}
-            </label>
-          ))}
-        </div>
-      </fieldset>
+      <LibraryChoice
+        value={choice.libraryID}
+        onChange={(libraryID) => change({ libraryID, always: false })}
+      />
     </div>
   );
 }
@@ -251,45 +218,21 @@ const BEFORE_TEXT: Record<string, string> = {
 
 function DownloadBar(props: ChoiceProps & { url: string }) {
   const { lookup, media, choice, change, url } = props;
-  const { data: profiles = [] } = useProfiles();
-  const { data: libraries = [] } = useLibraries();
   const { data: status } = useStatus();
   const download = useDownload(props, url);
-  const button = useRef<HTMLButtonElement>(null);
-  const library = libraries.find((candidate) => candidate.id === choice.libraryID);
-  const usual = profiles.find((profile) => profile.id === library?.profile_id);
   const health = status?.libraries.find((candidate) => candidate.library_id === choice.libraryID);
   const { existing } = lookup;
-
-  // Enter accepts the preview, for someone who has just pasted and looked.
-  useEffect(() => button.current?.focus({ preventScroll: true }), []);
 
   const size =
     choice.profileID || !media.size_bytes ? "Size not known yet" : `About ${bytes(media.size_bytes)}`;
   return (
     <>
       <div className="grid grid-cols-2 gap-4 border-b border-line py-4.5">
-        <Field label="Quality">
-          {(ids) => (
-            <select
-              {...ids}
-              className="field"
-              value={choice.profileID}
-              onChange={(event) => change({ profileID: Number(event.target.value) })}
-            >
-              <option value={0}>
-                {usual ? `${usual.name} (from ${library?.name})` : "The library’s own"}
-              </option>
-              {profiles
-                .filter((profile) => profile.id !== usual?.id)
-                .map((profile) => (
-                  <option key={profile.id} value={profile.id}>
-                    {profile.name}
-                  </option>
-                ))}
-            </select>
-          )}
-        </Field>
+        <QualityChoice
+          libraryID={choice.libraryID}
+          value={choice.profileID}
+          onChange={(profileID) => change({ profileID })}
+        />
         <div>
           <span className="mb-1.5 block font-[650]">Size</span>
           <p className="flex min-h-11 items-center">
@@ -305,25 +248,51 @@ function DownloadBar(props: ChoiceProps & { url: string }) {
           you ask.
         </p>
       )}
-      <div className="sticky bottom-[calc(60px+env(safe-area-inset-bottom))] z-[4] -mx-4 flex flex-wrap items-center gap-3 border-t border-line bg-bg px-4 py-3 md:static md:mx-0 md:border-0 md:px-0 md:pt-5">
-        <button
-          ref={button}
-          type="button"
-          className="btn btn-go min-h-13 flex-auto text-[17px] md:flex-none md:px-6.5"
-          disabled={download.isPending}
-          onClick={() => download.mutate()}
-        >
-          {download.isPending ? "Adding" : existing ? "Download again" : "Download"}
-        </button>
-        <Link to="/" className="btn btn-text">
-          Cancel
-        </Link>
-      </div>
+      <ActionBar
+        label={download.isPending ? "Adding" : existing ? "Download again" : "Download"}
+        isDisabled={download.isPending}
+        onPress={() => download.mutate()}
+      />
     </>
   );
 }
 
-function AlreadyHere({ item }: { item: Item }) {
+/** Puts a video that came with a whole channel or playlist in front of the rest. */
+function MoveUp({ lookup }: { lookup: Lookup }) {
+  const client = useQueryClient();
+  const navigate = useNavigate();
+  const move = useMutation({
+    mutationFn: () => request<Item>("POST", "/items", { lookup_id: lookup.id } satisfies AddRequest),
+    onSuccess: () => {
+      toast("Moved to the front of the queue.");
+      navigate({ to: "/" });
+    },
+    onError: toastError,
+    onSettled: () => {
+      client.invalidateQueries({ queryKey: keys.home });
+      client.removeQueries({ queryKey: keys.lookup, type: "inactive" });
+    },
+  });
+  return (
+    <>
+      <p className="mb-4">It came with a whole channel or playlist, and waits behind newer links.</p>
+      <ActionBar label="Download it next" isDisabled={move.isPending} onPress={() => move.mutate()} />
+    </>
+  );
+}
+
+function AlreadyHere({ item, lookup }: { item: Item; lookup: Lookup }) {
+  if (item.job?.behind && item.job.state !== "running") {
+    return (
+      <div>
+        <h2>This is in the queue, but not next</h2>
+        <p className="mt-2 mb-4 flex flex-wrap items-center gap-2">
+          It will go to <Tape id={item.library_id} />
+        </p>
+        <MoveUp lookup={lookup} />
+      </div>
+    );
+  }
   return (
     <div>
       <h2>{item.state === "have" ? "You already have this" : "This is already in the queue"}</h2>
@@ -334,83 +303,6 @@ function AlreadyHere({ item }: { item: Item }) {
         Show it
       </VideoLink>
     </div>
-  );
-}
-
-// ---- A playlist or channel ----
-
-const SHOWN_AT_FIRST = 5;
-
-function ListingPreview({ lookup, listing }: { lookup: Lookup; listing: Listing }) {
-  const [isLong, setLong] = useState(false);
-  const { data: libraries = [] } = useLibraries();
-  const word = listing.source === "channel" ? "channel" : "playlist";
-  const path = libraries.find((library) => library.id === lookup.decision.library_id)?.path;
-  const entries = isLong ? listing.entries : listing.entries.slice(0, SHOWN_AT_FIRST);
-  const beyond = listing.count - listing.entries.length;
-  return (
-    <>
-      <TwoColumns>
-        <div>
-          <Thumb src={listing.thumbnail} className="-mx-4 md:mx-0" />
-          <h1 className="mt-4">{listing.title}</h1>
-          <p className="mt-2.5 flex flex-wrap items-center gap-x-3.5 gap-y-1">
-            {listing.channel && listing.channel !== listing.title && <b>{listing.channel}</b>}
-            <span className="text-mute">{word === "channel" ? "Channel" : "Playlist"}</span>
-            <span className="text-mute">{count(listing.count, "video")}</span>
-            <span className="text-mute">{listing.site}</span>
-          </p>
-        </div>
-        <div>
-          <div className="flex flex-wrap items-center gap-4">
-            <h2 className="text-[26px]">Would go to</h2>
-            <Tape id={lookup.decision.library_id} big stick />
-          </div>
-          <Reason lookup={lookup} />
-          {path && (
-            <p className="text-mute">
-              The whole {word} would stay together under <code className="text-ink">{path}</code>
-            </p>
-          )}
-          <div className="mt-6 border-2 border-ink p-4 md:p-5">
-            <h2>dlish cannot download a whole {word} yet</h2>
-            <p className="mt-2">
-              Downloading lists, and following them for new videos, is coming next. Until then, open one video
-              below and download that.
-            </p>
-          </div>
-        </div>
-      </TwoColumns>
-      <section className="mt-8">
-        <h2 className="mb-3">Videos</h2>
-        <ul>
-          {entries.map((entry, index) => (
-            // biome-ignore lint/suspicious/noArrayIndexKey: a list may hold a video twice, and it never changes.
-            <li key={`${entry.url}#${index}`} className="border-t border-line">
-              <Link
-                to="/add"
-                search={{ url: entry.url }}
-                className="flex min-h-11 items-center justify-between gap-4 py-2 no-underline hover:underline"
-              >
-                <span className="font-semibold">{entry.title}</span>
-                {entry.duration_seconds > 0 && (
-                  <span className="text-mute">{clock(entry.duration_seconds)}</span>
-                )}
-              </Link>
-            </li>
-          ))}
-        </ul>
-        <div className="border-t border-line py-3">
-          {!isLong && listing.entries.length > SHOWN_AT_FIRST ? (
-            <button type="button" className="btn btn-text -ml-2" onClick={() => setLong(true)}>
-              Show {listing.entries.length - SHOWN_AT_FIRST} more
-            </button>
-          ) : (
-            beyond > 0 && <p className="text-mute">And {count(beyond, "more", "more")}.</p>
-          )}
-        </div>
-      </section>
-    </>
   );
 }
 

@@ -17,7 +17,6 @@ import (
 )
 
 const (
-	healthEvery = time.Minute
 	// healthWait is how long a check may take. A network share that went away can block for minutes.
 	healthWait = 5 * time.Second
 	// roomToResume is how much space must have come free before a full disk is tried again.
@@ -57,7 +56,7 @@ func (q *Queue) Health() map[int64]LibraryHealth {
 
 func (q *Queue) watchLibraries(ctx context.Context) {
 	q.CheckLibraries(ctx, true)
-	ticker := time.NewTicker(healthEvery)
+	ticker := time.NewTicker(q.schedule.health)
 	defer ticker.Stop()
 	for {
 		select {
@@ -79,7 +78,7 @@ func (q *Queue) CheckLibraries(ctx context.Context, write bool) {
 		}
 		return
 	}
-	before := q.Health()
+	before, isFirst := q.Health(), !q.knowsLibraries()
 	fresh := make(map[int64]LibraryHealth, len(libraries))
 	var mu sync.Mutex
 	var checks sync.WaitGroup
@@ -95,12 +94,46 @@ func (q *Queue) CheckLibraries(ctx context.Context, write bool) {
 	q.health.mu.Lock()
 	q.health.libraries = fresh
 	q.health.mu.Unlock()
+	if isFirst {
+		q.Wake()
+	}
 	for id, state := range q.Health() {
 		if state.Problem != before[id].Problem {
 			q.Changes.Status()
+			q.Wake() // downloads for a library that is back can start
 			return
 		}
 	}
+}
+
+// knowsLibraries reports whether the libraries were looked at since dlish started. No download starts
+// before that.
+func (q *Queue) knowsLibraries() bool {
+	q.health.mu.Lock()
+	defer q.health.mu.Unlock()
+	return q.health.libraries != nil
+}
+
+// troubledLibraries lists those with a known problem. A download for one would only fail, and hold up
+// downloads for the others.
+func (q *Queue) troubledLibraries() []int64 {
+	var troubled []int64
+	for id, state := range q.Health() {
+		if state.Problem != "" {
+			troubled = append(troubled, id)
+		}
+	}
+	return troubled
+}
+
+// noteTrouble records what a download found out about its library before the next check does.
+func (q *Queue) noteTrouble(libraryID int64, problem string) {
+	q.health.mu.Lock()
+	state := q.health.libraries[libraryID]
+	state.Problem = problem
+	q.health.libraries[libraryID] = state
+	q.health.mu.Unlock()
+	q.Changes.Status()
 }
 
 // checkLibrary checks one library, and gives up on a disk that does not answer.

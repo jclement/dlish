@@ -4,8 +4,8 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useSyncExternalStore } from "react";
 import { announce } from "../ui/messages";
 import type { Page } from "./client";
-import type { Event, Home, Item } from "./gen/api";
-import { noteItem, placeItem, placeOf } from "./home";
+import type { Event, Home, Item, Status } from "./gen/api";
+import { isRunningLow, noteItem, placeItem, placeOf } from "./home";
 import { keys } from "./queries";
 
 const FIRST_RETRY_MS = 1000;
@@ -22,9 +22,21 @@ export function applyEvent(client: QueryClient, event: Event) {
       predicate: ({ queryKey }) => queryKey[0] !== "lookup" && queryKey[0] !== "session",
     });
   }
-  if (event.type === "status" && event.status) client.setQueryData(keys.status, event.status);
+  if (event.type === "status" && event.status) {
+    // A library that went away or came back changes what waits for it.
+    const before = problemsOf(client.getQueryData<Status>(keys.status));
+    if (before !== problemsOf(event.status)) client.invalidateQueries({ queryKey: keys.home });
+    client.setQueryData(keys.status, event.status);
+  }
+  if (event.type === "subscriptions") {
+    client.invalidateQueries({ queryKey: keys.subscriptions });
+    client.invalidateQueries({ queryKey: keys.home }); // one may wait for someone to sign in
+  }
   if (event.type === "item" && event.item) applyItem(client, event.item);
 }
+
+const problemsOf = (status: Status | undefined) =>
+  JSON.stringify(status?.libraries.map(({ library_id, problem }) => [library_id, problem]));
 
 function applyItem(client: QueryClient, item: Item) {
   noteItem(item);
@@ -37,8 +49,12 @@ function applyItem(client: QueryClient, item: Item) {
     if (change) announce(change);
     if (item.state === "have" && before?.state !== "have")
       client.invalidateQueries({ queryKey: keys.libraries });
-    client.setQueryData(keys.home, placeItem(home, item));
+    const placed = placeItem(home, item);
+    client.setQueryData(keys.home, placed);
+    if (isRunningLow(placed) || item.job?.held) client.invalidateQueries({ queryKey: keys.home });
   }
+  // Their counts change when a video starts, arrives or fails, not with each percentage.
+  if (item.job?.state !== "running") client.invalidateQueries({ queryKey: keys.subscriptions });
   client.setQueryData(keys.item(item.id), item);
   client.setQueriesData<Page<Item[]>>(
     { queryKey: keys.items },
@@ -98,7 +114,8 @@ export function listen(client: QueryClient): () => void {
     const receive = (message: MessageEvent<string>) => applyEvent(client, JSON.parse(message.data));
     // The type is inside the data. A server may name the event as well, and then only a listener
     // for that name hears it.
-    for (const name of ["message", "item", "status", "resync"]) source.addEventListener(name, receive);
+    for (const name of ["message", "item", "status", "subscriptions", "resync"])
+      source.addEventListener(name, receive);
     source.onerror = () => {
       setLive(false);
       if (source.readyState !== EventSource.CLOSED) return;

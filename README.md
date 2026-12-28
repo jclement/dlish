@@ -4,10 +4,12 @@
 [yt-dlp](https://github.com/yt-dlp/yt-dlp), files it where your rules say, and leaves an archive
 that Jellyfin reads without a plugin.
 
-> **Status: early development.** Single videos work from paste to filed. Playlists, channels and live
-> recording come next. Until version 0.1.0, an update may ask you to start with a fresh database.
+> **Status: early development.** Videos, playlists and channels work from paste to filed, once or as a
+> subscription. Live recording comes later. Until version 0.1.0, an update may ask you to start with a fresh database.
 
 - **Paste and go.** See what a link is and exactly where it will be filed before it downloads.
+- **Whole shows.** Paste a channel or playlist and take all of it, the newest few, everything since a
+  date, or the ones you tick. Subscribe, and dlish checks it for new videos.
 - **Libraries and rules.** "If the channel is X or Y, file it in Kids." First match wins, and dlish
   always shows which rule matched and why.
 - **An archive that outlives the app.** Video, metadata, artwork and subtitles as ordinary files.

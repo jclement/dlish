@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Home, Item } from "./gen/api";
-import { noteItem, placeItem, withMissedItems } from "./home";
+import { isRunningLow, noteItem, placeItem, withMissedItems } from "./home";
 
 const item = (id: number, state: string, job?: string) =>
   ({
@@ -16,10 +16,12 @@ const home = (part: Partial<Home> = {}): Home => ({
   downloading: [],
   waiting: [],
   arrived: [],
+  queued_count: 0,
+  holds: [],
   ...part,
 });
-const ids = (state: Home) =>
-  Object.fromEntries(Object.entries(state).map(([list, items]) => [list, items.map((i: Item) => i.id)]));
+const ids = ({ queued_count: _, holds: __, ...lists }: Home) =>
+  Object.fromEntries(Object.entries(lists).map(([list, items]) => [list, items.map((i: Item) => i.id)]));
 
 describe("placeItem", () => {
   it("moves a finished download to the front of Arrived", () => {
@@ -33,6 +35,12 @@ describe("placeItem", () => {
       waiting: [],
       arrived: [1, 9],
     });
+  });
+
+  it("drops a members-only video that its subscription mentions", () => {
+    const stuck = item(1, "wanted", "needs_user");
+    const noted = { ...stuck, job: { ...stuck.job, noted: true } } as Item;
+    expect(ids(placeItem(home({ needs_you: [stuck] }), noted)).needs_you).toEqual([]);
   });
 
   it("keeps an item's place while it only makes progress", () => {
@@ -51,6 +59,19 @@ describe("placeItem", () => {
       state = placeItem(state, item(id, "wanted", job));
     expect(ids(state)).toEqual({ needs_you: [1], downloading: [4], waiting: [2, 3], arrived: [] });
     expect(ids(placeItem(state, item(1, "ignored"))).needs_you).toEqual([]);
+  });
+
+  it("counts a queue that is longer than its list", () => {
+    let state = home({ waiting: [item(1, "wanted", "queued")], queued_count: 30 });
+    state = placeItem(state, item(1, "wanted", "running"));
+    state = placeItem(state, item(1, "wanted", "running"));
+    expect(state.queued_count).toBe(29);
+    state = placeItem(state, item(20, "wanted", "running")); // one Home had not listed
+    expect(state.queued_count).toBe(28);
+    state = placeItem(state, item(1, "have"));
+    expect(state.queued_count).toBe(28);
+    expect(isRunningLow(state)).toBe(true);
+    expect(isRunningLow(home({ waiting: [item(1, "wanted", "queued")], queued_count: 1 }))).toBe(false);
   });
 });
 
