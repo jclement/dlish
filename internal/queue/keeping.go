@@ -303,7 +303,7 @@ func (q *Queue) awayForOld(ctx context.Context, itemID int64) ([]int64, error) {
 	return q.awayLibraries(ctx)
 }
 
-// withoutUsed leaves out the old files that are on disk the same as one that stays, in whatever library. It returns an
+// withoutUsed leaves out the old files that may be the same on disk as one that stays, in whatever library. It returns an
 // error if that cannot be told now, and then nothing may be deleted.
 func (q *Queue) withoutUsed(ctx context.Context, itemID int64, recorded []store.File, away []int64) (unused []store.File, err error) {
 	for _, file := range recorded {
@@ -320,7 +320,7 @@ func (q *Queue) withoutUsed(ctx context.Context, itemID int64, recorded []store.
 			return nil, err
 		}
 		last := len(places) - 1
-		if isUsed, err := filing.IsAny(places[last], places[:last]); err != nil {
+		if isUsed, err := q.sameFile.MayBeAny(places[last], places[:last]); err != nil {
 			return nil, err
 		} else if !isUsed {
 			unused = append(unused, file)

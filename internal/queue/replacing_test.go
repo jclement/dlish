@@ -17,6 +17,29 @@ import (
 
 const oldFolder, newFolder = "a", "new"
 
+// The fake downloader gives successive copies the same size. Date the first download
+// before filing so that both its record and the disk distinguish it from the next.
+func (w *world) dateDownload(then time.Time) {
+	w.at("downloaded", func() {
+		err := filepath.WalkDir(filepath.Join(w.library.Path, ".dlish"), func(name string, entry os.DirEntry, err error) error {
+			if err != nil || !entry.Type().IsRegular() {
+				return err
+			}
+			return os.Chtimes(name, then, then)
+		})
+		if err != nil {
+			w.t.Error(err)
+		}
+	})
+}
+
+func olderCopy(t *testing.T) (*world, store.Show, []int64) {
+	t.Helper()
+	w := newWorld(t)
+	w.dateDownload(time.Now().Add(-time.Hour))
+	return w.fileApart("a")
+}
+
 // elsewhere has the library file from now on in another folder.
 func (w *world) elsewhere() {
 	w.t.Helper()
@@ -77,7 +100,7 @@ func (w *world) wantOneCopy(id int64) {
 
 func TestAskedForAgainBeforeItsFilesAreGone(t *testing.T) {
 	t.Parallel()
-	w, show, ids := apart(t, "a")
+	w, show, ids := olderCopy(t)
 	w.elsewhere()
 	w.delete(store.Scope{Items: ids})
 	w.at("buried", func() { w.again(w.filmsVideo("a", time.Now())) })
@@ -113,7 +136,7 @@ func TestAskedForAgainAfterItsFilesStayed(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			w, show, ids := apart(t, "a")
+			w, show, ids := olderCopy(t)
 			first := w.under(oldFolder)
 			unlock := w.lock(oldFolder)
 			remove(w, ids[0])
@@ -144,7 +167,7 @@ func TestAskedForAgainAfterItsFilesStayed(t *testing.T) {
 // Both copies wait to be deleted if the new one is deleted as well.
 func TestDeletedAgainWithAnEarlierCopy(t *testing.T) {
 	t.Parallel()
-	w, show, ids := apart(t, "a")
+	w, show, ids := olderCopy(t)
 	unlock := w.lock(oldFolder)
 	if _, err := w.queue.Delete(t.Context(), ids[0]); err != nil {
 		t.Fatal(err)
@@ -166,7 +189,7 @@ func TestKilledBeforeTheEarlierCopyIsGone(t *testing.T) {
 	for at, isFiled := range map[string]bool{"journal 1": false, "filed 1": false, "completed 1": true} {
 		t.Run(at, func(t *testing.T) {
 			t.Parallel()
-			w, show, ids := apart(t, "a")
+			w, show, ids := olderCopy(t)
 			first := w.under(oldFolder)
 			unlock := w.lock(oldFolder)
 			if _, err := w.queue.Delete(t.Context(), ids[0]); err != nil {
@@ -206,7 +229,7 @@ func TestWhatStaysOfAnEarlierCopy(t *testing.T) {
 			w.must(os.WriteFile(video, []byte("another cut"), 0o644))
 		}, true},
 		"a file that was touched": {func(w *world, _ int64, video string) {
-			w.must(os.Chtimes(video, time.Now(), time.Now().Add(-time.Hour)))
+			w.must(os.Chtimes(video, time.Now(), time.Now().Add(-2*time.Hour)))
 		}, true},
 		// As on a disk that takes two names for one.
 		"another name of the new video": {func(w *world, id int64, video string) {
@@ -219,7 +242,7 @@ func TestWhatStaysOfAnEarlierCopy(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			w, show, ids := apart(t, "a")
+			w, show, ids := olderCopy(t)
 			video := w.media(ids[0])
 			w.must(os.WriteFile(filepath.Join(filepath.Dir(video), "notes.txt"), []byte("mine"), 0o644))
 			unlock := w.lock(oldFolder)
@@ -281,7 +304,7 @@ func TestEarlierCopyBecomesTheNewOne(t *testing.T) {
 // The library of the earlier copy is away. That holds up nothing else.
 func TestEarlierCopyWaitsForItsDisk(t *testing.T) {
 	t.Parallel()
-	w, show, ids := apart(t, "a")
+	w, show, ids := olderCopy(t)
 	first := w.under(oldFolder)
 	unlock := w.lock(oldFolder)
 	if _, err := w.queue.Delete(t.Context(), ids[0]); err != nil {
@@ -313,6 +336,7 @@ func TestEarlierCopyWaitsForItsDisk(t *testing.T) {
 func TestEarlierCopyOfAPastedVideo(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
+	w.dateDownload(time.Now().Add(-time.Hour))
 	w.library.Template = oldFolder + "/{title} [{id}]"
 	w.must(w.store.UpdateLibrary(t.Context(), w.library))
 	w.start()
@@ -358,6 +382,12 @@ func videosIn(t *testing.T, folder string) int {
 // that are on record as old in the other.
 func TestLibrariesThatOverlap(t *testing.T) {
 	t.Parallel()
+	t.Run("local", func(t *testing.T) { testOverlap(t, false) })
+	t.Run("share", func(t *testing.T) { testOverlap(t, true) })
+}
+
+func testOverlap(t *testing.T, share bool) {
+	t.Helper()
 	const inFolders, plain = "{id}/{title} [{id}]", "{title} [{id}]"
 	for name, overlap := range map[string]func(w *world) (first model.Library){
 		"the new one lies in the old one": func(w *world) model.Library {
@@ -393,6 +423,9 @@ func TestLibrariesThatOverlap(t *testing.T) {
 					w.must(os.Remove(video))
 				}
 				first := overlap(w)
+				if share {
+					w.queue.sameFile = func(os.FileInfo, os.FileInfo) bool { return false }
+				}
 				w.again(w.filmsVideo("a", time.Now()))
 				w.start()
 				w.untilHave(show, "a")
@@ -409,6 +442,14 @@ func TestLibrariesThatOverlap(t *testing.T) {
 						t.Errorf("on record in library %d: %v", file.LibraryID, err)
 					}
 				}
+				if share {
+					for _, file := range files {
+						if file.Found != (!isGone || file.Kind != string(filing.FileMedia)) {
+							t.Errorf("wrong ownership: %+v", file)
+						}
+					}
+					return
+				}
 				deleted, err := w.queue.Delete(t.Context(), ids[0])
 				if err != nil || len(deleted.Left) != 0 || videosIn(t, first.Path) != 0 {
 					t.Errorf("deleting the new copy: %+v, %v", deleted, err)
@@ -421,7 +462,7 @@ func TestLibrariesThatOverlap(t *testing.T) {
 // Whether an old file is one of the new copy cannot be told while the library of that is away.
 func TestEarlierCopyWaitsForTheOtherLibrary(t *testing.T) {
 	t.Parallel()
-	w, show, ids := apart(t, "a")
+	w, show, ids := olderCopy(t)
 	unlock := w.lock(oldFolder)
 	if _, err := w.queue.Delete(t.Context(), ids[0]); err != nil {
 		t.Fatal(err)
@@ -463,7 +504,7 @@ func TestEarlierCopyWaitsForTheOtherLibrary(t *testing.T) {
 // Someone deletes the video at the very moment that files of an earlier copy were deleted.
 func TestDeletedWhileTheEarlierCopyGoes(t *testing.T) {
 	t.Parallel()
-	w, show, ids := apart(t, "a")
+	w, show, ids := olderCopy(t)
 	unlock := w.lock(oldFolder)
 	if _, err := w.queue.Delete(t.Context(), ids[0]); err != nil {
 		t.Fatal(err)
@@ -498,7 +539,7 @@ func TestSubtitlesWhenAVideoIsFetchedAgain(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			w, show, ids := apart(t, "a")
+			w, show, ids := olderCopy(t)
 			w.fake.OnSubs("a", writeSubs)
 			w.start()
 			w.must(w.queue.GetSubtitles(t.Context(), ids[0], english))
@@ -695,5 +736,27 @@ func TestOwnershipNeedsTheSameFileSizeAndTime(t *testing.T) {
 	file.Path = filepath.Base(other)
 	if w.queue.knownByAnotherName(ctx, id, file) {
 		t.Error("accepted a different file of the same size and time")
+	}
+}
+
+// Even on a local disk, equal size and time are sufficient reason to spare an older name.
+func TestShareMatchingCopiesStay(t *testing.T) {
+	t.Parallel()
+	then := time.Now().Add(-time.Hour)
+	w := newWorld(t)
+	w.dateDownload(then)
+	_, show, ids := w.fileApart("a")
+	w.dateDownload(then)
+	id := ids[0]
+	original := w.under(oldFolder)
+	w.must(w.store.DeleteItem(t.Context(), id))
+	w.elsewhere()
+	w.again(w.filmsVideo("a", time.Now()))
+	w.start()
+	w.untilHave(show, "a")
+	w.untilReplaced(id)
+	w.must(w.stop())
+	if got := w.under(oldFolder); !slices.Equal(got, original) || len(w.under(newFolder)) != len(original) {
+		t.Fatalf("on disk %q, want both copies", w.tree())
 	}
 }

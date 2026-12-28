@@ -17,7 +17,7 @@ const filedBase = "Copper Kettle [UCxxxx]/Season 2026/Copper Kettle - S2026E1226
 func withSubtitles(t *testing.T, found map[string]string) (Request, map[string]string) {
 	t.Helper()
 	req := stage(t, episode(), download())
-	if _, err := applyWithCrash(t, req, &memoryJournal{}, true, -1); err != nil { // quicker than Apply, as it does not flush
+	if _, err := applyWithCrash(t, req, &memoryJournal{}, localDisk, -1); err != nil { // quicker than Apply, as it does not flush
 		t.Fatal(err)
 	}
 	before := readTree(t, req.Library)
@@ -77,11 +77,11 @@ func TestAddSubtitlesWithoutTheVideo(t *testing.T) {
 // downloads, the one step that was interrupted can stay in doubt, and then its file is left alone.
 func TestAddSubtitlesAfterACrash(t *testing.T) {
 	found := map[string]string{"media.en.srt": "other subs", "media.fr.srt": "sous-titres", "media.nl.srt": "ondertitels"}
-	for _, hardLinks := range []bool{true, false} {
+	for _, disk := range testDisks {
 		for at := 0; ; at++ {
 			req, before := withSubtitles(t, found)
 			journal := &memoryJournal{}
-			_, err := subtitlesWithCrash(t, req, journal, hardLinks, at)
+			_, err := subtitlesWithCrash(t, req, journal, disk, at)
 			if err == nil {
 				if at < 4 {
 					t.Errorf("only %d checkpoints", at)
@@ -92,14 +92,15 @@ func TestAddSubtitlesAfterACrash(t *testing.T) {
 				t.Fatal(err)
 			}
 			saved := slices.Clone(journal.entry)
-			files, err := subtitlesWithCrash(t, req, journal, hardLinks, -1)
+			hidden := disk.hiddenLink(t, req, journal)
+			files, err := subtitlesWithCrash(t, req, journal, disk, -1)
 			must(t, err)
 			tree := readTree(t, req.Library)
 			if len(files) != 3 || len(tree) != len(before)+2 || tree[filedBase+".en.srt"] != "subs" || tree[filedBase+".fr.srt"] != "sous-titres" {
 				t.Fatalf("crash at %d: files %+v, tree %q", at, files, tree)
 			}
 			for _, file := range files {
-				if file.Found != strings.HasSuffix(file.Path, ".en.srt") {
+				if file.Found != (strings.HasSuffix(file.Path, ".en.srt") || file.Path == hidden) {
 					t.Errorf("crash at %d: %+v", at, file)
 				}
 			}
@@ -108,11 +109,11 @@ func TestAddSubtitlesAfterACrash(t *testing.T) {
 			}
 			req, before = withSubtitles(t, found)
 			journal = &memoryJournal{}
-			_, err = subtitlesWithCrash(t, req, journal, hardLinks, at)
+			_, err = subtitlesWithCrash(t, req, journal, disk, at)
 			if !errors.Is(err, errCrash) {
 				t.Fatal(err)
 			}
-			must(t, Undo(t.Context(), req.Library, journal))
+			must(t, disk.undo(t, req, journal))
 			must(t, DiscardStaging(req.Library, jobID, req.Media))
 			tree = readTree(t, req.Library)
 			for name, content := range before {
@@ -128,22 +129,9 @@ func TestAddSubtitlesAfterACrash(t *testing.T) {
 }
 
 // subtitlesWithCrash is AddSubtitles that stops dead at a checkpoint, as applyWithCrash does.
-func subtitlesWithCrash(t *testing.T, req Request, journal Journal, hardLinks bool, at int) ([]File, error) {
+func subtitlesWithCrash(t *testing.T, req Request, journal Journal, disk testDisk, at int) ([]File, error) {
 	t.Helper()
-	root, err := openLibrary(req.Library)
-	must(t, err)
-	defer func() { _ = root.Close() }()
-	filer := newFiler(root, journal)
-	if !hardLinks {
-		filer.link = func(string, string) error { return errors.ErrUnsupported }
-	}
-	filer.flush = func(string) error { return nil }
-	filer.checkpoint = func(string) error {
-		at--
-		if at == -1 {
-			return errCrash
-		}
-		return nil
-	}
+	filer := disk.filer(t, req, journal, at)
+	defer func() { _ = filer.root.Close() }()
 	return filer.addSubtitles(context.Background(), stagingDir(jobID, req.Media), req.Library, filedBase+".mkv")
 }

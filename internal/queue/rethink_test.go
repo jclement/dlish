@@ -38,10 +38,14 @@ func filed(t *testing.T, names ...string) (w *world, show store.Show, ids []int6
 // apart is filed with a folder for each video, by its ID.
 func apart(t *testing.T, names ...string) (w *world, show store.Show, ids []int64) {
 	t.Helper()
-	w = newWorld(t)
+	return newWorld(t).fileApart(names...)
+}
+
+func (w *world) fileApart(names ...string) (*world, store.Show, []int64) {
+	w.t.Helper()
 	w.asShows()
 	w.library.Template = "{id}/{title} [{id}]"
-	w.must(w.store.UpdateLibrary(t.Context(), w.library))
+	w.must(w.store.UpdateLibrary(w.t.Context(), w.library))
 	show, tally := w.addShow(w.channel(names...), Pick{What: PickAll}, true)
 	w.start()
 	w.untilHave(show, names...)
