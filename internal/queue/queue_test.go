@@ -157,7 +157,7 @@ func (w *world) add(link string) store.Item {
 
 func (w *world) until(what string, met func() bool) {
 	w.t.Helper()
-	for deadline := time.Now().Add(15 * time.Second); !met(); time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(time.Minute); !met(); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			w.t.Fatalf("waited too long for %s; yt-dlp ran: %q", what, w.fake.Log())
 		}

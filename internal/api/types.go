@@ -674,3 +674,20 @@ type ImportStatus struct {
 	Problem string        `json:"problem"`
 	Entries []ImportEntry `json:"entries"`
 }
+
+// Notifications never returns the webhook address, even in part.
+type Notifications struct {
+	Saved    bool   `json:"saved"`
+	Format   string `json:"format"`
+	Problems bool   `json:"problems"`
+	Videos   bool   `json:"videos"`
+	Failure  string `json:"failure,omitempty"`
+}
+
+type NotificationChange struct {
+	Address  string `json:"address"` // empty keeps the saved address
+	Origin   string `json:"origin"`  // optional dlish address for links
+	Format   string `json:"format"`
+	Problems bool   `json:"problems"`
+	Videos   bool   `json:"videos"`
+}
