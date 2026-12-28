@@ -117,12 +117,43 @@ func TestApply(t *testing.T) {
 
 var errCrash = errors.New("crash")
 
+type testDisk string
+
+const (
+	localDisk testDisk = "hard links"
+	noLinks   testDisk = "no hard links"
+	shareDisk testDisk = "different file numbers"
+)
+
+var testDisks = []testDisk{localDisk, noLinks, shareDisk}
+
+// hiddenLink is the one file a share cannot prove belongs to the job after a crash.
+// Look directly at the test disk to know which move, if any, was interrupted there.
+func (disk testDisk) hiddenLink(t *testing.T, req Request, journal *memoryJournal) string {
+	t.Helper()
+	if disk != shareDisk || journal.entry == nil {
+		return ""
+	}
+	var entry journalEntry
+	must(t, json.Unmarshal(journal.entry, &entry))
+	if entry.Step == len(entry.Moves) {
+		return ""
+	}
+	move := entry.Moves[entry.Step]
+	a, errA := os.Lstat(filepath.Join(req.Library.Path, entry.Staging, move.From))
+	b, errB := os.Lstat(filepath.Join(req.Library.Path, move.To))
+	if errA == nil && errB == nil && os.SameFile(a, b) {
+		return move.To
+	}
+	return ""
+}
+
 // Crash at every checkpoint in turn, then resume, on filesystems with and without hard links. The
-// outcome must equal an uninterrupted run, and the video must never be visible before its sidecars.
+// files must match an uninterrupted run. Only a hidden link can change ownership, and the
+// video must never be visible before its sidecars.
 func TestResumeAfterACrashAtEveryStep(t *testing.T) {
-	for _, hardLinks := range []bool{true, false} {
-		name := map[bool]string{true: "hard links", false: "no hard links"}[hardLinks]
-		t.Run(name, func(t *testing.T) {
+	for _, disk := range testDisks {
+		t.Run(string(disk), func(t *testing.T) {
 			wantReq := stage(t, episode(), download())
 			want, err := Apply(t.Context(), jobID, wantReq, &memoryJournal{})
 			if err != nil {
@@ -133,7 +164,7 @@ func TestResumeAfterACrashAtEveryStep(t *testing.T) {
 			crashes := 0
 			for ; ; crashes++ {
 				req, journal := stage(t, episode(), download()), &memoryJournal{}
-				_, err := applyWithCrash(t, req, journal, hardLinks, crashes)
+				_, err := applyWithCrash(t, req, journal, disk, crashes)
 				if err == nil {
 					break // ran out of checkpoints
 				}
@@ -142,11 +173,15 @@ func TestResumeAfterACrashAtEveryStep(t *testing.T) {
 				}
 				checkVideoIsLast(t, req.Library, wantTree)
 				// Crash again at the very next checkpoint, to cover recovery being interrupted.
-				if _, err := applyWithCrash(t, req, journal, hardLinks, 1); err != nil && !errors.Is(err, errCrash) {
+				if _, err := applyWithCrash(t, req, journal, disk, 1); err != nil && !errors.Is(err, errCrash) {
 					t.Fatalf("crash %d, second crash: %v", crashes, err)
 				}
 				checkVideoIsLast(t, req.Library, wantTree)
-				got, err := applyWithCrash(t, req, journal, hardLinks, -1)
+				hidden := disk.hiddenLink(t, req, journal)
+				for i := range want.Files {
+					want.Files[i].Found = want.Files[i].Path == hidden
+				}
+				got, err := applyWithCrash(t, req, journal, disk, -1)
 				if err != nil {
 					t.Fatalf("crash %d, resuming: %v", crashes, err)
 				}
@@ -163,15 +198,31 @@ func TestResumeAfterACrashAtEveryStep(t *testing.T) {
 }
 
 // applyWithCrash runs Apply and stops dead at the given checkpoint. Negative means never.
-func applyWithCrash(t *testing.T, req Request, journal Journal, hardLinks bool, at int) (Result, error) {
+func applyWithCrash(t *testing.T, req Request, journal Journal, disk testDisk, at int) (Result, error) {
+	t.Helper()
+	f := disk.filer(t, req, journal, at)
+	defer func() { _ = f.root.Close() }()
+	return f.apply(t.Context(), jobID, req)
+}
+
+func (disk testDisk) undo(t *testing.T, req Request, journal Journal) error {
+	t.Helper()
+	f := disk.filer(t, req, journal, -1)
+	defer func() { _ = f.root.Close() }()
+	return f.undo(t.Context(), req.Library)
+}
+
+func (disk testDisk) filer(t *testing.T, req Request, journal Journal, at int) *filer {
 	t.Helper()
 	root, err := openLibrary(req.Library)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = root.Close() }()
 	filer := newFiler(root, journal)
-	if !hardLinks {
+	if disk == shareDisk {
+		filer.sameFile = func(fs.FileInfo, fs.FileInfo) bool { return false }
+	}
+	if disk == noLinks {
 		filer.link = func(string, string) error { return errors.ErrUnsupported }
 	}
 	filer.flush = func(string) error { return nil } // slow, and a simulated crash cannot tell
@@ -182,7 +233,7 @@ func applyWithCrash(t *testing.T, req Request, journal Journal, hardLinks bool, 
 		}
 		return nil
 	}
-	return filer.apply(t.Context(), jobID, req)
+	return filer
 }
 
 func checkVideoIsLast(t *testing.T, library model.Library, want map[string]string) {
@@ -257,14 +308,14 @@ func TestNeverOverwrites(t *testing.T) {
 		}
 	})
 	t.Run("a file that appears midway", func(t *testing.T) {
-		for _, hardLinks := range []bool{true, false} {
+		for _, disk := range testDisks {
 			req, journal := stage(t, video, download()), &memoryJournal{}
-			if _, err := applyWithCrash(t, req, journal, hardLinks, 3); !errors.Is(err, errCrash) {
+			if _, err := applyWithCrash(t, req, journal, disk, 3); !errors.Is(err, errCrash) {
 				t.Fatal(err)
 			}
 			theirs := filepath.Join(req.Library.Path, base+" [dQx3].mkv")
 			writeFile(t, theirs, "theirs")
-			if _, err := applyWithCrash(t, req, journal, hardLinks, -1); !errors.Is(err, ErrCollision) {
+			if _, err := applyWithCrash(t, req, journal, disk, -1); !errors.Is(err, ErrCollision) {
 				t.Fatalf("err = %v", err)
 			}
 			tree := readTree(t, req.Library)
@@ -440,19 +491,19 @@ func TestCheckLibrary(t *testing.T) {
 // Whenever filing stops, undoing it removes this job's own files and nothing else.
 func TestUndoAfterACrashAtEveryStep(t *testing.T) {
 	const show = "Copper Kettle [UCxxxx]/"
-	for _, hardLinks := range []bool{true, false} {
+	for _, disk := range testDisks {
 		finished, undone := 0, 0
 		for at := 0; ; at++ {
 			req, journal := stage(t, episode(), download()), &memoryJournal{}
 			writeFile(t, filepath.Join(req.Library.Path, show+"Season 2026/notes.txt"), "mine")
-			if _, err := applyWithCrash(t, req, journal, hardLinks, at); err == nil {
+			if _, err := applyWithCrash(t, req, journal, disk, at); err == nil {
 				break
 			}
 			begun := journal.entry != nil
-			err := Undo(t.Context(), req.Library, journal)
+			err := disk.undo(t, req, journal)
 			if errors.Is(err, ErrFiled) {
 				finished++
-				if _, err := applyWithCrash(t, req, journal, hardLinks, -1); err != nil {
+				if _, err := applyWithCrash(t, req, journal, disk, -1); err != nil {
 					t.Fatalf("crash %d could be neither undone nor finished: %v", at, err)
 				}
 				continue
@@ -493,7 +544,7 @@ func TestUndoKeepsWhatItDidNotPlace(t *testing.T) {
 	req = stage(t, req, download())
 	const base = "Copper Kettle/2026-12-26 - Descaling [dQx3]"
 	// Right after planning, someone puts the identical subtitle there, and a different video.
-	if _, err := applyWithCrash(t, req, journal, true, 2); !errors.Is(err, errCrash) {
+	if _, err := applyWithCrash(t, req, journal, localDisk, 2); !errors.Is(err, errCrash) {
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(req.Library.Path, base+".en.srt"), "subs")
@@ -543,12 +594,12 @@ func TestPowerCutAtEveryStep(t *testing.T) {
 	if _, err := Apply(t.Context(), jobID, want, &memoryJournal{}); err != nil {
 		t.Fatal(err)
 	}
-	for name, claims := range map[string]bool{"nothing left": false, "claims left": true} {
-		t.Run(name, func(t *testing.T) {
+	for _, disk := range testDisks {
+		t.Run(string(disk), func(t *testing.T) {
 			finished := false
 			for at := 0; ; at++ {
 				req, journal := stage(t, episode(), download()), &memoryJournal{}
-				_, err := applyWithCrash(t, req, journal, !claims, at)
+				_, err := applyWithCrash(t, req, journal, disk, at)
 				if err == nil {
 					break
 				}
@@ -561,8 +612,8 @@ func TestPowerCutAtEveryStep(t *testing.T) {
 					continue // staging went last, after everything was seen in place
 				}
 				finished = finished || entry.Step == len(entry.Moves)
-				losePower(t, req.Library, journal, claims)
-				if _, err := Apply(t.Context(), jobID, req, journal); err != nil {
+				losePower(t, req.Library, journal, disk == noLinks)
+				if _, err := applyWithCrash(t, req, journal, disk, -1); err != nil {
 					t.Fatalf("crash %d: %v", at, err)
 				}
 				if got, want := readTree(t, req.Library), readTree(t, want.Library); !reflect.DeepEqual(got, want) {
@@ -582,7 +633,7 @@ func finishedButNotCleaned(t *testing.T) (Request, *memoryJournal, journalEntry)
 	var entry journalEntry
 	for at := 0; ; at++ {
 		req, journal := stage(t, episode(), download()), &memoryJournal{}
-		if _, err := applyWithCrash(t, req, journal, true, at); err == nil {
+		if _, err := applyWithCrash(t, req, journal, localDisk, at); err == nil {
 			t.Fatal("no such point")
 		}
 		if journal.entry == nil {
@@ -787,4 +838,111 @@ func isSameResult(t *testing.T, a, b Result) bool {
 	t.Helper()
 	a.Files, b.Files = timeless(t, a.Files), timeless(t, b.Files)
 	return reflect.DeepEqual(a, b)
+}
+
+// A share can give the two ends of a hard link different file numbers. An identical file
+// supplied by somebody else then looks just like a link interrupted before unlinking.
+func TestInterruptedLinkOnAShare(t *testing.T) {
+	for _, linked := range []bool{true, false} {
+		for _, undo := range []bool{true, false} {
+			name := map[bool]string{true: "linked", false: "identical copy"}[linked]
+			t.Run(name+map[bool]string{true: "/undo", false: "/finish"}[undo], func(t *testing.T) {
+				req := stage(t, episode(), map[string]string{"media.mkv": "the video"})
+				root, err := openLibrary(req.Library)
+				must(t, err)
+				defer func() { _ = root.Close() }()
+				journal := &memoryJournal{}
+				f := newFiler(root, journal)
+				f.sameFile = func(fs.FileInfo, fs.FileInfo) bool { return false }
+				entry := journalEntry{LibraryID: req.Library.ID, Staging: stagingDir(jobID, req.Media),
+					Moves: []Move{{From: "media.mkv", To: "video.mkv", Size: 9, Kind: FileMedia}}}
+				f.checkpoint = func(stage string) error {
+					if stage == "linked" && linked || stage == "after journal" && !linked {
+						return errCrash
+					}
+					return nil
+				}
+				ctx := t.Context()
+				if _, err := f.carryOut(ctx, entry, false); !errors.Is(err, errCrash) {
+					t.Fatal(err)
+				}
+				if !linked {
+					writeFile(t, filepath.Join(req.Library.Path, "video.mkv"), "the video")
+				}
+				if undo {
+					if err := f.undo(ctx, req.Library); !errors.Is(err, ErrFiled) {
+						t.Fatalf("a video left in the library needs to be finished: %v", err)
+					}
+				}
+				// Interrupt recovery too, after the first step that can dispose of staging.
+				f.checkpoint = func(stage string) error {
+					if stage == "unlinked" || stage == "cleaned" {
+						return errCrash
+					}
+					return nil
+				}
+				if _, err := f.apply(ctx, jobID, req); !errors.Is(err, errCrash) {
+					t.Fatal(err)
+				}
+				f.checkpoint = func(string) error { return nil }
+				got, err := f.apply(ctx, jobID, req)
+				must(t, err)
+				if len(got.Files) != 1 || !got.Files[0].Found {
+					t.Fatalf("claimed an unproven file: %+v", got.Files)
+				}
+				_, err = Remove(req.Library, got.Files)
+				must(t, err)
+				if tree := readTree(t, req.Library); len(tree) != 1 || tree["video.mkv"] != "the video" {
+					t.Fatalf("after deletion: %q", tree)
+				}
+			})
+		}
+	}
+}
+
+// A power cut may restore the staging name even though the journal remembers the unlink.
+func TestShareJournalAheadOfDisk(t *testing.T) {
+	for _, contents := range []string{"the video", "not video"} {
+		t.Run(contents, func(t *testing.T) {
+			req, journal, entry := finishedButNotCleaned(t)
+			move := entry.Moves[len(entry.Moves)-1]
+			from := filepath.Join(req.Library.Path, entry.Staging, move.From)
+			writeFile(t, from, contents)
+			root, err := openLibrary(req.Library)
+			must(t, err)
+			defer func() { _ = root.Close() }()
+			f := newFiler(root, journal)
+			f.sameFile = func(fs.FileInfo, fs.FileInfo) bool { return false }
+			_, err = f.apply(t.Context(), jobID, req)
+			if contents != "the video" {
+				if !errors.Is(err, ErrCollision) || readTree(t, req.Library)[entry.Staging+"/"+move.From] != contents {
+					t.Errorf("lost the staged video or reported success: %v", err)
+				}
+				return
+			}
+			must(t, err)
+			result, err := f.apply(t.Context(), jobID, req)
+			must(t, err)
+			if !result.Files[len(result.Files)-1].Found {
+				t.Error("claimed the identical video on the next restart")
+			}
+		})
+	}
+}
+
+// A write through the other name can change both files after we looked at their sizes.
+func TestShareShortReadIsNotAMatch(t *testing.T) {
+	req := stage(t, episode(), map[string]string{"media.mkv": "the video"})
+	f := shareDisk.filer(t, req, &memoryJournal{}, -1)
+	defer func() { _ = f.root.Close() }()
+	from := stagingDir(jobID, req.Media) + "/media.mkv"
+	must(t, f.link(from, "video.mkv"))
+	a, err := f.root.Lstat(from)
+	must(t, err)
+	b, err := f.root.Lstat("video.mkv")
+	must(t, err)
+	writeFile(t, filepath.Join(req.Library.Path, "video.mkv"), "cut")
+	if equal, err := f.equalContents(from, "video.mkv", a, b); equal || err == nil {
+		t.Errorf("accepted a short read: %v, %v", equal, err)
+	}
 }

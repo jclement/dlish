@@ -63,6 +63,11 @@ out, which is what makes taking over at once safe.
   can take back what one had not written yet. A file and its folders are flushed before its name in
   staging goes, and staging is deleted only after every file was seen in the library with its size.
   A filing that finds one gone moves it again, or stops and keeps staging.
+- **An interrupted hard link can look like two files.** Some shares give each name its own file number.
+  After a crash between linking and unlinking, matching file numbers prove the link. Otherwise dlish compares
+  the contents. Equal bytes let it finish, but it records the destination as found before staging goes.
+  Undo leaves an uncertain sidecar alone. If the video itself is there with the same contents and the link
+  cannot be proved, the job must finish so the video stays on record.
 - **A plain link's identity** is yt-dlp's ID and a hash of the page's address, because that ID is only
   the last part of it. A link whose address changes each time therefore counts as new each time.
 - **Waiting is not failing.** A full disk, a disk that is not mounted and a stream that has not ended do not use
@@ -191,9 +196,10 @@ nobody wanted, because that is how a check knows what is new.
   sheet. A group deletion leaves them alone and says the video is missing.
 - **An old file may be one in use**, under another name: a disk can take two names for equal, and the folder of one
   library can lie in that of another or be a link to it. So each is compared on disk with the files that stay, in all
-  libraries (`withoutUsed`). A file found through another library counts as dlish's own only if it is
-  the same file on disk as one dlish wrote for this video and its size and time still agree. If one of those
-  libraries is away, nothing is deleted until it is back.
+  libraries (`withoutUsed`). Even with different file numbers, equal size and times within two seconds
+  suffice to spare the old name, on local disks too. That can leave a separate copy on disk without a record.
+  If a library cannot be checked, deletion waits. Taking ownership through another name needs proof that
+  the file is the same one dlish wrote for this video, as well as matching size and time.
 - **The question comes from the same code.** `filing.Examine` says for each file what `filing.Remove` would
   do. If no file would go, nothing is deleted and the record stays: another disk may be mounted there, or a
   share or a restored backup may show other times than before. A video whose files are all gone can be taken

@@ -265,7 +265,7 @@ func (q *Queue) knownByAnotherName(ctx context.Context, itemID int64, file store
 		return false
 	}
 	last := len(places) - 1
-	same, err := filing.IsAny(places[last], places[:last])
+	same, err := q.sameFile.IsAny(places[last], places[:last])
 	return err == nil && same
 }
 

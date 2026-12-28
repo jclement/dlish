@@ -104,9 +104,23 @@ type Place struct {
 	Path    string
 }
 
-// IsAny reports whether a file is the same one on disk as any of others, which may be in other libraries. If one of those
-// cannot be looked at, that is an error, because it could be the same.
-func IsAny(file Place, others []Place) (bool, error) {
+// SameFile is os.SameFile, replaced in tests for shares that assign each name a different file number.
+type SameFile func(fs.FileInfo, fs.FileInfo) bool
+
+// IsAny requires proof before taking ownership of a file under another name.
+func (same SameFile) IsAny(file Place, others []Place) (bool, error) {
+	return comparePlaces(file, others, same)
+}
+
+// MayBeAny protects a file that could still be in use. On some shares even two spellings
+// of one name have different file numbers. An error means the decision has to wait.
+func (same SameFile) MayBeAny(file Place, others []Place) (bool, error) {
+	return comparePlaces(file, others, func(a, b fs.FileInfo) bool {
+		return same(a, b) || a.Size() == b.Size() && a.ModTime().Sub(b.ModTime()).Abs() <= sameTime
+	})
+}
+
+func comparePlaces(file Place, others []Place, matches SameFile) (bool, error) {
 	info, err := lstat(file)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
@@ -116,7 +130,7 @@ func IsAny(file Place, others []Place) (bool, error) {
 	}
 	for _, other := range others {
 		its, err := lstat(other)
-		if err == nil && os.SameFile(info, its) {
+		if err == nil && matches(info, its) {
 			return true, nil
 		}
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
