@@ -74,6 +74,7 @@ export interface Media {
    */
   IsMembersOnly: boolean;
   Partial: boolean; // a gap was found in the recording
+  Recording?: Recording;
   /**
    * AudioExt is the file type an audio-only download would have, such as "opus". Empty when unknown.
    */
@@ -257,6 +258,25 @@ export interface Progress {
   Total: number /* int64 */; // zero when unknown
   Speed: number /* float64 */; // bytes per second
   ETA: number;
+}
+/**
+ * Recording survives a restart with the rest of the item's metadata.
+ */
+export interface Recording {
+  Site: string;
+  Until: string;
+  OddSince: string;
+  Late: boolean;
+  Finish: boolean;
+  Stalled: Fragment[];
+}
+/**
+ * Fragment counts consecutive interruptions at the same track position.
+ */
+export interface Fragment {
+  Index: number /* int64 */;
+  Since: string;
+  Tries: number /* int */;
 }
 
 //////////

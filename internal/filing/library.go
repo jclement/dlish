@@ -182,6 +182,11 @@ func stagingDir(job int64, media model.Media) string {
 	return path.Join(stagingRoot, fmt.Sprintf("%d-%s", job, shortHash(media.Extractor+"\x00"+media.ID)))
 }
 
+// StagingPath returns the same path without creating anything.
+func StagingPath(library model.Library, job int64, media model.Media) string {
+	return filepath.Join(library.Path, filepath.FromSlash(stagingDir(job, media)))
+}
+
 // PrepareStaging creates a job's staging folder and returns its absolute path, for yt-dlp to write
 // into. An existing folder is kept as it is, so an interrupted download can resume.
 func PrepareStaging(library model.Library, job int64, media model.Media) (string, error) {

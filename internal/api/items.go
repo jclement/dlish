@@ -98,13 +98,22 @@ func (v *view) job(job store.Job, item store.Item) *Job {
 	if job.Site == store.RecordingSite {
 		shown.Kind = "recording"
 		shown.Site = item.Media.Site
+		if rec := item.Media.Recording; rec != nil {
+			shown.Site = rec.Site
+		}
+		if job.State != model.JobRunning {
+			shown.RecordedBytes, _ = queue.RecordedBytes(v.libraries[item.Route.LibraryID], job.ID, item.Media)
+		}
 	}
 	if job.State == model.JobQueued || job.State == model.JobWaiting {
 		if shown.Held = v.health[item.Route.LibraryID].Problem; shown.Held == "" && shown.Behind && v.held[item.ShowID] == job.Site {
 			shown.Held = job.Site + " shows the videos of this list only to people who are signed in."
 		}
+		if job.Site == store.RecordingSite && shown.Held == "" && v.server.Queue.Recording() {
+			shown.Held = "Another recording is running. This one starts after it."
+		}
 		next := job.RunAfter
-		if pause := v.pauses[job.Site]; pause.After(next) {
+		if pause := v.pauses[shown.Site]; pause.After(next) && (item.Media.Recording == nil || !item.Media.Recording.Finish) {
 			next = pause
 		}
 		if pause := v.subPauses[job.Site]; job.Kind == store.JobSubtitles && pause.After(next) {
@@ -146,6 +155,7 @@ func showMedia(media model.Media, thumbnail string) Media {
 		DurationSeconds: int64(media.Duration.Seconds()), Kind: media.Kind, LiveStatus: media.LiveStatus, SizeBytes: media.SizeBytes,
 	}
 	shown.Partial = media.Partial
+	shown.Late = media.Recording != nil && media.Recording.Late
 	if !media.StartsAt.IsZero() {
 		shown.StartsAt = &media.StartsAt
 	}
@@ -419,6 +429,9 @@ func (s *Server) postStop(_ http.ResponseWriter, r *http.Request) (any, error) {
 }
 
 func (s *Server) postCancel(_ http.ResponseWriter, r *http.Request) (any, error) {
+	if n, err := strconv.ParseInt(r.URL.Query().Get("discard_bytes"), 10, 64); err == nil && n > 0 {
+		return s.changeJob(r, func(ctx context.Context, id int64) error { return s.Queue.Discard(ctx, id, n) })
+	}
 	return s.changeJob(r, s.Queue.Cancel)
 }
 

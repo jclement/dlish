@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/jclement/dlish/internal/filing"
@@ -17,14 +18,21 @@ import (
 const liveLimit = 12 * time.Hour
 
 func checkStart(m model.Media) error {
+	if err := validStart(m); err != nil {
+		return err
+	}
+	if time.Since(m.StartsAt) >= liveLimit {
+		return &ytdlp.Error{Class: model.ErrUnsupported, Message: "This stream has already run for 12 hours. dlish records only the first 12 hours."}
+	}
+	return nil
+}
+
+func validStart(m model.Media) error {
 	if m.StartsAt.IsZero() {
 		return &ytdlp.Error{Class: model.ErrUnsupported, Message: "The site didn't say when this stream started. dlish can't record it."}
 	}
 	if m.StartsAt.After(time.Now().Add(time.Minute)) {
 		return &ytdlp.Error{Class: model.ErrUnsupported, Message: "The site gave a start time in the future for a stream that is already live."}
-	}
-	if time.Since(m.StartsAt) >= liveLimit {
-		return &ytdlp.Error{Class: model.ErrUnsupported, Message: "This stream has already run for 12 hours. dlish records only the first 12 hours."}
 	}
 	return nil
 }
@@ -34,32 +42,103 @@ func checkStart(m model.Media) error {
 func (q *Queue) StopAndKeep(ctx context.Context, id int64) error {
 	q.control.Lock()
 	defer q.control.Unlock()
-	q.mu.Lock()
-	r := q.runs[id]
-	q.mu.Unlock()
-	if r == nil || r.capture == nil {
+	job, err := q.Store.GetJob(ctx, id)
+	if err != nil {
+		return err
+	}
+	if job.Site != store.RecordingSite || job.State != model.JobRunning && job.State != model.JobNeedsUser && job.State != model.JobQueued && job.State != model.JobWaiting {
 		return store.ErrNotFound
 	}
-	if p, ok := r.meter.read(); !ok || p.Stage != "recording" || p.Downloaded == 0 {
+	item, err := q.Store.GetItem(ctx, job.ItemID)
+	if err != nil {
+		return err
+	}
+	lib, err := q.library(ctx, item)
+	if err != nil {
+		return err
+	}
+	n, err := RecordedBytes(lib, id, item.Media)
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		return &Refusal{Text: "There is no recording to stop yet."}
 	}
-	item, err := q.Store.GetItem(ctx, r.job.ItemID)
-	if err != nil {
-		return err
-	}
-	library, err := q.library(ctx, item)
-	if err != nil {
-		return err
-	}
-	dir, err := filing.PrepareStaging(library, id, item.Media)
+	dir, err := filing.PrepareStaging(lib, id, item.Media)
 	if err != nil {
 		return err
 	}
 	if err = seal(dir); err != nil {
 		return err
 	}
-	r.stopCapture()
+	q.mu.Lock()
+	r := q.runs[id]
+	q.mu.Unlock()
+	if r != nil {
+		r.stopCapture()
+		return nil
+	}
+	if item.Media.Recording == nil {
+		item.Media.Recording = &model.Recording{Site: siteKey(item.Media.Site)}
+	}
+	item.Media.Recording.Finish = true
+	if err = q.Store.UpdateItemMedia(ctx, item.ID, item.Media); err != nil {
+		return err
+	}
+	if err = q.Store.RetryJob(ctx, id); err != nil {
+		return err
+	}
+	q.changed(ctx, id)
+	q.Wake()
 	return nil
+}
+
+// Recording reports whether the one live slot is in use.
+func (q *Queue) Recording() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, r := range q.runs {
+		if r.capture != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// RecordedBytes also works before the first progress update after a crash.
+func RecordedBytes(lib model.Library, id int64, m model.Media) (int64, error) {
+	dir := filepath.Join(filing.StagingPath(lib, id, m), "tracks")
+	tracks, err := loadFormats(dir)
+	if err != nil || !tracks.Valid() {
+		return 0, err
+	}
+	return tracks.Size(dir)
+}
+
+func loadFormats(dir string) (ytdlp.Tracks, error) {
+	var tracks ytdlp.Tracks
+	data, err := os.ReadFile(filepath.Join(dir, "formats"))
+	if errors.Is(err, os.ErrNotExist) {
+		// A missing formats file is normal before capture, but never assume
+		// it means there is nothing to lose if the directory has tracks.
+		entries, e := os.ReadDir(dir)
+		if e != nil && !errors.Is(e, os.ErrNotExist) {
+			return tracks, e
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), "media.f") {
+				return tracks, errors.New("cannot identify the saved recording tracks")
+			}
+		}
+		return tracks, nil
+	}
+	if err != nil {
+		return tracks, err
+	}
+	if json.Unmarshal(data, &tracks) != nil || !tracks.Valid() {
+		return tracks, errors.New("cannot read the saved recording formats")
+	}
+	return tracks, nil
 }
 
 func seal(dir string) error {
@@ -90,19 +169,20 @@ func (q *Queue) recordStream(r *run, lib model.Library) error {
 	if info, err := os.Lstat(parts); err != nil || !info.IsDir() {
 		return errors.New("cannot open the recording folder")
 	}
-	var tracks ytdlp.Tracks
-	data, err := os.ReadFile(filepath.Join(parts, "formats"))
-	if err == nil {
-		if err = json.Unmarshal(data, &tracks); err != nil || !tracks.Valid() {
-			return errors.New("cannot read the saved recording formats")
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	tracks, err := loadFormats(parts)
+	if err != nil {
 		return err
 	}
 	runner, release := q.runnerFor(r)
 	defer release()
 	if _, err = os.Stat(filepath.Join(dir, "finish")); errors.Is(err, os.ErrNotExist) {
-		if err = q.collectLive(r, lib, runner, parts, &tracks); err != nil {
+		err = q.collectLive(r, lib, runner, parts, &tracks)
+		if r.ctx.Err() == nil {
+			if saveErr := q.Store.UpdateItemMedia(r.ctx, r.item.ID, r.item.Media); saveErr != nil {
+				return saveErr
+			}
+		}
+		if err != nil {
 			return err
 		}
 		if err = r.ctx.Err(); err != nil {
@@ -125,6 +205,21 @@ func (q *Queue) recordStream(r *run, lib model.Library) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	left, err := os.ReadDir(parts)
+	if err != nil {
+		return err
+	}
+	for _, entry := range left {
+		if !strings.HasPrefix(entry.Name(), "join-") {
+			continue
+		}
+		path := filepath.Join(parts, entry.Name())
+		if info, e := entry.Info(); e == nil && info.Mode().IsRegular() {
+			if err = os.Remove(path); err != nil {
+				return err
+			}
+		}
+	}
 	size, err := tracks.Size(parts)
 	if err != nil {
 		return err
@@ -143,104 +238,218 @@ func (q *Queue) recordStream(r *run, lib model.Library) error {
 	if err != nil {
 		return err
 	}
-	r.item.Media.Partial, r.item.Media.Duration, r.item.Media.LiveStatus = gap, duration, model.LiveWas
+	_, missing := os.Lstat(filepath.Join(parts, "partial"))
+	r.item.Media.Partial = gap || r.item.Media.Partial || !errors.Is(missing, os.ErrNotExist)
+	r.item.Media.Duration, r.item.Media.LiveStatus = duration, model.LiveWas
 	if err = q.Store.UpdateItemMedia(r.ctx, r.item.ID, r.item.Media); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(r.ctx, 30*time.Second)
 	defer cancel()
-	_, _ = withCookies(ctx, q, r.item.Media.URL, func(cookies string) (struct{}, error) {
-		return struct{}{}, runner.LiveSidecars(ctx, dir, r.item.Media, cookies)
-	})
+	if pauses, e := q.Store.SitePauses(ctx); e == nil && pauses[siteKey(r.item.Media.Site)].IsZero() {
+		_, _ = withCookies(ctx, q, r.item.Media.URL, func(cookies string) (struct{}, error) {
+			return struct{}{}, runner.LiveSidecars(ctx, dir, r.item.Media, cookies)
+		})
+	}
 	return os.Rename(filepath.Join(parts, "media.mkv"), joined)
 }
 
+// collectLive is the only decision about the end of a capture. Even a
+// successful downloader exit needs a fresh answer from the site.
 func (q *Queue) collectLive(r *run, lib model.Library, runner ytdlp.Runner, dir string, tracks *ytdlp.Tracks) error {
-	media := r.item.Media
+	m := &r.item.Media
+	if m.Recording == nil {
+		m.Recording = &model.Recording{Site: siteKey(m.Site)}
+	}
+	rec := m.Recording
 	profile, err := q.profile(r.ctx, r.job.ProfileID, lib)
 	if err != nil {
 		return err
 	}
-	req := ytdlp.Request{URL: media.URL, Dir: dir, Profile: profile}
-	size, err := tracks.Size(dir)
+	req := ytdlp.Request{URL: m.URL, Dir: dir, Profile: profile}
+	initial, err := tracks.Size(dir)
 	if err != nil {
 		return err
 	}
-	if size > 0 && (!tracks.Resumable(dir) || checkStart(media) != nil) {
-		return nil
-	}
-	fresh, err := withCookies(r.capture, q, media.URL, func(cookies string) (model.Media, error) {
-		req.Cookies = cookies
-		got, pair, err := runner.Live(r.capture, req, media, *tracks)
-		if err == nil {
-			*tracks = pair
-		}
-		return got, err
-	})
-	if err != nil {
-		if size > 0 && (explain(err).class == model.ErrUnsupported || explain(err).class == model.ErrUnavailable || r.capture.Err() != nil) {
+	size := initial
+	captured := false
+	for {
+		if !rec.Until.IsZero() && time.Now().After(rec.Until) {
+			if size == 0 {
+				return &ytdlp.Error{Class: model.ErrUnavailable, Message: "The recording reached its time limit without receiving any video."}
+			}
 			return nil
 		}
-		return err
-	}
-	if fresh.LiveStatus == model.LiveUpcoming {
-		if size > 0 {
-			return nil
+		if r.capture.Err() != nil {
+			return r.ctx.Err()
 		}
-		r.item.Media = fresh
-		if err = q.Store.UpdateItemMedia(r.ctx, r.item.ID, fresh); err != nil {
-			return err
+		fresh, probeErr := withCookies(r.capture, q, m.URL, func(cookies string) (model.Media, error) {
+			req.Cookies = cookies
+			got, pair, e := runner.Live(r.capture, req, *m, *tracks)
+			if e == nil {
+				*tracks = pair
+			}
+			return got, e
+		})
+		if r.capture.Err() != nil {
+			return r.ctx.Err()
 		}
-		return &ytdlp.Error{Class: model.ErrNotLiveYet, Message: "Waiting for the stream to start."}
-	}
-	if fresh.LiveStatus == model.LiveNow {
-		if err = checkStart(fresh); err != nil {
+		if probeErr != nil {
+			if size > 0 && fresh.LiveStatus == model.LivePost {
+				return nil
+			}
+			return r.waitLive(probeErr, size)
+		}
+		switch fresh.LiveStatus {
+		case model.LiveNone, model.LiveWas:
 			if size > 0 {
+				return nil
+			}
+			return &ytdlp.Error{Class: model.ErrUnavailable, Message: "The stream ended before recording could start. Check for a replay."}
+		case model.LiveUpcoming:
+			if size > 0 {
+				return r.waitLive(&ytdlp.Error{Class: model.ErrUnknown, Message: "The site says this recording has not started yet. dlish will check again."}, size)
+			}
+			if fresh.StartsAt.IsZero() {
+				fresh.StartsAt = m.StartsAt
+			}
+			if !fresh.StartsAt.IsZero() && time.Since(fresh.StartsAt) > 72*time.Hour {
+				return &ytdlp.Error{Class: model.ErrUnavailable, Message: "The stream still hasn't started three days after its scheduled time."}
+			}
+			fresh.Recording = rec
+			*m = fresh
+			return &ytdlp.Error{Class: model.ErrNotLiveYet, Message: "Waiting for the stream to start."}
+		case model.LiveNow:
+			if err = validStart(fresh); err != nil {
+				return r.waitLive(err, size)
+			}
+			if rec.Until.IsZero() {
+				rec.Until = fresh.StartsAt.Add(liveLimit)
+				if fresh.StartsAt.After(time.Now()) {
+					rec.Until = time.Now().Add(liveLimit)
+				}
+				if !rec.Until.After(time.Now()) {
+					if size > 0 {
+						return nil
+					}
+					// Admission already checked the age. Another stream may have
+					// occupied the slot since then. Give this one a bounded turn.
+					rec.Late = true
+					rec.Until = time.Now().Add(liveLimit)
+				}
+			}
+			rec.OddSince = time.Time{}
+			fresh.Recording = rec
+			fresh.Partial = m.Partial || rec.Late
+			*m = fresh
+			if captured {
+				return r.waitLive(errInterrupted, size)
+			}
+		}
+		if err = q.liveProgress(r, dir, size, *tracks); err != nil {
+			if size > 0 && explain(err).class == model.ErrDiskFull {
 				return nil
 			}
 			return err
 		}
-		r.item.Media = fresh
-		if err = q.Store.UpdateItemMedia(r.ctx, r.item.ID, fresh); err != nil {
+		if size == 0 {
+			if err = saveFormats(dir, *tracks); err != nil {
+				return err
+			}
+		} else {
+			if err = tracks.Resume(dir); err != nil {
+				return err
+			}
+			if fresh.LiveStatus == model.LiveNow && fresh.Extractor == "youtube" {
+				skipped, e := runner.PassMissing(r.capture, dir, *tracks, rec)
+				m.Partial = m.Partial || skipped
+				if e != nil {
+					return e
+				}
+			}
+		}
+		if err = q.Store.UpdateItemMedia(r.ctx, r.item.ID, *m); err != nil {
 			return err
 		}
-	}
-	if size == 0 {
-		data, err := json.Marshal(tracks)
-		if err != nil {
-			return err
+		err = q.captureTracks(r, runner, req, fresh, *tracks)
+		captured = true
+		var statErr error
+		size, statErr = tracks.Size(dir)
+		if statErr != nil {
+			return statErr
 		}
-		tmp, err := os.CreateTemp(dir, "formats-")
-		if err != nil {
-			return err
+		r.grew = size > initial
+		if r.ctx.Err() != nil {
+			return r.ctx.Err()
 		}
-		if _, err = tmp.Write(data); err != nil {
-			_ = tmp.Close()
-			return err
-		}
-		if err = tmp.Close(); err != nil {
-			return err
-		}
-		if err = os.Rename(tmp.Name(), filepath.Join(dir, "formats")); err != nil {
-			return err
-		}
-	}
-	if err = q.liveProgress(r, dir, size, *tracks); err != nil {
-		if size > 0 && explain(err).class == model.ErrDiskFull {
+		if fresh.LiveStatus == model.LivePost || r.capture.Err() != nil {
 			return nil
 		}
+		if !rec.Until.IsZero() && time.Now().After(rec.Until) {
+			continue
+		}
+		if err != nil {
+			if size > 0 && explain(err).class == model.ErrDiskFull {
+				return nil
+			}
+			tracks.Interrupted(dir, rec)
+			return r.waitLive(err, size)
+		}
+	}
+}
+
+var errInterrupted = &ytdlp.Error{Class: model.ErrNetwork, Message: "The recording stopped receiving pieces. dlish will try again."}
+
+func (r *run) waitLive(err error, size int64) error {
+	class := explain(err).class
+	if class == model.ErrNeedsLogin || class == model.ErrMembersOnly || class == model.ErrDiskFull {
 		return err
 	}
-	return q.captureTracks(r, runner, req, fresh, *tracks)
+	if size == 0 && class == model.ErrUnsupported {
+		return err
+	}
+	rec := r.item.Media.Recording
+	if size > 0 && !errors.Is(err, errInterrupted) && class != model.ErrRateLimited {
+		if rec.OddSince.IsZero() || r.grew {
+			rec.OddSince = time.Now()
+		}
+		if time.Since(rec.OddSince) >= time.Hour && time.Since(r.item.Media.StartsAt) > time.Hour {
+			r.item.Media.Partial = true
+			return nil
+		}
+	}
+	r.retryLive = true
+	return err
+}
+
+func saveFormats(dir string, tracks ytdlp.Tracks) error {
+	tmp, err := os.CreateTemp(dir, "formats-")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	err = json.NewEncoder(tmp).Encode(tracks)
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), filepath.Join(dir, "formats"))
 }
 
 // Disk checks must run even when the downloader is waiting for fragments.
 func (q *Queue) captureTracks(r *run, runner ytdlp.Runner, req ytdlp.Request, fresh model.Media, tracks ytdlp.Tracks) error {
 	dir := req.Dir
-	until := r.item.Media.StartsAt.Add(liveLimit)
-	if remaining := time.Until(until); remaining > liveLimit {
+	until := r.item.Media.Recording.Until
+	if until.IsZero() {
 		until = time.Now().Add(liveLimit)
 	}
+	last, err := tracks.Sizes(dir)
+	if err != nil {
+		return err
+	}
+	grew := [2]time.Time{time.Now(), time.Now()}
 	ctx, cancel := context.WithDeadline(r.capture, until)
 	defer cancel()
 	done := make(chan error, 1)
@@ -251,27 +460,34 @@ func (q *Queue) captureTracks(r *run, runner ytdlp.Runner, req ytdlp.Request, fr
 		select {
 		case err := <-done:
 			q.crashAt("captured")
-			if ctx.Err() != nil || fresh.LiveStatus == model.LivePost {
-				return nil
-			}
-			if err != nil && explain(err).class == model.ErrDiskFull {
-				if n, _ := tracks.Size(dir); n > 0 {
-					return nil
-				}
-			}
 			return err
-		case <-ticker.C:
-			size, err := tracks.Size(dir)
+		case now := <-ticker.C:
+			sizes, err := tracks.Sizes(dir)
+			size := sizes[0] + sizes[1]
+			if err == nil {
+				err = tracks.Backup(dir)
+			}
 			if err == nil {
 				err = q.liveProgress(r, dir, size, tracks)
 			}
+			// Static DASH fetches one track at a time. Only the pair as
+			// a whole can stall while finishing a post-live recording.
+			if fresh.LiveStatus == model.LivePost && size > last[0]+last[1] {
+				grew = [2]time.Time{now, now}
+			}
+			for i, n := range sizes {
+				if n > last[i] {
+					grew[i] = now
+				}
+				if err == nil && now.Sub(grew[i]) >= q.schedule.stall {
+					err = errInterrupted
+				}
+			}
+			last = sizes
 			if err != nil {
 				cancel()
 				if stopped := <-done; stopped != nil && r.ctx.Err() != nil {
 					return stopped
-				}
-				if size > 0 && explain(err).class == model.ErrDiskFull {
-					return nil
 				}
 				return err
 			}

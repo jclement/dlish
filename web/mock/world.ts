@@ -236,7 +236,15 @@ export class World {
     const active = this.scenario === "paused" ? "queued" : "running";
     this.start("dovetail", active, 62);
     this.start("float", active, 18);
-    if (this.scenario !== "paused") this.start("harbour", "running", 0);
+    if (this.scenario !== "paused") this.start("harbour", "running", 1);
+    else
+      this.put(this.videoNamed("harbour"), "wanted", 5, {
+        state: "waiting",
+        kind: "recording",
+        recorded_bytes: 123000000,
+        error_class: "network",
+        error: "The connection stopped.",
+      });
     for (const key of ["steam", "sneeze", "shoe", "box"]) this.start(key, "queued");
     const isAway = this.scenario === "unmounted";
     if (isAway) this.start("tram", "queued"); // for the library that is away
@@ -529,6 +537,7 @@ export class World {
     const existing = media && [...this.items.values()].find((item) => item.media.video_id === media.video_id);
     return {
       id,
+      recording: this.unfinished("running").some((item) => item.job?.kind === "recording"),
       decision,
       ...(media ? { media, destination: destinationOf(this.library(decision.library_id), media) } : {}),
       ...(listing
@@ -1106,8 +1115,9 @@ export class World {
         return { data: this.remove(id) };
       case "POST /jobs/#/stop": {
         const item =
-          this.unfinished("running").find((it) => it.job?.id === id && it.job.kind === "recording") ??
-          fail(notFound("recording"));
+          this.unfinished("running", "waiting", "queued", "needs_user").find(
+            (it) => it.job?.id === id && it.job.kind === "recording",
+          ) ?? fail(notFound("recording"));
         this.finish(item);
         item.media.live_status = "was_live";
         this.send({ type: "item", item });

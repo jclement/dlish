@@ -27,7 +27,10 @@ var formatID = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
 // Tracks pins the two format IDs across restarts. A different choice would
 // start new files and strand the recording we already have.
-type Tracks struct{ Video, Audio string }
+type Tracks struct {
+	Video, Audio string
+	urls         [2]string // freshly signed links, never saved
+}
 
 func unsupportedLive() error {
 	return &Error{Class: model.ErrUnsupported, Message: "dlish can't record this stream. It can get the video after it ends."}
@@ -54,6 +57,12 @@ func (r Runner) Live(ctx context.Context, req Request, want model.Media, saved T
 	if media.ID != want.ID || media.Extractor != want.Extractor || data.isList() {
 		return want, saved, unsupportedLive()
 	}
+	if data.text("live_status") == string(model.LiveWas) || data.text("live_status") == string(model.LiveNone) {
+		return media, saved, nil
+	}
+	if media.LiveStatus == model.LiveNone || media.LiveStatus == model.LiveWas {
+		return want, saved, unsupportedLive()
+	}
 	if media.LiveStatus == model.LiveUpcoming {
 		return media, saved, nil
 	}
@@ -76,9 +85,11 @@ func (r Runner) Live(ctx context.Context, req Request, want model.Media, saved T
 		}
 		if f.text("acodec") == "none" && f.text("ext") == "mp4" && (saved.Video == id || saved.Video == "" && (req.Profile.MaxHeight == 0 || int(f.number("height")) <= req.Profile.MaxHeight)) {
 			pair.Video = id
+			pair.urls[0] = f.text("url")
 		}
 		if f.text("vcodec") == "none" && (f.text("ext") == "m4a" || f.text("ext") == "mp4") && (saved.Audio == "" || saved.Audio == id) {
 			pair.Audio = id
+			pair.urls[1] = f.text("url")
 		}
 	}
 	if pair.Video == "" || pair.Audio == "" || pair.Audio == pair.Video {
@@ -110,7 +121,8 @@ func (r Runner) Capture(ctx context.Context, req Request, media model.Media, tra
 	// Equality treats numeric IDs as numbers, although format_id is a string.
 	formats := "bv[format_id~='^" + tracks.Video + "$']" + filter + join + "ba[format_id~='^" + tracks.Audio + "$']" + filter
 	r.FFmpeg = "/dev/null/ffmpeg"
-	args := append(r.commonArgs(), "--live-from-start", "--downloader", "native", "--no-check-formats", "--fixup", "never", "--skip-unavailable-fragments",
+	args := append(r.commonArgs(), "--live-from-start", "--downloader", "native", "--no-check-formats", "--fixup", "never", "--abort-on-unavailable-fragments",
+		"--fragment-retries", "3", "--retry-sleep", "fragment:3", "--retries", "3", "--retry-sleep", "http:3",
 		"--playlist-items", "1", "--match-filters", "id ~= '^"+media.ID+"$'", "--format", formats, "--merge-output-format", "mp4", "--output", output, "--", link.String())
 	return r.run(ctx, invocation{args: args, cookies: req.Cookies, dir: req.Dir, stdout: io.Discard, recording: true})
 }
@@ -126,20 +138,26 @@ func (t Tracks) names() []string {
 
 // Size counts each track once, including the moment yt-dlp renames a part.
 func (t Tracks) Size(dir string) (int64, error) {
-	var total int64
-	for _, name := range t.names() {
+	sizes, err := t.Sizes(dir)
+	return sizes[0] + sizes[1], err
+}
+
+// Sizes lets the monitor notice one stalled track even when its peer grows.
+func (t Tracks) Sizes(dir string) ([2]int64, error) {
+	var total [2]int64
+	for i, name := range t.names() {
 		for _, suffix := range []string{"", ".part"} {
 			file, err := os.Lstat(filepath.Join(dir, name+suffix))
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
 			if err != nil {
-				return 0, err
+				return total, err
 			}
 			if !file.Mode().IsRegular() {
-				return 0, errors.New("unexpected file in the recording folder")
+				return total, errors.New("unexpected file in the recording folder")
 			}
-			total += file.Size()
+			total[i] = file.Size()
 			break
 		}
 	}
@@ -201,27 +219,6 @@ func (t Tracks) Recorded(dir string, age time.Duration) time.Duration {
 		recorded = min(recorded, time.Duration(float64(age)*float64(index)/float64(count)))
 	}
 	return recorded
-}
-
-// Resumable guards against FragmentFD resetting its count to zero and
-// appending the beginning again after a torn or missing checkpoint.
-func (t Tracks) Resumable(dir string) bool {
-	for _, name := range t.names() {
-		// A completed track has already lost its checkpoint. Never start
-		// a fresh download on top of it after a crash during finalization.
-		if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
-			return false
-		}
-		part, err := os.Stat(filepath.Join(dir, name+".part"))
-		if errors.Is(err, os.ErrNotExist) || err == nil && part.Size() == 0 {
-			continue
-		}
-		index, _ := checkpoint(filepath.Join(dir, name+".ytdl"))
-		if err != nil || index <= 0 {
-			return false
-		}
-	}
-	return true
 }
 
 // Join reads only the two local descriptors. A cut through the last

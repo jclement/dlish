@@ -117,16 +117,22 @@ This changes often: rely on yt-dlp's defaults and never hard-code a `player_clie
 ### Live
 
 - **Scheduled**: store the start time and wait in our scheduler, not with `--wait-for-video`,
-  which ties up a process and dies with the container.
+  which ties up a process and dies with the container. Give up three days after the announced start.
 - **From the start** uses yt-dlp’s experimental `--live-from-start` only for a pair of native
   generated DASH tracks. A stream needs a known start less than 12 hours ago. Other formats
   wait for someone to add the replay. Subscriptions still fetch replays.
 - **Restart** keeps the format IDs, fragmented MP4 parts and yt-dlp checkpoints together in
-  staging. Try the rest on matching post-live DASH, otherwise join what survived. A torn
-  checkpoint or a site dropping earlier fragments can leave gaps. Warn about timestamp gaps.
+  staging. Check the site after a clean exit too. Resume from saved positions while live.
+  Retry after 5 seconds, 15 seconds, a minute, then every two minutes. Progress resets the
+  wait. A 429 pauses the actual site as requested or for ten minutes. Restart a track pair
+  after five minutes without progress on either track. After repeated failures over five
+  minutes, skip one missing YouTube fragment only if the next one answers. Mark gaps.
+  Wait an hour on inconclusive answers with parts. Try matching post-live DASH at the end,
+  then join what survived. Waiting parts can be kept or discarded after confirmation.
 - **Stop and keep** leaves a marker before stopping capture. Retry a failed join locally.
   Stop at 12 hours or when less than 5 GB or the space for joining remains. One recording
-  has its own slot alongside downloads. Compose allows 60 seconds for shutdown.
+  has its own slot alongside downloads. A stream still live after waiting past the
+  limit gets up to 12 hours of its own and a warning that the beginning may be missing. Compose allows 60 seconds for shutdown.
 - **Afterwards** the recording keeps the video ID. A later upload never replaces it by itself.
 
 ## 4. Keeping yt-dlp fresh

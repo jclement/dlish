@@ -14,7 +14,7 @@ func TestLiveJoin(t *testing.T) {
 		t.Skip("ffmpeg required")
 	}
 	dir := t.TempDir()
-	tracks := Tracks{"134", "140"}
+	tracks := Tracks{Video: "134", Audio: "140"}
 	run := func(bin string, args ...string) []byte {
 		t.Helper()
 		cmd := exec.Command(bin, args...)
@@ -78,7 +78,7 @@ func TestLiveJoin(t *testing.T) {
 
 func TestTracksRecorded(t *testing.T) {
 	dir := t.TempDir()
-	tracks := Tracks{"134", "140"}
+	tracks := Tracks{Video: "134", Audio: "140"}
 	write := func(i int, content string) {
 		t.Helper()
 		if err := os.WriteFile(filepath.Join(dir, tracks.names()[i]+".ytdl"), []byte(content), 0600); err != nil {
@@ -95,5 +95,39 @@ func TestTracksRecorded(t *testing.T) {
 	write(1, `{"downloader":{"current_fragment":{"index":5},"fragment_count":20}}`)
 	if got := tracks.Recorded(dir, time.Hour); got != 15*time.Minute {
 		t.Errorf("audio behind, got %v", got)
+	}
+}
+
+func TestTracksRestore(t *testing.T) {
+	dir := t.TempDir()
+	tracks := Tracks{Video: "134", Audio: "140"}
+	for _, name := range tracks.names() {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path+".part", []byte("track"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := savePosition(path+".ytdl", 7, 20); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tracks.Backup(dir); err != nil {
+		t.Fatal(err)
+	}
+	video := filepath.Join(dir, tracks.names()[0])
+	audio := filepath.Join(dir, tracks.names()[1])
+	if err := os.WriteFile(video+".ytdl", []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := savePosition(audio+".ytdl", 9, 24); err != nil {
+		t.Fatal(err)
+	}
+	if err := tracks.Resume(dir); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := checkpoint(video + ".ytdl"); n != 7 {
+		t.Fatal(n)
+	}
+	if n, _ := checkpoint(audio + ".ytdl"); n != 9 {
+		t.Fatal(n)
 	}
 }

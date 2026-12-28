@@ -287,6 +287,7 @@ test("a live link offers recording, and a running recording can be kept", async 
   await page.getByRole("button", { name: "Look it up" }).click();
   await expect(page.getByText("Live now")).toBeVisible();
   await expect(page.getByRole("button", { name: "Record it" })).toBeVisible();
+  await expect(page.getByText(/Another recording is running/)).toBeVisible();
   await page.goto("/?mock=normal");
   await page.getByRole("link", { name: "Harbour, east wall, all day" }).first().click();
   const sheet = page.getByRole("dialog");
@@ -294,4 +295,13 @@ test("a live link offers recording, and a running recording can be kept", async 
   await expect(sheet.getByText(/0:05:\d\d of 0:15:00, catching up/)).toBeVisible();
   await sheet.getByRole("button", { name: "Stop and keep" }).click();
   await expect(sheet.getByRole("button", { name: "Stop and keep" })).toHaveCount(0);
+});
+
+test("a waiting recording can be kept instead of discarded", async ({ page }) => {
+  await page.goto("/?mock=paused");
+  await page.getByRole("button", { name: "Discard…" }).first().click();
+  await expect(page.getByText(/Discard .* of recorded picture and sound/).first()).toBeVisible();
+  await page.getByRole("button", { name: "Go back", exact: true }).first().click();
+  await page.getByRole("button", { name: "Keep what is recorded" }).first().click();
+  await expect(page.getByRole("button", { name: "Keep what is recorded" })).toHaveCount(0);
 });

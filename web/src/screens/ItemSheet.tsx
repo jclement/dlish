@@ -73,7 +73,8 @@ function Facts({ item }: { item: Item }) {
       />
       <div>
         <h2 className="text-[26px] leading-[1.1]">{media.title}</h2>
-        {media.partial && <p className="problem">Part of the stream is missing.</p>}
+        {media.late && <p className="problem">Recording started late. The beginning may be missing.</p>}
+        {media.partial && !media.late && <p className="problem">Part of the stream is missing.</p>}
         <p className="mt-2 flex flex-wrap gap-x-3.5 text-mute">
           {media.channel && <b className="text-ink">{media.channel}</b>}
           {media.published_at && <span>{published(media.published_at)}</span>}
@@ -152,6 +153,7 @@ function JobState({ item, isPaused }: { item: Item; isPaused: boolean }) {
         <p>
           <span className="problem problem-mark">{label}</span> {text}
         </p>
+        {job.held && <p>{job.held}</p>}
         <JobActions item={item} />
         <Detail text={job.detail} />
       </div>
@@ -165,25 +167,28 @@ function JobState({ item, isPaused }: { item: Item; isPaused: boolean }) {
         <b>{isGettingSubtitles(item) ? "In the queue for subtitles" : "In the queue"}</b>
       )}
       {job?.held && <p>{job.held} It goes on by itself once that is settled.</p>}
-      <div>
-        <button
-          type="button"
-          className="btn"
-          disabled={
-            cancel.isPending ||
-            (recording && (job.progress?.stage !== "recording" || !job.progress.downloaded_bytes))
-          }
-          onClick={() => cancel.mutate(recording ? "stop" : "cancel")}
-        >
-          {recording
-            ? "Stop and keep"
-            : job?.state === "running"
-              ? isGettingSubtitles(item)
-                ? "Stop"
-                : "Stop the download"
-              : "Take it out of the queue"}
-        </button>
-      </div>
+      {job?.recorded_bytes ? (
+        <JobActions item={item} />
+      ) : (
+        <div>
+          <button
+            type="button"
+            className="btn"
+            disabled={cancel.isPending || (recording && !!job.progress && job.progress.stage !== "recording")}
+            onClick={() => cancel.mutate(recording && job.progress?.downloaded_bytes ? "stop" : "cancel")}
+          >
+            {recording
+              ? job.progress?.downloaded_bytes
+                ? "Stop and keep"
+                : "Cancel"
+              : job?.state === "running"
+                ? isGettingSubtitles(item)
+                  ? "Stop"
+                  : "Stop the download"
+                : "Take it out of the queue"}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

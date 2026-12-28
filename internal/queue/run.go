@@ -25,12 +25,14 @@ const progressEvery = time.Second
 
 // run is one job at work.
 type run struct {
-	capture     context.Context
-	stopCapture context.CancelFunc
-	job         store.Job
-	ctx         context.Context // ends early on pause, shutdown, cancel or a lost lease; the cause says which
-	cancel      context.CancelCauseFunc
-	meter       meter
+	retryLive, grew bool
+	stopped         chan struct{}
+	capture         context.Context
+	stopCapture     context.CancelFunc
+	job             store.Job
+	ctx             context.Context // ends early on pause, shutdown, cancel or a lost lease; the cause says which
+	cancel          context.CancelCauseFunc
+	meter           meter
 
 	item    store.Item
 	version string // yt-dlp used; empty if none ran
@@ -49,6 +51,9 @@ func (q *Queue) work(r *run) {
 	q.Changes.Item(r.job.ItemID)
 
 	err := q.process(r)
+	if r.stopped != nil {
+		close(r.stopped)
+	}
 	stopRenewing()
 	<-renewed
 	// Someone who cancels meanwhile finds the job either running or settled, never between the two.
@@ -88,7 +93,7 @@ func (q *Queue) process(r *run) (err error) {
 	if r.item, err = q.Store.GetItem(r.ctx, r.job.ItemID); err != nil {
 		return err
 	}
-	if r.job.Attempt >= maxAttempts {
+	if r.capture == nil && r.job.Attempt >= maxAttempts {
 		return errGaveUp
 	}
 	library, err := q.library(r.ctx, r.item)
@@ -375,6 +380,11 @@ func (q *Queue) record(ctx context.Context, r *run, err error) {
 		slog.Warn("a download was taken over by another worker", "job", r.job.ID)
 		return
 	case errors.Is(cause, errPaused), errors.Is(cause, errStopping):
+		if r.capture != nil {
+			if job, e := q.Store.GetJob(ctx, r.job.ID); e == nil && job.State == model.JobCancelled {
+				return
+			}
+		}
 		// A refusal that came before the stop still sets the next turn, even after a restart.
 		if failure := explain(err); failure.class == model.ErrRateLimited {
 			q.fail(ctx, r, failure)
@@ -423,6 +433,9 @@ func (q *Queue) fail(ctx context.Context, r *run, failure failed) {
 		}
 	}
 	verdict := q.schedule.decide(failure, r.job, r.item, time.Now())
+	if r.retryLive {
+		verdict = q.schedule.liveWait(failure, r.job.Attempt, r.grew)
+	}
 	if failure.class == model.ErrExtractor && r.capture == nil && r.job.Kind == store.JobDownload {
 		_, release, hasPrevious := q.Versions.UsePrevious()
 		if hasPrevious {
@@ -442,7 +455,11 @@ func (q *Queue) fail(ctx context.Context, r *run, failure failed) {
 		}
 	}
 	if !verdict.pauseSite.IsZero() {
-		if err := q.Store.PauseSite(ctx, r.job.Site, verdict.pauseSite); err != nil {
+		site := r.job.Site
+		if r.capture != nil {
+			site = siteKey(r.item.Media.Site)
+		}
+		if err := q.Store.PauseSite(ctx, site, verdict.pauseSite); err != nil {
 			slog.Error("pausing a site", "error", err)
 		}
 	}

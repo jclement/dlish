@@ -194,6 +194,7 @@ export interface PickCount {
  * Lookup is the answer. Exactly one of Media and Listing is set.
  */
 export interface Lookup {
+  recording?: boolean;
   /**
    * ID identifies this answer for a few minutes, so adding it needs no second probe.
    */
@@ -219,6 +220,7 @@ export interface Lookup {
  */
 export interface Media {
   starts_at?: string;
+  late?: boolean;
   partial?: boolean;
   extractor: string;
   video_id: string;
@@ -615,6 +617,7 @@ export interface File {
  * Job is a download in progress, waiting or stuck.
  */
 export interface Job {
+  recorded_bytes?: number /* int64 */;
   id: number /* int64 */;
   item_id: number /* int64 */;
   kind: string; // download, recording, or subtitles for a video that is on disk already

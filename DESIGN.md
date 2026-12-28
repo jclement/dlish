@@ -42,8 +42,10 @@ someone changing the code. Keep it true: a change that moves a boundary edits th
    Those fail with a message that says so.
    Explicit recordings use separate arguments in `internal/ytdlp/live.go`. Each selected track
    must use generated DASH, or native static DASH for the same formats just after the end.
-   Capture runs without ffmpeg. On resume only loose fragments are cleared, preserving
-   the tracks and their checkpoints. dlish joins local MP4 tracks with the fd protocol and
+   Capture runs without ffmpeg and aborts on unavailable fragments. For a repeated failure
+   on YouTube, dlish checks the missing piece and its successor through the same egress
+   proxy. Signed URLs stay in memory. On resume dlish restores lost positions from copies
+   beside the tracks and clears loose fragments. dlish joins local MP4 tracks with the fd protocol and
    mov demuxer. It drops repeated decode timestamps, ends at the shorter track and checks
    for internal gaps. A separate metadata request can convert a local thumbnail to JPEG.
    Only scrubbed JSON and the picture leave its temporary directory.

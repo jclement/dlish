@@ -222,7 +222,7 @@ func (s *Server) recall(id string) (*lookup, error) {
 
 // describe answers what a link is and where it would go now, by today's rules and names.
 func (s *Server) describe(ctx context.Context, found *lookup, libraryID int64) (Lookup, error) {
-	answer := Lookup{ID: found.id}
+	answer := Lookup{ID: found.id, Recording: s.Queue.Recording()}
 	decision, library, err := s.decide(ctx, found.probe, libraryID)
 	if err != nil {
 		return answer, err

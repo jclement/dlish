@@ -156,6 +156,7 @@ type PickCount struct {
 
 // Lookup is the answer. Exactly one of Media and Listing is set.
 type Lookup struct {
+	Recording bool `json:"recording,omitempty"`
 	// ID identifies this answer for a few minutes, so adding it needs no second probe.
 	ID       string   `json:"id"`
 	Media    *Media   `json:"media,omitempty"`
@@ -172,6 +173,7 @@ type Lookup struct {
 // Media is one video or track.
 type Media struct {
 	StartsAt        *time.Time       `json:"starts_at,omitempty"`
+	Late            bool             `json:"late,omitempty"`
 	Partial         bool             `json:"partial,omitempty"`
 	Extractor       string           `json:"extractor"`
 	VideoID         string           `json:"video_id"`
@@ -487,16 +489,17 @@ type File struct {
 
 // Job is a download in progress, waiting or stuck.
 type Job struct {
-	ID       int64            `json:"id"`
-	ItemID   int64            `json:"item_id"`
-	Kind     string           `json:"kind"` // download, recording, or subtitles for a video that is on disk already
-	State    model.JobState   `json:"state"`
-	Attempt  int              `json:"attempt"`
-	RunAfter *time.Time       `json:"run_after,omitempty"`
-	Class    model.ErrorClass `json:"error_class,omitempty"`
-	Error    string           `json:"error,omitempty"`  // a sentence for a person
-	Detail   string           `json:"detail,omitempty"` // yt-dlp's own text
-	Progress *Progress        `json:"progress,omitempty"`
+	RecordedBytes int64            `json:"recorded_bytes,omitempty"`
+	ID            int64            `json:"id"`
+	ItemID        int64            `json:"item_id"`
+	Kind          string           `json:"kind"` // download, recording, or subtitles for a video that is on disk already
+	State         model.JobState   `json:"state"`
+	Attempt       int              `json:"attempt"`
+	RunAfter      *time.Time       `json:"run_after,omitempty"`
+	Class         model.ErrorClass `json:"error_class,omitempty"`
+	Error         string           `json:"error,omitempty"`  // a sentence for a person
+	Detail        string           `json:"detail,omitempty"` // yt-dlp's own text
+	Progress      *Progress        `json:"progress,omitempty"`
 	// Site is what the limit of one download at a time applies to, such as youtube.com for its music too.
 	Site string `json:"site"`
 	// Held is a sentence saying why it does not start although its time has come: its library's disk is

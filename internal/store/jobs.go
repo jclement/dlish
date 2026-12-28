@@ -307,7 +307,7 @@ func (s *Store) ClaimJob(ctx context.Context, lease time.Duration, ytdlpVersion 
 		err := tx.QueryRowContext(ctx, `SELECT id FROM job
 			WHERE state IN ('queued', 'waiting') AND run_after <= ? AND (site = ?) = ?
 				AND site NOT IN (SELECT site FROM job WHERE state = 'running')
-				AND site NOT IN (SELECT site FROM site_pause WHERE until > ?)
+				AND `+pauseKey+` NOT IN (SELECT site FROM site_pause WHERE until > ?)
 				AND NOT (kind = 'subtitles' AND site IN (SELECT site FROM subtitles_pause WHERE until > ?))
 				AND site NOT IN (`+placeholders(len(skip.Sites))+`)
 				AND NOT (kind = 'subtitles' AND priority <= ? AND site IN (`+placeholders(len(skip.Searches))+`))
@@ -408,7 +408,8 @@ type Failure struct {
 	RunAfter time.Time
 	// KeepAttempts leaves the attempt count alone, for waits that are nobody's failure: a disk that is
 	// away, or a stream that has not started.
-	KeepAttempts bool
+	KeepAttempts  bool
+	ResetAttempts bool
 	// IsRefusal counts it among Job.Refusals, and IsOwn among Job.OwnRefusals.
 	IsRefusal, IsOwn bool
 }
@@ -438,6 +439,9 @@ func (s *Store) FailJob(ctx context.Context, job Job, failure Failure) error {
 	counted := 1
 	if failure.KeepAttempts {
 		counted = 0
+	}
+	if failure.ResetAttempts {
+		counted = -job.Attempt
 	}
 	refusedAt := job.refusedAt
 	if failure.IsRefusal {
@@ -555,6 +559,13 @@ func (s *Store) MoveUp(ctx context.Context, itemID int64) error {
 	return nil
 }
 
+// The single recording slot is independent of a site's request limit.
+// Local joins need no access to the site.
+const pauseKey = `CASE WHEN job.site = '` + RecordingSite + `' THEN
+ (SELECT CASE WHEN json_extract(media_json,'$.Recording.Finish') THEN ''
+ ELSE coalesce(json_extract(media_json,'$.Recording.Site'),json_extract(media_json,'$.Site')) END
+ FROM item WHERE id = job.item_id) ELSE job.site END`
+
 // RetryJob runs a waiting or stopped job as soon as possible, with its attempts and last error
 // forgotten. Someone asked for it, so it also ends a pause of the job's site, and for a search for
 // subtitles what holds those back.
@@ -565,7 +576,7 @@ func (s *Store) RetryJob(ctx context.Context, id int64) error {
 			WHERE id = ? AND state IN ('queued', 'waiting', 'needs_user')`, now, now, id); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, "DELETE FROM site_pause WHERE site = (SELECT site FROM job WHERE id = ?)", id); err != nil {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM site_pause WHERE site = (SELECT "+pauseKey+" FROM job WHERE id = ?)", id); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `DELETE FROM subtitles_pause

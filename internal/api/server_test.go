@@ -389,3 +389,32 @@ func TestBodyLimit(t *testing.T) {
 	b.want(http.StatusRequestEntityTooLarge, "POST", "/session", Credentials{Username: strings.Repeat("x", maxBody)}, nil)
 	b.want(http.StatusBadRequest, "POST", "/session", []int{1}, nil)
 }
+
+func TestRecordingDiscard(t *testing.T) {
+	w := newWorld(t)
+	b := w.signedIn()
+	link := w.fake.Video("example.test", "live", map[string]any{"live_status": "is_upcoming", "release_timestamp": time.Now().Add(time.Hour).Unix()})
+	var found Lookup
+	b.want(http.StatusOK, "POST", "/lookup", LookupRequest{URL: link}, &found)
+	var added Item
+	b.want(http.StatusOK, "POST", "/items", AddRequest{LookupID: found.ID, Record: true}, &added)
+	item, err := w.store.GetItem(t.Context(), added.ID)
+	w.must(err)
+	lib, err := w.store.GetLibrary(t.Context(), item.Route.LibraryID)
+	w.must(err)
+	dir, err := filing.PrepareStaging(lib, added.Job.ID, item.Media)
+	w.must(err)
+	parts := filepath.Join(dir, "tracks")
+	w.must(os.Mkdir(parts, 0700))
+	w.must(os.WriteFile(filepath.Join(parts, "formats"), []byte(`{"Video":"134","Audio":"140"}`), 0600))
+	w.must(os.WriteFile(filepath.Join(parts, "media.f134.mp4.part"), []byte("film"), 0600))
+	var home Home
+	b.want(http.StatusOK, "GET", "/home", nil, &home)
+	if len(home.Waiting) != 1 || home.Waiting[0].Job.RecordedBytes != 4 {
+		t.Fatal(home.Waiting)
+	}
+	path := "/jobs/" + strconv.FormatInt(added.Job.ID, 10) + "/cancel"
+	b.want(http.StatusBadRequest, "POST", path, nil, nil)
+	b.want(http.StatusBadRequest, "POST", path+"?discard_bytes=3", nil, nil)
+	b.want(http.StatusOK, "POST", path+"?discard_bytes=4", nil, nil)
+}

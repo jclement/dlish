@@ -1,26 +1,44 @@
 // What a person can do about a download: the actions behind every failure's buttons.
 import { type QueryClient, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
+import { useState } from "react";
 import { request } from "../api/client";
 import { applyEvent } from "../api/events";
 import type { DeletedItem, Item, Status } from "../api/gen/api";
 import { keys } from "../api/queries";
 import { ACTION_TEXT, type Action, explain } from "../lib/failures";
+import { bytes, timeOfDay } from "../lib/format";
 import { toast, toastError } from "./messages";
 import { isGettingSubtitles } from "./video";
 
 /** Explains an item's failed or waiting job. */
-export const explainItem = ({ job, media }: Item) =>
-  explain({
+export const explainItem = ({ job, media }: Item) => {
+  if (
+    job?.kind === "recording" &&
+    job.state === "waiting" &&
+    job.run_after &&
+    job.error_class !== "not_live_yet" &&
+    job.error_class !== "disk_full"
+  ) {
+    return {
+      label: "Recording interrupted.",
+      text: `${job.recorded_bytes ? "The recorded parts are safe. " : ""}${job.error_class === "rate_limited" ? "The site asked dlish to slow down. " : ""}Trying again at ${timeOfDay(job.run_after)}.`,
+      actions: (job.error_class === "rate_limited" ? [] : ["retry"]) as Action[],
+    };
+  }
+  return explain({
     errorClass: job?.error_class,
     error: job?.error,
     site: media.site,
     runAfter: job?.run_after,
     attempt: job?.attempt,
   });
+};
 
-async function changeJob(client: QueryClient, item: Item, change: "retry" | "cancel" | "stop") {
-  const changed = await request<Item>("POST", `/jobs/${item.job?.id}/${change}`);
+async function changeJob(client: QueryClient, item: Item, change: "retry" | "cancel" | "stop" | "discard") {
+  const amount = item.job?.recorded_bytes;
+  const action = change === "discard" ? `cancel?discard_bytes=${amount}` : change;
+  const changed = await request<Item>("POST", `/jobs/${item.job?.id}/${action}`);
   applyEvent(client, { type: "item", item: changed });
 }
 
@@ -28,7 +46,7 @@ async function changeJob(client: QueryClient, item: Item, change: "retry" | "can
 export function useJobChange(item: Item) {
   const client = useQueryClient();
   return useMutation({
-    mutationFn: (change: "retry" | "cancel" | "stop") => changeJob(client, item, change),
+    mutationFn: (change: "retry" | "cancel" | "stop" | "discard") => changeJob(client, item, change),
     onSuccess: (_, change) => {
       if (change === "stop") return toast("Saving the recording.");
       if (change === "retry") return toast("It will try again now.");
@@ -140,7 +158,11 @@ export function useUpdateAndRetry(items: Item[]) {
 
 /** The buttons for one failed or waiting download. */
 export function JobActions({ item }: { item: Item }) {
-  const { actions } = explainItem(item);
+  const amount = item.job?.recorded_bytes;
+  const [confirm, setConfirm] = useState(0);
+  const actions = explainItem(item).actions.filter(
+    (action) => !amount || (action !== "skip" && action !== "dismiss"),
+  );
   const change = useJobChange(item);
   const update = useUpdateAndRetry([item]);
   const isBusy = change.isPending || update.isPending;
@@ -174,10 +196,55 @@ export function JobActions({ item }: { item: Item }) {
       </button>
     );
   };
-  if (!actions.length) return null;
+  const canCancel =
+    item.job?.kind === "recording" && !amount && !actions.includes("skip") && !actions.includes("dismiss");
+  if (!actions.length && !amount && !canCancel) return null;
   return (
     <div className="flex flex-wrap gap-2">
-      {actions.map((action, index) => button(action, index ? "btn btn-text" : "btn"))}
+      {item.job?.error_class &&
+        actions.map((action, index) => button(action, index ? "btn btn-text" : "btn"))}
+      {canCancel && (
+        <button
+          type="button"
+          className="btn btn-text"
+          disabled={isBusy}
+          onClick={() => change.mutate("cancel")}
+        >
+          Cancel
+        </button>
+      )}
+      {amount ? (
+        <>
+          <button type="button" className="btn" disabled={isBusy} onClick={() => change.mutate("stop")}>
+            Keep what is recorded
+          </button>
+          {confirm === amount ? (
+            <div>
+              <p>Discard {bytes(amount)} of recorded picture and sound? You can’t undo this.</p>
+              <button type="button" className="btn btn-text" disabled={isBusy} onClick={() => setConfirm(0)}>
+                Go back
+              </button>
+              <button
+                type="button"
+                className="btn btn-text"
+                disabled={isBusy}
+                onClick={() => change.mutate("discard")}
+              >
+                Discard the recording
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-text"
+              disabled={isBusy}
+              onClick={() => setConfirm(amount)}
+            >
+              Discard…
+            </button>
+          )}
+        </>
+      ) : null}
     </div>
   );
 }

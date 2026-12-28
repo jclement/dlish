@@ -88,6 +88,7 @@ func (w *world) makeTracks(gap bool) {
 }
 
 const writeParts = `
+case "$*" in *--abort-on-unavailable-fragments*'--fragment-retries 3'*'--retry-sleep fragment:3'*) ;; *) fail "outages must stop capture";; esac
 case "$*" in *--live-from-start*--downloader*native*http_dash_segments_generator*http_dash_segments_generator*) ;; *) fail 'unguarded download';; esac
 case "$*" in *"--ffmpeg-location /dev/null/ffmpeg"*"bv[format_id~='^134$']"*"ba[format_id~='^140$']"*) ;; *) fail 'wrong format selector';; esac
 for id in 134 140; do
@@ -227,6 +228,7 @@ func TestRecordEndAndRetryJoin(t *testing.T) {
 	w.fake.OnDownload("end", writeParts+`
 mv media.f134.mp4.part media.f134.mp4
 mv media.f140.mp4.part media.f140.mp4
+sed 's/is_live/was_live/' "$D/end.json" > "$D/new" && mv "$D/new" "$D/end.json"
 exit 0
 `)
 	w.queue.Runner.FFmpeg = filepath.Join(w.dir, "missing")

@@ -73,7 +73,8 @@ type Media struct {
 	IsShort     bool  // one of YouTube's Shorts
 	// IsMembersOnly is set for a video only paying members may watch, whether or not dlish may.
 	IsMembersOnly bool
-	Partial       bool // a gap was found in the recording
+	Partial       bool       // a gap was found in the recording
+	Recording     *Recording `json:",omitempty"`
 	// AudioExt is the file type an audio-only download would have, such as "opus". Empty when unknown.
 	AudioExt string
 }
@@ -260,4 +261,19 @@ func VideoID(extractor, id, page string) string {
 	}
 	sum := sha256.Sum256([]byte(page))
 	return id + "-" + hex.EncodeToString(sum[:4])
+}
+
+// Recording survives a restart with the rest of the item's metadata.
+type Recording struct {
+	Site            string
+	Until, OddSince time.Time
+	Late, Finish    bool
+	Stalled         [2]Fragment
+}
+
+// Fragment counts consecutive interruptions at the same track position.
+type Fragment struct {
+	Index int64
+	Since time.Time
+	Tries int
 }

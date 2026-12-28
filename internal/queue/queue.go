@@ -244,6 +244,7 @@ func (q *Queue) begin(job store.Job) {
 	r := &run{job: job, ctx: ctx, cancel: cancel}
 	if job.Site == store.RecordingSite {
 		r.capture, r.stopCapture = context.WithCancel(ctx)
+		r.stopped = make(chan struct{})
 	}
 	q.mu.Lock()
 	q.runs[job.ID] = r
@@ -385,6 +386,13 @@ func (q *Queue) RetrySignIn(ctx context.Context, site string, hasCookies bool) e
 	}
 	for _, job := range stuck {
 		signIn := job.ErrorClass == model.ErrNeedsLogin || hasCookies && job.ErrorClass == model.ErrMembersOnly
+		if signIn && job.Site == store.RecordingSite {
+			item, err := q.Store.GetItem(ctx, job.ItemID)
+			if err != nil {
+				return err
+			}
+			job.Site = siteKey(item.Media.Site)
+		}
 		if signIn && job.Site == site {
 			if err := q.Retry(ctx, job.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
 				return err
@@ -406,14 +414,60 @@ func (q *Queue) RetrySignIn(ctx context.Context, site string, hasCookies bool) e
 // takes back what this job placed in the library, and nothing else. Once the video itself is in
 // the library it returns filing.ErrFiled, and while filing runs store.ErrFiling.
 func (q *Queue) Cancel(ctx context.Context, jobID int64) error {
+	return q.Discard(ctx, jobID, 0)
+}
+
+// Discard requires confirmation of the current amount before losing parts.
+func (q *Queue) Discard(ctx context.Context, jobID, confirmed int64) error {
 	q.control.Lock()
 	defer q.control.Unlock()
 	job, err := q.Store.GetJob(ctx, jobID)
 	if err != nil {
 		return err
 	}
-	if job.Site == store.RecordingSite && job.State == model.JobRunning {
-		return store.ErrFiling
+	if job.Site == store.RecordingSite {
+		item, err := q.Store.GetItem(ctx, job.ItemID)
+		if err != nil {
+			return err
+		}
+		lib, err := q.library(ctx, item)
+		if err != nil {
+			return err
+		}
+		if err = filing.CheckLibrary(lib.Path); err != nil {
+			return err
+		}
+		check := func() error {
+			n, err := RecordedBytes(lib, jobID, item.Media)
+			if err != nil {
+				return err
+			}
+			if n != confirmed || n > 0 && job.State == model.JobRunning {
+				return &Refusal{Text: "The recording has changed. Check how much is recorded before discarding it."}
+			}
+			return nil
+		}
+		if err = check(); err != nil {
+			return err
+		}
+		if job.State == model.JobRunning {
+			q.mu.Lock()
+			active := q.runs[jobID]
+			q.mu.Unlock()
+			if active == nil {
+				return store.ErrFiling
+			}
+			active.cancel(errPaused)
+			// Check again after the last write, while fill and record are excluded.
+			select {
+			case <-active.stopped:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			if err = check(); err != nil {
+				return err
+			}
+		}
 	}
 	if job.State == model.JobNeedsUser || job.Kind == store.JobSubtitles && job.State != model.JobRunning {
 		if err := q.undoFiling(ctx, job); err != nil {
@@ -429,7 +483,7 @@ func (q *Queue) Cancel(ctx context.Context, jobID int64) error {
 		r.cancel(errCancelled) // the run discards its staging folder once yt-dlp has stopped
 	}
 	q.mu.Unlock()
-	if r == nil {
+	if r == nil || job.Site == store.RecordingSite {
 		q.discard(ctx, job)
 	}
 	q.changed(ctx, jobID)

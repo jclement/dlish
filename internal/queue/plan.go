@@ -132,6 +132,9 @@ func (q *Queue) add(ctx context.Context, media model.Media, route store.Route, p
 	if err != nil {
 		return store.Item{}, err
 	}
+	if record {
+		media.Recording = &model.Recording{Site: siteKey(media.Site)}
+	}
 	item, created, err := q.Store.AddItem(ctx, media, route)
 	if err != nil {
 		return item, err
