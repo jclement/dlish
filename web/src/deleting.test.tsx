@@ -2,6 +2,8 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import type { UserEvent } from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
+import { request } from "./api/client";
+import type { Item } from "./api/gen/api";
 import { openApp } from "./test-app";
 
 beforeEach(() => localStorage.clear());
@@ -309,4 +311,72 @@ it("keeps a video that is about to be deleted if someone adds it again", async (
   expect(((await left.json()) as typeof items & { data: { id: number }[] }).data.map(({ id }) => id)).toEqual(
     [last?.id],
   );
+});
+
+const earlierTitle = "The boat that would not float";
+const earlierNote = "The download was cancelled. An earlier copy may still be on disk.";
+
+it("names the earlier copy in Everything and deletes its files from the sheet", async () => {
+  const { user, requests } = openApp("/videos", "earlier-copy");
+  expect(await screen.findByText(earlierNote)).toBeDefined();
+  expect(screen.getByRole("link", { name: "Download again" })).toBeDefined();
+  await user.click(screen.getByRole("link", { name: earlierTitle }));
+  const sheet = within(await screen.findByRole("dialog"));
+  expect(await sheet.findByText(earlierNote)).toBeDefined();
+  expect(sheet.queryByRole("link", { name: "Watch" })).toBeNull();
+  expect(sheet.queryByRole("button", { name: "Get subtitles" })).toBeNull();
+  await user.click(sheet.getByRole("button", { name: "Delete the video" }));
+  expect(await sheet.findByText(/^Delete this video and 4 files, 300 MB/)).toBeDefined();
+  await user.click(sheet.getByRole("button", { name: "Delete" }));
+  expect(await sheet.findByText(/^This was deleted/)).toBeDefined();
+  expect(requests).toContain("DELETE /api/v1/items/110");
+});
+
+it("includes an earlier copy in the selection and the deletion question", async () => {
+  const { user, requests } = openApp("/videos?state=wanted", "earlier-copy");
+  await press(user, "Select");
+  await user.click(await screen.findByRole("checkbox", { name: earlierTitle }));
+  await press(user, "Delete");
+  await button("Delete 1 video");
+  expect(titlesIn("Videos that go")).toEqual([earlierTitle]);
+  await yes(user, /^Delete 1 video$/);
+  expect(requests).toContain("POST /api/v1/deletions");
+});
+
+it("explains the earlier copy on the subscription and lets the person ask again", async () => {
+  const { user, requests } = openApp("/subscriptions?show=111", "earlier-copy");
+  expect(await screen.findByText(earlierNote)).toBeDefined();
+  await user.click(screen.getByRole("link", { name: earlierTitle }));
+  const sheet = within(await screen.findByRole("dialog"));
+  await user.click(await sheet.findByRole("link", { name: "Download again" }));
+  expect(await screen.findByRole("heading", { name: earlierTitle })).toBeDefined();
+  await press(user, "Download again");
+  await waitFor(() => expect(requests).toContain("POST /api/v1/items"));
+  expect(await screen.findByText("Added. It starts as soon as there is room.")).toBeDefined();
+});
+
+it("does not offer to take an earlier copy off Watch if its files have disappeared", async () => {
+  const { user, world } = openApp("/videos?item=110", "earlier-copy");
+  const sheet = within(await screen.findByRole("dialog"));
+  await sheet.findByText(earlierNote);
+  for (const file of (await request<Item>("GET", "/items/110")).files) world.moved.add(file.path);
+  await user.click(sheet.getByRole("button", { name: "Delete the video" }));
+  expect(await sheet.findByText(/None of this video’s files are where/)).toBeDefined();
+  expect(sheet.queryByRole("button", { name: "Take it off the list" })).toBeNull();
+  expect(sheet.queryByRole("button", { name: "Delete" })).toBeNull();
+});
+
+it("counts only the sidecars when the earlier copy has lost its video", async () => {
+  const { user, world } = openApp("/videos?item=110", "earlier-copy");
+  const sheet = within(await screen.findByRole("dialog"));
+  await sheet.findByText(earlierNote);
+  const { files } = await request<Item>("GET", "/items/110");
+  const video = files.find((file) => file.kind === "video");
+  if (!video) throw new Error("the mock has no video file");
+  world.moved.add(video.path);
+  await user.click(sheet.getByRole("button", { name: "Delete the video" }));
+  expect(await sheet.findByText(/^Delete this video and 3 files, 130 KB/)).toBeDefined();
+  expect(sheet.getByText("These are not where dlish put them:")).toBeDefined();
+  await user.click(sheet.getByRole("button", { name: "Delete" }));
+  expect(await sheet.findByText(/^This was deleted/)).toBeDefined();
 });

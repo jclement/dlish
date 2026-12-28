@@ -202,11 +202,13 @@ func (q *Queue) wantAgain(ctx context.Context, item store.Item, media model.Medi
 // CheckStillThere looks for the video of an item dlish has, and marks it missing if it is gone. If
 // the library is not mounted it changes nothing.
 func (q *Queue) CheckStillThere(ctx context.Context, item store.Item) (store.Item, error) {
-	q.shelves.RLock()
-	defer q.shelves.RUnlock()
-	if item.State != model.ItemHave {
+	// A request can arrive in the middle of deletion, while shelves is
+	// already locked. During a move the old path can also be missing
+	// temporarily. Leave the record alone until the shelves are stable.
+	if item.State != model.ItemHave || !q.shelves.TryRLock() {
 		return item, nil
 	}
+	defer q.shelves.RUnlock()
 	files, err := q.Store.ListFiles(ctx, item.ID)
 	if err != nil {
 		return item, err

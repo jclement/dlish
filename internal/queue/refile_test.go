@@ -414,13 +414,13 @@ func onMoveDisks(t *testing.T, test func(*testing.T)) {
 	}
 }
 
-func moveTestDisk(world string) filing.MoveFS {
-	var disk filing.MoveFS
+func (q *Queue) useMoveTestDisk(world string) {
+	disk := &q.moveDisk
 	if world != "share" && world != "limited" {
-		return disk
+		return
 	}
 	disk.ShareClock = func(int) bool { return true }
-	disk.Same = func(os.FileInfo, os.FileInfo) bool { return false }
+	q.sameFile = func(os.FileInfo, os.FileInfo) bool { return false }
 	disk.Stat = func(root *os.Root, name string) (os.FileInfo, error) {
 		info, err := root.Lstat(name)
 		if !errors.Is(err, os.ErrNotExist) {
@@ -446,7 +446,6 @@ func moveTestDisk(world string) filing.MoveFS {
 		disk.Rename = func(int, string, int, string) error { return syscall.EOPNOTSUPP }
 		disk.SyncDir = func(*os.Root, string) error { return syscall.EOPNOTSUPP }
 	}
-	return disk
 }
 
 func emptyStage(t *testing.T, l model.Library) {
@@ -657,7 +656,7 @@ func TestRefileAliasCleanup(t *testing.T) {
 		if os.Getenv(moveWorld) != "disk" {
 			transfer.To = "VIDEO"
 		}
-		if err = w.queue.moveDisk.RemoveOriginal(w.library, alias, transfer); err == nil {
+		if err = w.queue.moveDisk.RemoveOriginal(w.library, alias, transfer, w.queue.sameFile); err == nil {
 			t.Fatal("deleted an alias")
 		}
 		if !w.isThere("Video") {
@@ -691,4 +690,33 @@ func TestRefileShareClock(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A second mount can hide that two paths name one directory entry. Only
+// the copy published for this exact transfer is expected to match.
+func TestRefilePossibleAlias(t *testing.T) {
+	w := newWorld(t)
+	ctx := t.Context()
+	w.start()
+	item := w.add(w.fake.Video("example.test", "one", nil))
+	w.untilJob(item, model.JobDone)
+	w.must(w.stop())
+	lib, media, err := w.store.MediaFile(ctx, item.ID)
+	w.must(err)
+	actual := filepath.Join(lib.Path, media.Path)
+	info, err := os.Stat(actual)
+	w.must(err)
+	source := media
+	source.Path = filepath.Join("second", strings.ToUpper(filepath.Base(media.Path)))
+	second := filepath.Join(lib.Path, source.Path)
+	w.must(os.Mkdir(filepath.Dir(second), 0755))
+	data, err := os.ReadFile(actual)
+	w.must(err)
+	w.must(os.WriteFile(second, data, 0644))
+	w.must(os.Chtimes(second, info.ModTime(), info.ModTime()))
+	w.queue.sameFile = func(os.FileInfo, os.FileInfo) bool { return false }
+	if err = w.queue.unshared(ctx, lib, source, filing.Place{}); err == nil {
+		t.Fatal("missed a possible alias")
+	}
+	w.must(w.queue.unshared(ctx, lib, source, filing.Place{Library: lib, Path: media.Path}))
 }

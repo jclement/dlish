@@ -50,7 +50,7 @@ func runUntilCrash(dir, bin, at string) error {
 	if err != nil {
 		return err
 	}
-	q.moveDisk = moveTestDisk(os.Getenv(moveWorld))
+	q.useMoveTestDisk(os.Getenv(moveWorld))
 	q.updates.checked = time.Now()
 	reached := map[string]int{} // one job, so one goroutine at a time
 	q.crashAt = func(stage string) {

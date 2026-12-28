@@ -32,7 +32,6 @@ type Transfer struct {
 type MoveFS struct {
 	ShareClock func(int) bool
 	Stat       func(*os.Root, string) (fs.FileInfo, error)
-	Same       func(fs.FileInfo, fs.FileInfo) bool
 	Rename     func(int, string, int, string) error
 	SyncDir    func(*os.Root, string) error
 }
@@ -716,7 +715,7 @@ func (t Transfer) RemoveAfterCopy(local bool) bool {
 
 // A successful exclusive publish while the source still existed separated
 // these names. Check again for roots that have since become aliases.
-func (disk MoveFS) RemoveOriginal(from, to model.Library, t Transfer) error {
+func (disk MoveFS) RemoveOriginal(from, to model.Library, t Transfer, same SameFile) error {
 	root, err := openLibrary(from)
 	if err != nil {
 		return err
@@ -743,7 +742,7 @@ func (disk MoveFS) RemoveOriginal(from, to model.Library, t Transfer) error {
 	if !b.Mode().IsRegular() || t.Content == nil && b.Size() != t.Source.Size {
 		return ErrCollision
 	}
-	if disk.same(a, b) {
+	if same(a, b) {
 		return ErrCollision
 	}
 	old, err := filepath.EvalSymlinks(filepath.Join(from.Path, t.Source.Path))
@@ -758,59 +757,4 @@ func (disk MoveFS) RemoveOriginal(from, to model.Library, t Transfer) error {
 		return ErrCollision
 	}
 	return root.Remove(t.Source.Path)
-}
-
-func (disk MoveFS) same(a, b fs.FileInfo) bool {
-	if disk.Same != nil {
-		return disk.Same(a, b)
-	}
-	return os.SameFile(a, b)
-}
-
-// In addition to positive file identities, check alternate spellings through
-// linked and nested libraries. A share may give each spelling its own inode.
-func (disk MoveFS) InUse(file Place, others []Place) (bool, error) {
-	info, err := disk.lookup(file)
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	for _, other := range others {
-		its, err := disk.lookup(other)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return false, err
-		}
-		if disk.same(info, its) {
-			return true, nil
-		}
-		if !strings.EqualFold(path.Base(file.Path), path.Base(other.Path)) {
-			continue
-		}
-		a, err := filepath.EvalSymlinks(filepath.Join(file.Library.Path, path.Dir(file.Path)))
-		if err != nil {
-			return false, err
-		}
-		b, err := filepath.EvalSymlinks(filepath.Join(other.Library.Path, path.Dir(other.Path)))
-		if err != nil {
-			return false, err
-		}
-		if strings.EqualFold(a, b) {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-func (disk MoveFS) lookup(p Place) (fs.FileInfo, error) {
-	root, err := openLibrary(p.Library)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = root.Close() }()
-	return disk.stat(root, p.Path)
 }

@@ -63,13 +63,19 @@ out, which is what makes taking over at once safe.
   can take back what one had not written yet. A file and its folders are flushed before its name in
   staging goes, and staging is deleted only after every file was seen in the library with its size.
   A filing that finds one gone moves it again, or stops and keeps staging.
+- **An interrupted hard link can look like two files.** Some shares give each name its own file number.
+  After a crash between linking and unlinking, matching file numbers prove the link. Otherwise dlish compares
+  the contents. Equal bytes let it finish, but it records the destination as found before staging goes.
+  Undo leaves an uncertain sidecar alone. If the video itself is there with the same contents and the link
+  cannot be proved, the job must finish so the video stays on record.
 - **A plain link's identity** is yt-dlp's ID and a hash of the page's address, because that ID is only
   the last part of it. A link whose address changes each time therefore counts as new each time.
 - **Waiting is not failing.** A full disk, a disk that is not mounted and a stream that has not ended do not use
   up attempts. A full disk pauses everything until 1 GB more is free or someone asks for a retry.
 - **One refused video does not hold the rest.** A rate limit pauses the site for an hour. The job that met it
   waits longer, 2 hours and then twice as long each time up to 16, so others go first. Refusals are counted apart
-  from failures. One is held against the job only if the site has served another since it last refused this one
+  from failures. A pause or shutdown after a refusal keeps both waits. A refusal counts against the job
+  only if the site has served another since it last refused this one
   (`store.AnsweredOthers`), and the fourth such ends it. So a site that refuses everything is waited for, however
   long that takes. Until it serves something again, whoever was refused least goes first, so that a few videos
   that are always refused cannot take every turn (`inTurn`).
@@ -210,9 +216,15 @@ nobody wanted, because that is how a check knows what is new.
   shows them or counts them as the video's. A video that was only missing, or is fetched again, is another matter:
   nobody agreed to delete anything, so its earlier files stay on disk without a record. Subtitles that lie beside the
   new video under its name stay on record in every case (`subtitlesBeside`).
+- **A cancelled download can leave files on record.** Whether the video was deleted or only missing,
+  Delete checks what is still there. If only sidecars remain, a person can delete them from the video's
+  sheet. A group deletion leaves them alone and says the video is missing.
 - **An old file may be one in use**, under another name: a disk can take two names for equal, and the folder of one
   library can lie in that of another or be a link to it. So each is compared on disk with the files that stay, in all
-  libraries (`withoutUsed`). If one of those libraries is away, nothing is deleted until it is back.
+  libraries (`withoutUsed`). Even with different file numbers, equal size and times within two seconds
+  suffice to spare the old name, on local disks too. That can leave a separate copy on disk without a record.
+  If a library cannot be checked, deletion waits. Taking ownership through another name needs proof that
+  the file is the same one dlish wrote for this video, as well as matching size and time.
 - **The question comes from the same code.** `filing.Examine` says for each file what `filing.Remove` would
   do. If no file would go, nothing is deleted and the record stays: another disk may be mounted there, or a
   share or a restored backup may show other times than before. A video whose files are all gone can be taken

@@ -382,7 +382,7 @@ func (q *Queue) planMoveVideo(ctx context.Context, item store.Item, p *moveSpec,
 		if f.LibraryID != p.From.ID || f.IsUnsure || f.Found {
 			return fmt.Errorf("dlish cannot confirm it wrote %s", f.Path)
 		}
-		if err = q.unshared(ctx, p.From, f); err != nil {
+		if err = q.unshared(ctx, p.From, f, filing.Place{}); err != nil {
 			return err
 		}
 		file := asFiled(f)
@@ -393,7 +393,7 @@ func (q *Queue) planMoveVideo(ctx context.Context, item store.Item, p *moveSpec,
 	return err
 }
 
-func (q *Queue) unshared(ctx context.Context, lib model.Library, f store.File) error {
+func (q *Queue) unshared(ctx context.Context, lib model.Library, f store.File, copied filing.Place) error {
 	others, err := q.Store.FileAliases(ctx, f)
 	if err != nil {
 		return err
@@ -405,7 +405,27 @@ func (q *Queue) unshared(ctx context.Context, lib model.Library, f store.File) e
 	if err != nil {
 		return err
 	}
-	same, err := q.moveDisk.InUse(filing.Place{Library: lib, Path: f.Path}, places)
+	// Linked or nested library roots can give one directory entry two paths.
+	// Different leaf names need positive evidence of a hard link. Otherwise
+	// two episodes with equal-sized sidecars filed together block each other.
+	var aliases, different []filing.Place
+	for _, other := range places {
+		if other.Library.ID == copied.Library.ID && other.Path == copied.Path {
+			// We published this copy exclusively. RemoveOriginal checks the
+			// pair again in case the library roots now point to the same place.
+			continue
+		}
+		if strings.EqualFold(path.Base(f.Path), path.Base(other.Path)) {
+			aliases = append(aliases, other)
+		} else {
+			different = append(different, other)
+		}
+	}
+	source := filing.Place{Library: lib, Path: f.Path}
+	same, err := q.sameFile.MayBeAny(source, aliases)
+	if !same && err == nil && len(different) > 0 {
+		same, err = q.sameFile.IsAny(source, different)
+	}
 	if same {
 		return fmt.Errorf("%s is in use under another name", f.Path)
 	}
@@ -509,7 +529,7 @@ func (q *Queue) moveOne(ctx context.Context, w store.MoveWork) error {
 			q.crashAt("move removed")
 			continue
 		}
-		if err := q.unshared(ctx, p.From, f); err != nil {
+		if err := q.unshared(ctx, p.From, f, filing.Place{Library: p.To, Path: transfer.To}); err != nil {
 			if errors.Is(err, filing.ErrNotMounted) {
 				return err
 			}
@@ -519,7 +539,7 @@ func (q *Queue) moveOne(ctx context.Context, w store.MoveWork) error {
 		if err := filing.CheckMounted(p.To.Path); err != nil {
 			return err
 		}
-		if err := q.moveDisk.RemoveOriginal(p.From, p.To, transfer); err != nil {
+		if err := q.moveDisk.RemoveOriginal(p.From, p.To, transfer, q.sameFile); err != nil {
 			if errors.Is(err, filing.ErrNotMounted) {
 				return err
 			}
@@ -553,7 +573,7 @@ func (q *Queue) publish(ctx context.Context, w store.MoveWork, p moveSpec, j sto
 		}
 	}
 	for _, file := range slices.Concat(p.Files, p.Shared) {
-		if err := q.unshared(ctx, p.From, file); err != nil {
+		if err := q.unshared(ctx, p.From, file, filing.Place{}); err != nil {
 			return err
 		}
 	}

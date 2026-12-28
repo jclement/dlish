@@ -86,18 +86,19 @@ func Apply(ctx context.Context, job int64, req Request, journal Journal) (Result
 	return newFiler(root, journal).apply(ctx, job, req)
 }
 
-// filer carries one Apply call. link, flush and checkpoint are replaced in tests, to imitate a
-// filesystem without hard links, to see what was flushed when, and to crash.
+// filer carries one Apply call. Tests can imitate disks with no links or unreliable file
+// numbers, see what was flushed when, and interrupt any step.
 type filer struct {
 	root       *os.Root
 	journal    Journal
 	link       func(from, to string) error
+	sameFile   SameFile
 	flush      func(name string) error // writes a file or folder to the disk itself
 	checkpoint func(name string) error
 }
 
 func newFiler(root *os.Root, journal Journal) *filer {
-	f := &filer{root: root, journal: journal, link: root.Link, checkpoint: func(string) error { return nil }}
+	f := &filer{root: root, journal: journal, link: root.Link, sameFile: os.SameFile, checkpoint: func(string) error { return nil }}
 	f.flush = f.sync
 	return f
 }
@@ -117,7 +118,8 @@ func (f *filer) apply(ctx context.Context, job int64, req Request) (Result, erro
 
 // carryOut does the moves of an entry that are not done yet, then deletes staging.
 func (f *filer) carryOut(ctx context.Context, entry journalEntry, resumed bool) (Result, error) {
-	for first := entry.Step; entry.Step < len(entry.Moves); entry.Step++ {
+	first := entry.Step
+	for ; entry.Step < len(entry.Moves); entry.Step++ {
 		if err := f.save(ctx, entry); err != nil {
 			return Result{}, err
 		}
@@ -129,7 +131,7 @@ func (f *filer) carryOut(ctx context.Context, entry journalEntry, resumed bool) 
 	if err := f.save(ctx, entry); err != nil {
 		return Result{}, err
 	}
-	allThere, err := f.confirmAll(&entry)
+	allThere, err := f.confirmAll(ctx, &entry, first)
 	if err != nil {
 		return Result{}, err
 	}
@@ -147,10 +149,11 @@ func (f *filer) carryOut(ctx context.Context, entry journalEntry, resumed bool) 
 // A sidecar can have been changed by a person or a media server, or deleted with no copy left in
 // staging. That is no reason to fail the job for ever, so what is there counts, a deleted one is left
 // out of the result, and allThere is false: staging then stays, at the cost of a small folder.
-func (f *filer) confirmAll(entry *journalEntry) (allThere bool, err error) {
+func (f *filer) confirmAll(ctx context.Context, entry *journalEntry, first int) (allThere bool, err error) {
 	allThere = true
 	present := entry.Moves[:0:0]
-	for _, move := range entry.Moves {
+	changed := false
+	for i, move := range entry.Moves {
 		info, err := f.root.Lstat(move.To)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return false, fmt.Errorf("checking %s: %w", move.To, err)
@@ -170,10 +173,17 @@ func (f *filer) confirmAll(entry *journalEntry) (allThere bool, err error) {
 			}
 			continue
 		}
-		if !inPlace {
+		// A power cut can restore the staging name of a finished move. Size alone
+		// cannot tell us that the destination is ours, or even the same download.
+		if !inPlace || i < first && !isGone && (!move.Found || move.Kind == FileMedia) {
+			wasFound := move.Found
 			if err := f.place(entry.Staging, &move, true); err != nil {
-				return false, fmt.Errorf("filing %s again: %w", move.To, err)
+				if move.Kind == FileMedia || !errors.Is(err, ErrCollision) {
+					return false, fmt.Errorf("filing %s again: %w", move.To, err)
+				}
+				move.Found, allThere = true, false
 			}
+			changed = changed || move.Found != wasFound
 		}
 		present = append(present, move)
 	}
@@ -186,6 +196,10 @@ func (f *filer) confirmAll(entry *journalEntry) (allThere bool, err error) {
 		present[i].modified = info.ModTime()
 	}
 	entry.Moves = present
+	if allThere && changed {
+		// The next restart must see Found even after staging has gone.
+		return true, f.save(ctx, *entry)
+	}
 	return allThere, nil
 }
 
@@ -506,15 +520,17 @@ func (f *filer) settle(from string, move *Move, staged, existing fs.FileInfo, ma
 		if mayHaveBegun && existing.Size() == 0 && move.Size > 0 {
 			return f.rename(from, move.To)
 		}
-		// Linked but not yet unlinked from staging. Comparing content too covers network
-		// filesystems whose file identities are not stable.
-		same, err := f.isSameFile(from, move.To, staged, existing)
-		if err != nil {
-			return err
-		}
-		if same {
-			move.Found = !mayHaveBegun
+		if mayHaveBegun && f.sameFile(staged, existing) {
 			return f.removeStaged(from, move.To)
+		}
+		// A share may hide a hard link. Equal contents let us finish, but cannot prove
+		// who wrote the file. Keep staging until Found is safe in the journal.
+		if equal, err := f.equalContents(from, move.To, staged, existing); err != nil {
+			return err
+		} else if equal {
+			move.Found = true
+			f.flushPlaced(move.To)
+			return nil
 		}
 	}
 	if move.KeepExisting {
@@ -603,10 +619,7 @@ func (f *filer) flushPlaced(name string) {
 	}
 }
 
-func (f *filer) isSameFile(a, b string, aInfo, bInfo fs.FileInfo) (bool, error) {
-	if os.SameFile(aInfo, bInfo) {
-		return true, nil
-	}
+func (f *filer) equalContents(a, b string, aInfo, bInfo fs.FileInfo) (bool, error) {
 	if aInfo.Size() != bInfo.Size() {
 		return false, nil
 	}
@@ -620,6 +633,8 @@ func (f *filer) isSameFile(a, b string, aInfo, bInfo fs.FileInfo) (bool, error) 
 		return false, fmt.Errorf("comparing with the existing file: %w", err)
 	}
 	defer func() { _ = fileB.Close() }()
+	// Both names can be cut short together if they are links to one file.
+	var read int64
 	bufferA, bufferB := make([]byte, 1<<20), make([]byte, 1<<20)
 	for {
 		countA, errA := io.ReadFull(fileA, bufferA)
@@ -627,7 +642,11 @@ func (f *filer) isSameFile(a, b string, aInfo, bInfo fs.FileInfo) (bool, error) 
 		if !bytes.Equal(bufferA[:countA], bufferB[:countB]) {
 			return false, nil
 		}
-		if errors.Is(errA, io.EOF) || errors.Is(errA, io.ErrUnexpectedEOF) {
+		read += int64(countA)
+		if (errA == io.EOF || errA == io.ErrUnexpectedEOF) && errA == errB {
+			if read != aInfo.Size() {
+				return false, errors.New("the file changed while it was being compared")
+			}
 			return true, nil
 		}
 		if err := errors.Join(errA, errB); err != nil {
@@ -651,7 +670,10 @@ func Undo(ctx context.Context, library model.Library, journal Journal) error {
 		return err
 	}
 	defer func() { _ = root.Close() }()
-	f := newFiler(root, journal)
+	return newFiler(root, journal).undo(ctx, library)
+}
+
+func (f *filer) undo(ctx context.Context, library model.Library) error {
 	entry, begun, err := f.load(ctx, library)
 	if err != nil || !begun {
 		return err
@@ -661,8 +683,28 @@ func Undo(ctx context.Context, library model.Library, journal Journal) error {
 	// The journal alone does not prove it: a power cut may have taken the video out again.
 	placed, err := f.root.Lstat(video.To)
 	isPlaced := err == nil && video.Kind == FileMedia && placed.Mode().IsRegular() && placed.Size() == video.Size
-	if isPlaced && (entry.Step > last || entry.Step == last && f.isGone(path.Join(entry.Staging, video.From))) {
-		return ErrFiled
+	if isPlaced && entry.Step >= last {
+		from := path.Join(entry.Staging, video.From)
+		staged, err := f.root.Lstat(from)
+		if errors.Is(err, fs.ErrNotExist) {
+			return ErrFiled
+		}
+		if err != nil {
+			return err
+		}
+		// If we cannot prove the link, undo would leave the video without a record.
+		// Let filing finish with it marked as found instead.
+		if f.sameFile(staged, placed) {
+			if entry.Step > last {
+				return ErrFiled
+			}
+		} else if staged.Mode().IsRegular() {
+			if equal, err := f.equalContents(from, video.To, staged, placed); err != nil {
+				return err
+			} else if equal {
+				return ErrFiled
+			}
+		}
 	}
 	for step, move := range entry.Moves[:min(entry.Step, last)+1] {
 		if !f.placedHere(entry.Staging, move, step < entry.Step) {
@@ -695,7 +737,7 @@ func (f *filer) placedHere(staging string, move Move, finished bool) bool {
 	}
 	staged, err := f.root.Lstat(path.Join(staging, move.From))
 	if err == nil {
-		return os.SameFile(staged, placed) // linked, and interrupted before leaving staging
+		return placed.Size() == move.Size && f.sameFile(staged, placed) // interrupted after linking
 	}
 	return finished && errors.Is(err, fs.ErrNotExist) && placed.Size() == move.Size
 }

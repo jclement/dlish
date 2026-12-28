@@ -262,9 +262,35 @@ func TestIsAny(t *testing.T) {
 		"in a library in it":  {name, []Place{{inner, filepath.Base(name)}}, true, false},
 		"in one that is away": {name, []Place{{away, name}}, false, true},
 	} {
-		got, err := IsAny(Place{library, test.file}, test.others)
-		if got != test.want || errors.Is(err, ErrNotMounted) != test.isAway || err != nil && !test.isAway {
-			t.Errorf("%s: %v, %v", title, got, err)
+		local := SameFile(os.SameFile)
+		share := SameFile(func(os.FileInfo, os.FileInfo) bool { return false })
+		for _, check := range []func(Place, []Place) (bool, error){local.IsAny, local.MayBeAny, share.MayBeAny} {
+			got, err := check(Place{library, test.file}, test.others)
+			if got != test.want || errors.Is(err, ErrNotMounted) != test.isAway || err != nil && !test.isAway {
+				t.Errorf("%s: %v, %v", title, got, err)
+			}
+		}
+	}
+}
+
+func TestShareProtectsWithoutClaiming(t *testing.T) {
+	library, result := filed(t, episode(), nil)
+	file := result.Files[0]
+	old, next := Place{library, file.Path}, Place{library, "copy"}
+	copyPath := filepath.Join(library.Path, next.Path)
+	writeFile(t, copyPath, string(make([]byte, file.Size)))
+	for _, same := range []SameFile{os.SameFile, func(os.FileInfo, os.FileInfo) bool { return false }} {
+		for _, delta := range []int{-3, -2, 0, 2, 3} {
+			stamp := file.ModifiedAt.Add(time.Duration(delta) * time.Second)
+			must(t, os.Chtimes(copyPath, stamp, stamp))
+			others := []Place{next}
+			used, err := same.MayBeAny(old, others)
+			must(t, err)
+			own, err := same.IsAny(old, others)
+			must(t, err)
+			if used != (delta >= -2 && delta <= 2) || own {
+				t.Errorf("%d seconds apart: protected %v, claimed %v", delta, used, own)
+			}
 		}
 	}
 }

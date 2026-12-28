@@ -96,7 +96,8 @@ func (q *Queue) PlanDeletion(ctx context.Context, scope store.Scope) (DeletePlan
 // it from an earlier time goes by the same rules as other files, and else stays.
 func (q *Queue) planVideo(ctx context.Context, plan *DeletePlan, video store.Candidate, files []store.File, fates []filing.Fate) error {
 	state := video.State
-	if video.IsQueued {
+	// A cancelled replacement leaves the same records as one still in the queue.
+	if video.IsQueued || state == model.ItemWanted {
 		state = model.ItemMissing
 	}
 	why := whyStays(state, files, fates)

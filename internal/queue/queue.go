@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"maps"
 	"math/rand/v2"
+	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -108,6 +109,7 @@ type Queue struct {
 	trial       trial
 	updates     updates
 	health      health
+	sameFile    filing.SameFile
 	crashAt     func(stage string) // replaced in tests, to die at a chosen moment
 	schedule    schedule
 }
@@ -121,7 +123,7 @@ func New(ctx context.Context, cfg Config) (*Queue, error) {
 		Config: cfg, Changes: newChanges(), wake: make(chan struct{}, 1), wakeChecks: make(chan struct{}, 1), wakeTidy: make(chan struct{}, 1),
 		wakeDelete: make(chan struct{}, 1),
 		refusals:   map[refuser]int{}, runs: map[int64]*run{}, siteFree: map[string]time.Time{}, searchFree: map[string]time.Time{},
-		crashAt: func(string) {}, schedule: defaultSchedule,
+		sameFile: os.SameFile, crashAt: func(string) {}, schedule: defaultSchedule,
 	}
 	feeds, err := feed.New(cfg.Runner.ProxyURL)
 	if err != nil {
