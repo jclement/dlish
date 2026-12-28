@@ -50,7 +50,9 @@ func (q *Queue) Delete(ctx context.Context, itemID int64) (Deleted, error) {
 	if len(files) > 0 && !slices.Contains(fates, filing.FateGoes) {
 		return Deleted{}, &Refusal{Known: true, Text: whyNone(fates)}
 	}
-	if err := q.dropSubtitles(ctx, itemID); err != nil {
+	if err := q.dropSubtitles(ctx, itemID); errors.Is(err, store.ErrFiling) {
+		return Deleted{}, &Refusal{Known: true, Text: "Its subtitles are being filed right now. Try again in a moment."}
+	} else if err != nil {
 		return Deleted{}, err
 	}
 	if err := q.Store.DeleteItem(ctx, itemID); errors.Is(err, store.ErrJobOpen) {

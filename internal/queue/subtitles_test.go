@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"cmp"
 	"errors"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jclement/dlish/internal/filing"
 	"github.com/jclement/dlish/internal/model"
 	"github.com/jclement/dlish/internal/store"
 )
@@ -265,5 +267,97 @@ func TestManySubtitles(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(w.fake.Dir, "overlap")); err == nil {
 		t.Error("two ran at once")
+	}
+}
+
+// A yes to deleting ends a search in whatever state it is, and takes everything along.
+func TestDeletionEndsSearches(t *testing.T) {
+	t.Parallel()
+	for name, test := range map[string]struct {
+		subs    string
+		crashAt string
+		isReady func(*world, store.Item) bool // once the queue ran for a while; without it the queue stands still
+	}{
+		"waits":      {},
+		"half filed": {crashAt: "filed 1"},
+		"runs": {subs: "echo half > media.en.vtt; " + waitFor("never"),
+			isReady: func(w *world, _ store.Item) bool { return w.fake.Count("subs") == 1 }},
+		"has stopped": {subs: `fail "Private video. Sign in if you've been granted access to this video"`,
+			isReady: func(w *world, item store.Item) bool { return w.job(item).State == model.JobNeedsUser }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w, show, ids := filed(t, "a", "b")
+			w.fake.OnSubs("a", cmp.Or(test.subs, writeSubs))
+			w.must(w.queue.GetSubtitles(t.Context(), ids[0], english))
+			item, err := w.store.GetItem(t.Context(), ids[0])
+			w.must(err)
+			if test.crashAt != "" {
+				if !w.crash(test.crashAt) {
+					t.Fatal("this stage was never reached")
+				}
+				w.open(w.dir)
+				w.asShows()
+				_, err := w.store.TakeOverJobs(t.Context()) // as every start does
+				w.must(err)
+			}
+			if test.isReady != nil {
+				w.start()
+				w.until("the search", func() bool { return test.isReady(w, item) })
+			}
+
+			scope := store.Scope{Shows: []int64{show.ID}}
+			plan := w.plan(scope)
+			if len(plan.Goes) != 2 || slices.ContainsFunc(plan.Goes, func(video DoomedVideo) bool { return video.IsQueued || !video.HasFiles }) {
+				t.Errorf("the question says %+v", plan)
+			}
+			w.delete(scope)
+			if test.isReady == nil {
+				if isWaiting, err := w.queue.deleteAgreed(t.Context()); err != nil || isWaiting {
+					t.Errorf("it waits: %v, %v", isWaiting, err)
+				}
+			}
+			if report := w.untilDeleted(); report != (store.Deletion{}) {
+				t.Errorf("report %+v", report)
+			}
+			w.until("the files to go", func() bool { return !w.isThere(showFolder) })
+			if job, err := w.store.OpenJob(t.Context(), ids[0]); !errors.Is(err, store.ErrNotFound) {
+				t.Errorf("still open: %+v, %v", job, err)
+			}
+		})
+	}
+}
+
+// Subtitles that came count in the question and go with the video. Asking for some does not keep it.
+func TestSubtitlesGoWithADeletedVideo(t *testing.T) {
+	t.Parallel()
+	w, show, ids := filed(t, "a", "b", "c")
+	scope := store.Scope{Items: ids[:1]}
+	before := w.plan(scope).Goes[0].Bytes
+	w.fake.OnSubs("a", writeSubs)
+	w.must(w.queue.GetSubtitles(t.Context(), ids[0], english))
+	w.start()
+	item, err := w.store.GetItem(t.Context(), ids[0])
+	w.must(err)
+	w.untilJob(item, model.JobDone)
+	w.restart()
+	files, err := w.store.ListFiles(t.Context(), ids[0])
+	w.must(err)
+	at := slices.IndexFunc(files, func(file store.File) bool { return file.Kind == string(filing.FileSubtitle) })
+	if at < 0 || w.plan(scope).Goes[0].Bytes != before+files[at].Size {
+		t.Fatalf("%d bytes before, now %+v of %+v", before, w.plan(scope).Goes, files)
+	}
+	w.delete(store.Scope{Items: ids[:2]})
+	if err := w.queue.GetSubtitles(t.Context(), ids[0], english); !isKnown(err) {
+		t.Errorf("asked for a video that is to be deleted: %v", err)
+	}
+	if asked, err := w.queue.GetAllSubtitles(t.Context(), store.Shelf{ShowID: show.ID}, english); err != nil || asked.Queued != 1 {
+		t.Errorf("asked %+v, %v; want only the other video", asked, err)
+	}
+	if isWaiting, err := w.queue.deleteAgreed(t.Context()); err != nil || isWaiting {
+		t.Errorf("it waits: %v, %v", isWaiting, err)
+	}
+	if w.state(ids[0]) != model.ItemDeleted || w.isThere(files[at].Path) {
+		t.Errorf("it is %s, and its subtitles are there: %v", w.state(ids[0]), w.isThere(files[at].Path))
 	}
 }

@@ -490,7 +490,8 @@ func (s *Store) changeLeased(ctx context.Context, q querier, job Job, set string
 // job returns ErrNotFound.
 //
 // Once filing has begun it returns ErrFiling, unless filing itself failed and waits for a person.
-// Then the journal is dropped; call filing.Undo first, while it can still say what was moved.
+// Then the journal is dropped; call filing.Undo first, while it can still say what was moved. A search for subtitles
+// can be cancelled like that whenever it does not run, because the video itself is not on its way.
 func (s *Store) CancelJob(ctx context.Context, id int64) error {
 	if err := s.inTx(ctx, func(tx *sql.Tx) error { return s.cancelJob(ctx, tx, id) }); err != nil {
 		return fmt.Errorf("cancelling job %d: %w", id, err)
@@ -501,7 +502,8 @@ func (s *Store) CancelJob(ctx context.Context, id int64) error {
 func (s *Store) cancelJob(ctx context.Context, tx *sql.Tx, id int64) error {
 	var filing bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
-			SELECT 1 FROM filing_journal JOIN job ON job.id = job_id WHERE job_id = ? AND state <> 'needs_user')`, id).Scan(&filing); err != nil {
+			SELECT 1 FROM filing_journal JOIN job ON job.id = job_id WHERE job_id = ? AND state <> 'needs_user'
+				AND (kind = 'download' OR state = 'running'))`, id).Scan(&filing); err != nil {
 		return err
 	}
 	if filing {

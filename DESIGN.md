@@ -245,6 +245,10 @@ video goes the way above.
   video as deleted, so there is no moment in between: either it stays, or it is deleted already and is fetched
   again. As a second safeguard the list notes when the video had arrived. If it has arrived again since, it
   stays. A show that is added again keeps its own files.
+- **A search for subtitles does not hold up a deletion, nor is it a wish to keep the video.** The yes ends one that
+  is open, and so does the video's turn, whatever state it is in. Only while it puts files beside the video does
+  the turn wait, for moments. What it had filed before is on record like any other file, so it counts in the
+  question and goes with the video. While a video waits to be deleted, no new search is accepted for it.
 - **Stop** (`StopDeletion`) keeps every video whose turn has not come. The one whose files are just going is
   finished. A subscription that ended with the deleting stays ended, and the report says so (`deletion_end`).
 - **What did not go is said**, with the reason, on every page until someone dismisses it.

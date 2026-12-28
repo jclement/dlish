@@ -392,7 +392,7 @@ func (q *Queue) Cancel(ctx context.Context, jobID int64) error {
 	if err != nil {
 		return err
 	}
-	if job.State == model.JobNeedsUser {
+	if job.State == model.JobNeedsUser || job.Kind == store.JobSubtitles && job.State != model.JobRunning {
 		if err := q.undoFiling(ctx, job); err != nil {
 			return err
 		}

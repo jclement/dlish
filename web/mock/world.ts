@@ -128,6 +128,9 @@ const isIn = (shown: ShownVideo[], video: PlannedVideo) =>
 
 const NONE_LEFT = { kept: 0, unseen: 0, stopped: 0, stuck: 0 };
 
+/** Whether a video is still to be downloaded. One on disk can have a job too, for its subtitles. */
+const isAwaited = ({ job, state }: Item) => Boolean(job) && state !== "have";
+
 export class World {
   private readonly items = new Map<number, Item>();
   private readonly lookups = new Map<string, Found>();
@@ -822,11 +825,11 @@ export class World {
       const video: PlannedVideo = {
         item_id: item.id,
         key: `${item.media.extractor} ${item.media.video_id}`,
-        has_files: !item.job && item.files.length > 0,
+        has_files: !isAwaited(item) && item.files.length > 0,
         title: item.media.title,
         published_at: item.media.published_at,
-        size_bytes: item.job ? 0 : item.media.size_bytes,
-        is_waiting: Boolean(item.job),
+        size_bytes: isAwaited(item) ? 0 : item.media.size_bytes,
+        is_waiting: isAwaited(item),
         wanted_by: this.shows
           .filter((show) => !ending.includes(show) && show !== this.subscriptionAt(item))
           .filter((show) => this.subscription(show, Number.POSITIVE_INFINITY).latest.includes(item))
@@ -858,13 +861,12 @@ export class World {
     const chosen = items.filter((item) =>
       [...agreed.goes, ...agreed.ticked].some((one) => one.item_id === item.id),
     );
-    this.doomed = chosen.filter((item) => !item.job);
+    this.doomed = chosen.filter((item) => !isAwaited(item));
     for (const item of this.doomed) item.is_doomed = true;
-    for (const item of chosen)
-      if (item.job) {
-        delete item.job;
-        this.bury(item);
-      }
+    for (const item of chosen) {
+      if (isAwaited(item)) this.bury(item);
+      delete item.job;
+    }
     this.status.deleting = this.doomed.length
       ? {
           total: this.doomed.length,

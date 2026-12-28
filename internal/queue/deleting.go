@@ -464,7 +464,7 @@ func (q *Queue) deleteNext(ctx context.Context, video store.Waiting, away map[in
 		q.noteDeleteProblem(Sentence(err))
 		return false, nil
 	}
-	if errors.Is(err, store.ErrJobOpen) {
+	if errors.Is(err, store.ErrJobOpen) || errors.Is(err, store.ErrFiling) {
 		return false, nil // something else is being done with it, which ends
 	}
 	if err != nil {
@@ -522,8 +522,8 @@ func (q *Queue) deleteOne(ctx context.Context, video store.Waiting, files []stor
 			}
 			return store.OutcomeKept, nil
 		}
-		if isDeleted, err := q.Store.DeleteAgreed(ctx, id); err != nil || !isDeleted {
-			return "", err
+		if isDeleted, outcome, err := q.buryAgreed(ctx, id); err != nil || !isDeleted {
+			return outcome, err
 		}
 		q.crashAt("buried")
 	}
@@ -532,6 +532,23 @@ func (q *Queue) deleteOne(ctx context.Context, video store.Waiting, files []stor
 		return store.OutcomeStuck, nil // finishDeleting tries again
 	}
 	return store.OutcomeGone, nil
+}
+
+// buryAgreed marks a video as deleted if it is still on the list. An open search for subtitles is no reason to wait,
+// so it ends. If what that had filed cannot be taken back, the video stays, with an outcome that says so.
+func (q *Queue) buryAgreed(ctx context.Context, id int64) (isDeleted bool, outcome store.Outcome, err error) {
+	isDeleted, err = q.Store.DeleteAgreed(ctx, id)
+	if !errors.Is(err, store.ErrJobOpen) {
+		return isDeleted, "", err
+	}
+	if err := q.dropSubtitles(ctx, id); errors.Is(err, store.ErrFiling) {
+		return false, "", err
+	} else if err != nil {
+		slog.Error("kept a video whose subtitles could not be taken back", "item", id, "error", err)
+		return false, store.OutcomeUnseen, nil
+	}
+	isDeleted, err = q.Store.DeleteAgreed(ctx, id)
+	return isDeleted, "", err
 }
 
 // deleteEmptyShows deletes the own files and the folders of deleted shows that have no video left. One that fails

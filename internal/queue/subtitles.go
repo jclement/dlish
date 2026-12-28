@@ -35,7 +35,9 @@ func (q *Queue) GetSubtitles(ctx context.Context, itemID int64, want store.Subti
 	}
 	q.control.Lock()
 	defer q.control.Unlock()
-	if err := q.Store.AskSubtitles(ctx, itemID, want, siteKey(item.Media.Site)); err != nil {
+	if err := q.Store.AskSubtitles(ctx, itemID, want, siteKey(item.Media.Site)); errors.Is(err, store.ErrDoomed) {
+		return &Refusal{Known: true, Text: "This video is about to be deleted. Add its link again to keep it, then ask for subtitles."}
+	} else if err != nil {
 		return err
 	}
 	q.Changes.Item(itemID)
@@ -227,7 +229,8 @@ func isHopeless(job store.Job, class model.ErrorClass) bool {
 		slices.Contains([]model.ErrorClass{model.ErrUnavailable, model.ErrMembersOnly, model.ErrUnsupported}, class)
 }
 
-// dropSubtitles ends a search for a video that is about to be deleted. A *Refusal says that it must be finished.
+// dropSubtitles ends a search for a video that is about to be deleted, in whatever state it is, and takes back what it
+// had filed. While it files it returns store.ErrFiling, which passes in moments.
 func (q *Queue) dropSubtitles(ctx context.Context, itemID int64) error {
 	job, err := q.Store.OpenJob(ctx, itemID)
 	if errors.Is(err, store.ErrNotFound) || err == nil && job.Kind != store.JobSubtitles {
@@ -235,9 +238,6 @@ func (q *Queue) dropSubtitles(ctx context.Context, itemID int64) error {
 	}
 	if err == nil {
 		err = q.Cancel(ctx, job.ID)
-	}
-	if errors.Is(err, store.ErrFiling) {
-		return &Refusal{Known: true, Text: "Its subtitles are being filed right now. Try again in a moment."}
 	}
 	if errors.Is(err, store.ErrNotFound) {
 		return nil // it has just ended

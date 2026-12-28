@@ -34,7 +34,7 @@ type AskedSubtitles struct {
 
 // AskSubtitles queues fetching subtitles for one filed video, whatever was found before. A job for it that waits
 // or has stopped starts afresh with the new wishes; one that runs is left alone. A video that is not filed is
-// refused with ErrNotFound.
+// refused with ErrNotFound, and one that someone agreed to delete with ErrDoomed: this is no wish to keep it.
 func (s *Store) AskSubtitles(ctx context.Context, itemID int64, want Subtitles, site string) error {
 	langs, err := toJSON(want.Langs)
 	if err != nil {
@@ -47,6 +47,11 @@ func (s *Store) AskSubtitles(ctx context.Context, itemID int64, want Subtitles, 
 		}
 		if item.State != model.ItemHave {
 			return ErrNotFound
+		}
+		if isDoomed, err := isDoomed(ctx, tx, itemID); err != nil {
+			return err
+		} else if isDoomed {
+			return ErrDoomed
 		}
 		now := s.now().UnixMilli()
 		job, err := openJob(ctx, tx, itemID)
@@ -85,7 +90,7 @@ type MissingSubtitles struct {
 
 // AskAllSubtitles queues the same for every filed video of a shelf that has no subtitles and no unfinished job. It
 // passes over those whose site had none in these languages before. For a video that has some it asks only for those
-// of these languages that did not come before. siteOf turns Media.Site into NewJob.Site.
+// of these languages that did not come before. One that is to be deleted is left out. siteOf turns Media.Site into NewJob.Site.
 func (s *Store) AskAllSubtitles(ctx context.Context, of Shelf, want Subtitles, siteOf func(string) string) (asked AskedSubtitles, err error) {
 	langs, err := toJSON(want.Langs)
 	if err != nil {
@@ -108,7 +113,8 @@ func (s *Store) AskAllSubtitles(ctx context.Context, of Shelf, want Subtitles, s
 			FROM item WHERE state = 'have'
 				AND (NOT has_some OR lost <> '[]')
 				AND (library_id = ? OR id IN (SELECT item_id FROM show_entry WHERE show_id = ?))
-				AND NOT EXISTS (SELECT 1 FROM job WHERE item_id = item.id AND state IN ('queued', 'running', 'waiting', 'needs_user'))
+				AND NOT EXISTS (SELECT 1 FROM job WHERE item_id = item.id AND state IN `+openJobs+`)
+				AND NOT EXISTS (SELECT 1 FROM deletion_item WHERE item_id = item.id AND outcome = '')
 			ORDER BY published_at DESC, id`, langs, want.Auto, langs, of.LibraryID, of.ShowID)
 		found, err := collect(rows, err, func(row scanner) (one bare, err error) {
 			err = row.Scan(&one.id, &one.site, &one.isKnown, &one.lost, &one.hasSome)
@@ -232,6 +238,23 @@ func (s *Store) ListMissingSubtitles(ctx context.Context, itemID int64) (missing
 		}
 	}
 	return missing, nil
+}
+
+// endSearch cancels an open search for subtitles, because its video is to be deleted, and returns it. One that has
+// begun to put files into the library is left alone, since they must be taken back first: see queue.Cancel.
+func (s *Store) endSearch(ctx context.Context, tx *sql.Tx, itemID int64) (ended *Job, err error) {
+	job, err := openJob(ctx, tx, itemID)
+	if errors.Is(err, ErrNotFound) || err == nil && job.Kind != JobSubtitles {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var isFiling bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM filing_journal WHERE job_id = ?)", job.ID).Scan(&isFiling); err != nil || isFiling {
+		return nil, err
+	}
+	return &job, s.cancelJob(ctx, tx, job.ID)
 }
 
 // DropJob ends a running job that has nothing left to do, because its video is gone. What it filed must have been
