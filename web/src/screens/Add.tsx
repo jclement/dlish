@@ -18,19 +18,22 @@ import { VideoLink } from "../ui/video";
 import { AddShow } from "./AddShow";
 import { ActionBar, LibraryChoice, QualityChoice, Reason, TwoColumns } from "./addParts";
 
-export function Add({ url }: { url: string }) {
+export function Add({ url: initial, draft }: { url: string; draft: string }) {
+  const [url, setUrl] = useState(initial);
   const lookup = useQuery(lookupOptions(url));
   useTitle("Add a link");
   return (
     <>
       <div className="bg-panel py-4">
         <div className="wrap">
-          <PasteBox url={url} />
+          <PasteBox url={url || draft} onLookup={setUrl} />
         </div>
       </div>
       <div className="wrap">
         {!url ? (
-          <h1 className="pt-10">Paste a link to see what it is</h1>
+          <h1 className="pt-10">
+            {draft ? "Check the link, then choose Look it up" : "Paste a link to see what it is"}
+          </h1>
         ) : lookup.isFetching ? (
           <Loading>
             <span className="text-[20px]">Looking at {siteOf(url)}. This can take a few seconds.</span>

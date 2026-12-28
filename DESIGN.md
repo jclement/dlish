@@ -457,6 +457,11 @@ from the same origin and declare JSON. Pages may load only their own files; medi
 `blob:`, which is how a browser plays pieces that a script hands it. Thumbnails go through the
 egress proxy and are served only if their bytes are JPEG, PNG, WebP or GIF.
 
+Any site can open `/add?url=…` or `/add?text=…`. The app takes an explicit HTTP or HTTPS URL,
+falling back to the first such link in text, and replaces the history entry with `/add`. The draft
+stays in memory through sign-in. Only a user action starts a lookup. The original GET can still
+appear in reverse proxy logs. The installed app uses the same server and has no service worker.
+
 The login limit counts by the connection's address, so behind a reverse proxy all visitors share one
 allowance. Wrong passwords from many addresses only slow signing in, by two seconds for each try with
 at most 32 waiting, so that a few strangers cannot keep the owner out. One address may hold 2 of those

@@ -302,7 +302,7 @@ it("keeps a video that is about to be deleted if someone adds it again", async (
     data: { id: number; is_doomed?: boolean; media: { url: string } }[];
   };
   const last = data.filter((item) => item.is_doomed).at(-1);
-  await router.navigate({ to: "/add", search: { url: last?.media.url ?? "" } });
+  await router.navigate({ to: "/add", state: { lookup: last?.media.url ?? "" } });
   expect(await screen.findByText("You have this, but it is about to be deleted")).toBeDefined();
   await press(user, "Keep it");
   expect(await screen.findByText("It stays.")).toBeDefined();

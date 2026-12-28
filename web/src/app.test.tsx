@@ -7,7 +7,11 @@ import { published } from "./lib/format";
 import { FakeEventSource, openApp } from "./test-app";
 
 const DEPOT = "https://www.youtube.com/watch?v=MOCK-new";
-const add = (url: string) => `/add?url=${encodeURIComponent(url)}`;
+async function preview(url: string, scenario: "normal" | "empty" = "normal") {
+  const app = openApp(`/add?url=${encodeURIComponent(url)}`, scenario);
+  await app.user.click(await screen.findByRole("button", { name: "Look it up" }));
+  return app;
+}
 const rowWith = async (text: string) => (await screen.findAllByText(text))[0]?.closest("li") as HTMLElement;
 
 describe("the door", () => {
@@ -53,7 +57,7 @@ describe("the door", () => {
 
 describe("adding", () => {
   it("shows where a video goes and why, then downloads it", async () => {
-    const { user } = openApp(add(DEPOT));
+    const { user } = await preview(DEPOT);
     expect(await screen.findByText(/Rule 2 matched: the channel is Night Bus Sessions/)).toBeDefined();
     expect(await screen.findByText(/Season 2026/)).toBeDefined();
     // Enter accepts the preview.
@@ -63,7 +67,7 @@ describe("adding", () => {
   });
 
   it("previews another library without a second lookup, and puts the new rule before the old one", async () => {
-    const { user, world, requests } = openApp(add(DEPOT));
+    const { user, world, requests } = await preview(DEPOT);
     await user.click(await screen.findByRole("radio", { name: "Kids" }));
     expect(await screen.findByText("/media/kids/")).toBeDefined();
     expect(requests.filter((request) => request.endsWith("/lookup"))).toHaveLength(1);
@@ -79,13 +83,13 @@ describe("adding", () => {
   });
 
   it("does not offer a video that is already here", async () => {
-    openApp(add("https://www.youtube.com/watch?v=MOCK-soup"));
+    await preview("https://www.youtube.com/watch?v=MOCK-soup");
     expect(await screen.findByText("You already have this")).toBeDefined();
     expect(screen.queryByRole("button", { name: "Download" })).toBeNull();
   });
 
   it("subscribes to a playlist, with the count on the button", async () => {
-    const { user, router } = openApp(add("https://www.youtube.com/playlist?list=PLMOCK"));
+    const { user, router } = await preview("https://www.youtube.com/playlist?list=PLMOCK");
     // 26 are listed. Two are here, and three wait or run.
     const button = await screen.findByRole("button", { name: /^Subscribe and download \d+$/ });
     expect(button.textContent).toBe("Subscribe and download 21");
@@ -99,7 +103,7 @@ describe("adding", () => {
   });
 
   it("downloads only the ticked videos of a list, once", async () => {
-    const { user, router, requests } = openApp(add("https://www.youtube.com/playlist?list=PLMOCK"));
+    const { user, router, requests } = await preview("https://www.youtube.com/playlist?list=PLMOCK");
     await user.click(await screen.findByRole("radio", { name: /^Download once/ }));
     await user.click(screen.getByRole("radio", { name: "The ones I tick below" }));
     const button = await screen.findByRole("button", { name: "Download" });
@@ -115,7 +119,7 @@ describe("adding", () => {
   });
 
   it("leaves out what a subscription skips, but nothing of a single download", async () => {
-    const { user } = openApp(add("https://www.youtube.com/@otterandbean"), "empty");
+    const { user } = await preview("https://www.youtube.com/@otterandbean", "empty");
     expect((await screen.findByRole("checkbox", { name: "Shorts" })).matches(":checked")).toBe(true);
     await user.click(screen.getByRole("radio", { name: /^Everything there is/ }));
     await screen.findByRole("button", { name: /^Subscribe and download \d+$/ });
@@ -127,7 +131,7 @@ describe("adding", () => {
   });
 
   it("offers only new videos when subscribing to a channel", async () => {
-    const { user } = openApp(add("https://www.youtube.com/@kettle"), "empty");
+    const { user } = await preview("https://www.youtube.com/@kettle", "empty");
     expect(await screen.findByText(/Nothing downloads today/)).toBeDefined();
     expect(screen.getByRole("button", { name: "Subscribe" })).toBeDefined();
     await user.click(screen.getByRole("radio", { name: /^Download once/ }));
@@ -139,7 +143,7 @@ describe("adding", () => {
   });
 
   it("does not offer an old count while the new one is on its way", async () => {
-    const { user, world } = openApp(add("https://www.youtube.com/@kettle"), "empty");
+    const { user, world } = await preview("https://www.youtube.com/@kettle", "empty");
     await user.click(await screen.findByRole("radio", { name: /^Download once/ }));
     const button = await screen.findByRole("button", { name: "Download 10" });
     const answer = world.handle.bind(world);
@@ -159,7 +163,7 @@ describe("adding", () => {
   });
 
   it("says what an empty playlist means before subscribing to it", async () => {
-    const { user } = openApp(add("https://www.youtube.com/playlist?list=EMPTY"), "empty");
+    const { user } = await preview("https://www.youtube.com/playlist?list=EMPTY", "empty");
     expect(await screen.findByText("The site listed no videos yet.")).toBeDefined();
     await user.click(screen.getByRole("radio", { name: "New videos only" }));
     expect(await screen.findByText(/first check that finds any counts as already seen/)).toBeDefined();
@@ -168,22 +172,22 @@ describe("adding", () => {
   });
 
   it("moves a pasted video to the front when it waits with a whole playlist", async () => {
-    const { user, router } = openApp(add("https://www.youtube.com/playlist?list=PLMOCK"), "empty");
+    const { user, router } = await preview("https://www.youtube.com/playlist?list=PLMOCK", "empty");
     await user.click(await screen.findByRole("button", { name: "Subscribe and download 26" }));
     await screen.findByRole("heading", { name: "River stories" });
-    await router.navigate({ to: "/add", search: { url: "https://www.youtube.com/watch?v=MOCK-wave" } });
+    await router.navigate({ to: "/add", state: { lookup: "https://www.youtube.com/watch?v=MOCK-wave" } });
     await user.click(await screen.findByRole("button", { name: "Download it next" }));
     expect(await screen.findByText("Moved to the front of the queue.")).toBeDefined();
   });
 
   it("explains a refused link, with yt-dlp's words folded away", async () => {
-    openApp(add("https://intranet.example/q3?fail=unsupported"));
+    await preview("https://intranet.example/q3?fail=unsupported");
     expect(await screen.findByRole("heading", { name: "No video found at that link" })).toBeDefined();
     expect(screen.getByText(/Unsupported URL/).closest("details")?.open).toBe(false);
   });
 
   it("takes cookies for a link that needs them, then looks again", async () => {
-    const { user, router } = openApp(add("https://www.youtube.com/watch?v=MOCK-tram&fail=needs_login"));
+    const { user, router } = await preview("https://www.youtube.com/watch?v=MOCK-tram&fail=needs_login");
     await user.click(await screen.findByRole("link", { name: "Add cookies" }));
     const input = await screen.findByLabelText("Add cookies.txt");
     await user.upload(input, new File(["not cookies"], "cookies.txt", { type: "text/plain" }));
@@ -202,7 +206,8 @@ describe("adding", () => {
     expect((await screen.findByText(/That is not a link/)).role).toBe("alert");
     act(() => (document.activeElement as HTMLElement).blur());
     await user.paste(DEPOT);
-    await waitFor(() => expect(router.state.location.search).toMatchObject({ url: DEPOT }));
+    expect(await screen.findByText("Full set at the Eastgate depot")).toBeDefined();
+    expect(router.state.location.href).toBe("/add");
   });
 });
 

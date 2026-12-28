@@ -57,6 +57,15 @@ devices there usually have public addresses, which dlish cannot tell from the in
 
 Locked out? `docker compose exec dlish dlish reset-password`
 
+### Send a link to dlish
+
+In **Settings → Send to dlish**, drag the bookmark to your bookmarks bar or follow the iPhone
+Shortcut steps. On Android, open dlish over HTTPS in Chrome and install the app. Then choose
+**Share → dlish** on a video page. If a site blocks the bookmark, paste the link into dlish.
+
+Sign in if asked. Check the link and choose **Look it up** to see the preview. You still choose
+whether to download or subscribe.
+
 ### Import or rebuild a library
 
 In Everything, choose **Import from disk**. Pick a library and optionally a folder inside it.
