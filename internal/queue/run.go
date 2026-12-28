@@ -112,7 +112,7 @@ func (q *Queue) download(r *run, library model.Library) error {
 		return err
 	}
 	if err := q.readDetails(r, runner); err != nil {
-		return err
+		return q.membersOnly(r, err)
 	}
 	profile, err := q.profile(r.ctx, r.job.ProfileID, library)
 	if err != nil {
@@ -138,9 +138,13 @@ func (q *Queue) download(r *run, library model.Library) error {
 		return runner.Download(r.ctx, request, onProgress)
 	})
 	if err != nil {
+		return q.membersOnly(r, err)
+	}
+	if err := removeLeftovers(dir, result); err != nil {
 		return err
 	}
-	return removeLeftovers(dir, result)
+	q.addArtwork(r, library, dir)
+	return nil
 }
 
 // runnerFor chooses the yt-dlp for a run: the current one, or the one before it if the current one
@@ -192,6 +196,8 @@ func removeLeftovers(dir string, result ytdlp.Result) error {
 // because finishing takes moments and stopping halfway helps nobody.
 func (q *Queue) file(r *run, library model.Library) error {
 	ctx := context.WithoutCancel(r.ctx)
+	q.shelves.RLock()
+	defer q.shelves.RUnlock()
 	r.meter.stage(StageFile)
 	q.Changes.Item(r.job.ItemID)
 	request, err := q.reserve(ctx, r.item, library)
@@ -225,7 +231,7 @@ func (q *Queue) complete(ctx context.Context, r *run, library model.Library, fil
 	for _, file := range filed {
 		if !file.Shared {
 			files = append(files, store.File{LibraryID: library.ID, Path: file.Path, Kind: string(file.Kind),
-				Size: file.Size, ProfileID: cmp.Or(r.job.ProfileID, library.ProfileID)})
+				Size: file.Size, ProfileID: cmp.Or(r.job.ProfileID, library.ProfileID), Found: file.Found})
 		}
 	}
 	return q.Store.CompleteJob(ctx, r.job, library.ID, files)
@@ -312,6 +318,9 @@ func (q *Queue) record(ctx context.Context, r *run, err error) {
 func (q *Queue) succeeded(ctx context.Context, r *run) {
 	slog.Info("filed", "title", r.item.Media.Title, "site", r.job.Site)
 	delete(q.refusals, r.job.Site)
+	if r.item.ShowID != 0 {
+		q.Tidy() // it may have taken the place of an older one
+	}
 	if r.version == "" {
 		return // filing only
 	}

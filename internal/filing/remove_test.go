@@ -1,0 +1,133 @@
+package filing
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	"github.com/jclement/dlish/internal/model"
+)
+
+// filed files the usual download in a library, with prepare called on it first.
+func filed(t *testing.T, req Request, prepare func(model.Library)) (model.Library, Result) {
+	t.Helper()
+	req = stage(t, req, download())
+	if prepare != nil {
+		prepare(req.Library)
+	}
+	result, err := Apply(t.Context(), jobID, req, &memoryJournal{})
+	var already *AlreadyFiledError
+	if errors.As(err, &already) {
+		return req.Library, Result{Files: already.Files}
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return req.Library, result
+}
+
+func own(files []File) []File {
+	return slices.DeleteFunc(slices.Clone(files), func(file File) bool { return file.Shared })
+}
+
+func TestRemove(t *testing.T) {
+	const show, base = "Copper Kettle [UCxxxx]", "Copper Kettle [UCxxxx]/Season 2026/Copper Kettle - S2026E122601 - Descaling [dQx3]"
+	library, result := filed(t, episode(), nil)
+	left, err := Remove(library, own(result.Files))
+	if err != nil || len(left) != 0 {
+		t.Fatalf("left %+v, %v", left, err)
+	}
+	// What the show shares stays, and the empty season goes.
+	tree := readTree(t, library)
+	if len(tree) != 2 || tree[show+"/poster.jpg"] == "" || tree[show+"/tvshow.nfo"] == "" {
+		t.Errorf("tree = %q", tree)
+	}
+	if _, err := os.Stat(filepath.Join(library.Path, filepath.Dir(base))); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the empty season is still there: %v", err)
+	}
+	if left, err := Remove(library, own(result.Files)); err != nil || len(left) != 0 {
+		t.Errorf("again: %+v, %v", left, err)
+	}
+}
+
+func TestRemoveLeavesWhatIsNotOurs(t *testing.T) {
+	const base = "Copper Kettle [UCxxxx]/Season 2026/Copper Kettle - S2026E122601 - Descaling [dQx3]"
+	library, result := filed(t, episode(), nil)
+	writeFile(t, filepath.Join(library.Path, base+".mkv"), "a better copy, put here by a person")
+	writeFile(t, filepath.Join(library.Path, base+".fr.srt"), "a person's own subtitles")
+	left, err := Remove(library, own(result.Files))
+	if err != nil || len(left) != 1 || left[0].Path != base+".mkv" {
+		t.Errorf("left %+v, %v", left, err)
+	}
+	if tree := readTree(t, library); tree[base+".mkv"] == "" || tree[base+".fr.srt"] == "" || tree[base+".jpg"] != "" {
+		t.Errorf("tree = %q", tree)
+	}
+}
+
+// A symlink can lead to a file of someone else's.
+func TestRemoveDoesNotFollowSymlinks(t *testing.T) {
+	library, result := filed(t, episode(), nil)
+	video := filepath.Join(library.Path, result.Files[len(result.Files)-1].Path)
+	elsewhere := filepath.Join(t.TempDir(), "precious")
+	writeFile(t, elsewhere, "the video")
+	if err := errors.Join(os.Remove(video), os.Symlink(elsewhere, video)); err != nil {
+		t.Fatal(err)
+	}
+	if left, err := Remove(library, own(result.Files)); err != nil || len(left) != 1 {
+		t.Errorf("left %+v, %v", left, err)
+	}
+	if _, err := os.Stat(elsewhere); err != nil {
+		t.Error(err)
+	}
+	if left, err := Remove(library, []File{{Path: "../precious", Size: 9}}); err == nil {
+		t.Errorf("a path outside the library was accepted, and left %+v", left)
+	}
+}
+
+// Files that were in the library before dlish came to them are not dlish's to delete.
+func TestFoundFilesStay(t *testing.T) {
+	const base = "Copper Kettle [UCxxxx]/Season 2026/Copper Kettle - S2026E122601 - Descaling [dQx3]"
+	put := func(files map[string]string) func(model.Library) {
+		return func(library model.Library) {
+			for name, content := range files {
+				writeFile(t, filepath.Join(library.Path, base+name), content)
+			}
+		}
+	}
+	info := `{"id":"dQx3","extractor_key":"Youtube"}`
+	for name, test := range map[string]struct {
+		there map[string]string
+		want  int // files left
+	}{
+		"the same video":      {map[string]string{".mkv": "older copy", ".info.json": info}, 2},
+		"sidecars of it":      {map[string]string{".info.json": info, ".en.srt": "corrected"}, 2},
+		"the show's own file": {nil, 0},
+	} {
+		library, result := filed(t, episode(), put(test.there))
+		left, err := Remove(library, own(result.Files))
+		if err != nil || len(left) != test.want {
+			t.Errorf("%s: left %+v, %v", name, left, err)
+		}
+		tree := readTree(t, library)
+		for file, content := range test.there {
+			if tree[base+file] != content {
+				t.Errorf("%s: %s is now %q", name, file, tree[base+file])
+			}
+		}
+	}
+}
+
+func TestRemoveFromAnUnmountedLibrary(t *testing.T) {
+	library, result := filed(t, episode(), nil)
+	if err := os.Remove(filepath.Join(library.Path, MarkerName)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Remove(library, own(result.Files)); !errors.Is(err, ErrNotMounted) {
+		t.Errorf("err = %v", err)
+	}
+	if tree := readTree(t, library); len(tree) != 7 {
+		t.Errorf("tree = %q", tree)
+	}
+}

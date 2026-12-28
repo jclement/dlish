@@ -72,7 +72,46 @@ func exportSetup(ctx context.Context, from *store.Store) (string, error) {
 		out.item("library", libraryNames[rule.LibraryID])
 		exportMatch(out, rule.Match)
 	}
+	if err := exportShows(ctx, from, out, libraryNames, profileNames); err != nil {
+		return "", err
+	}
 	return out.String(), nil
+}
+
+// exportShows writes the subscriptions, and which videos not to fetch again.
+func exportShows(ctx context.Context, from *store.Store, out *yaml, libraries, profiles map[int64]string) error {
+	shows, err := from.ListSubscriptions(ctx)
+	if err != nil {
+		return err
+	}
+	tombstones, err := from.ListTombstones(ctx)
+	if err != nil {
+		return err
+	}
+	out.line("subscriptions:")
+	for _, show := range shows {
+		out.item("url", show.Listing.URL)
+		out.text("title", show.Listing.Title)
+		out.text("library", libraries[show.LibraryID])
+		out.text("profile", profiles[show.ProfileID])
+		out.flag("paused", show.Paused)
+		out.flag("skip_shorts", show.Skip.Shorts)
+		out.flag("skip_replays", show.Skip.Replays)
+		out.flag("skip_members_only", show.Skip.MembersOnly)
+		out.list("skip_words", show.Skip.Words)
+		out.number("skip_shorter_than_seconds", int64(show.Skip.ShorterThan/time.Second))
+		out.number("skip_longer_than_seconds", int64(show.Skip.LongerThan/time.Second))
+		out.number("keep_last", int64(show.Keep.Last))
+		out.number("keep_days", int64(show.Keep.Days))
+	}
+	out.line("tombstones: # deleted or skipped, and not fetched again")
+	for _, one := range tombstones {
+		out.item("extractor", one.Extractor)
+		out.text("id", one.VideoID)
+		out.text("title", one.Title)
+		out.text("state", string(one.State))
+	}
+	return nil
 }
 
 func exportProfile(out *yaml, profile model.Profile) {

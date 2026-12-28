@@ -155,6 +155,9 @@ func (i info) media(asked *url.URL) model.Media {
 		Thumbnail:   i.text("thumbnail"),
 		SizeBytes:   i.size(),
 		AudioExt:    i.audioExt(),
+
+		IsShort:       i.text("media_type") == "short",
+		IsMembersOnly: i.isMembersOnly(),
 	}
 	if media.Artist == "" {
 		media.Artist = i.text("artist")
@@ -185,6 +188,8 @@ func (i info) isSpecial() bool {
 	season, err := strconv.ParseFloat(i.text("season_number"), 64)
 	return err == nil && season == 0
 }
+
+func (i info) isMembersOnly() bool { return i.text("availability") == "subscriber_only" }
 
 func (i info) liveStatus() model.LiveStatus {
 	status := model.LiveStatus(i.text("live_status"))
@@ -318,6 +323,7 @@ func (i info) listing(asked *url.URL) model.Listing {
 		listing.Source = model.SourceChannel
 		listing.ID = i.text("channel_id", "id")
 		listing.Title = i.text("channel", "title", "id")
+		listing.Poster, listing.Fanart = i.picture("avatar_uncropped"), i.picture("banner_uncropped")
 	}
 	if listing.ID != "" {
 		listing.ID = model.VideoID(listing.Extractor, listing.ID, listing.URL)
@@ -399,6 +405,11 @@ func (i info) listingEntry() model.ListingEntry {
 		Season:    i.episodeNumber("season_number"),
 		Episode:   i.episodeNumber("episode_number"),
 		IsSpecial: i.isSpecial(),
+
+		// YouTube's lists link to a Short by an address of its own.
+		IsShort:       i.extractor() == "youtube" && strings.Contains(link, "/shorts/"),
+		LiveStatus:    i.liveStatus(),
+		IsMembersOnly: i.isMembersOnly(),
 	}
 }
 
@@ -415,6 +426,16 @@ func (i info) thumbnail() string {
 	}
 	if all := i.objects("thumbnails"); len(all) > 0 {
 		return all[len(all)-1].text("url")
+	}
+	return ""
+}
+
+// picture returns the address of one of "thumbnails" by its name.
+func (i info) picture(name string) string {
+	for _, picture := range i.objects("thumbnails") {
+		if picture.text("id") == name {
+			return picture.text("url")
+		}
 	}
 	return ""
 }

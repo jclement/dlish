@@ -17,6 +17,7 @@ import (
 
 	"github.com/jclement/dlish/internal/feed"
 	"github.com/jclement/dlish/internal/model"
+	"github.com/jclement/dlish/internal/picture"
 	"github.com/jclement/dlish/internal/store"
 	"github.com/jclement/dlish/internal/updater"
 	"github.com/jclement/dlish/internal/ytdlp"
@@ -75,7 +76,10 @@ type Queue struct {
 	refusals   map[string]int // how often in a row each site wanted a signed-in account; needs control
 	wake       chan struct{}
 	wakeChecks chan struct{}
-	workers    sync.WaitGroup
+	wakeTidy   chan struct{}
+	// shelves is held for reading while files go into a library, and for writing while some are deleted.
+	shelves sync.RWMutex
+	workers sync.WaitGroup
 
 	mu       sync.Mutex // guards the fields below
 	runs     map[int64]*run
@@ -85,12 +89,13 @@ type Queue struct {
 	stopping bool
 	checking int64 // the subscription being checked, or zero
 
-	readFeed func(ctx context.Context, channelID string) ([]model.ListingEntry, error)
-	trial    trial
-	updates  updates
-	health   health
-	crashAt  func(stage string) // replaced in tests, to die at a chosen moment
-	schedule schedule
+	readFeed    func(ctx context.Context, channelID string) ([]model.ListingEntry, error)
+	readPicture func(ctx context.Context, link string) ([]byte, error)
+	trial       trial
+	updates     updates
+	health      health
+	crashAt     func(stage string) // replaced in tests, to die at a chosen moment
+	schedule    schedule
 }
 
 // New prepares a queue and reads whether it is paused. Call Run to start it.
@@ -99,7 +104,7 @@ func New(ctx context.Context, cfg Config) (*Queue, error) {
 		cfg.Gap = func() time.Duration { return 5*time.Second + rand.N(5*time.Second) }
 	}
 	q := &Queue{
-		Config: cfg, Changes: newChanges(), wake: make(chan struct{}, 1), wakeChecks: make(chan struct{}, 1),
+		Config: cfg, Changes: newChanges(), wake: make(chan struct{}, 1), wakeChecks: make(chan struct{}, 1), wakeTidy: make(chan struct{}, 1),
 		refusals: map[string]int{}, runs: map[int64]*run{}, siteFree: map[string]time.Time{},
 		crashAt: func(string) {}, schedule: defaultSchedule,
 	}
@@ -108,6 +113,11 @@ func New(ctx context.Context, cfg Config) (*Queue, error) {
 		return nil, err
 	}
 	q.readFeed = feeds.Read
+	pictures, err := picture.New(cfg.Runner.ProxyURL)
+	if err != nil {
+		return nil, err
+	}
+	q.readPicture = pictures.Fetch
 	paused, err := cfg.Store.GetSetting(ctx, settingPaused, "false")
 	if err != nil {
 		return nil, err
@@ -139,6 +149,7 @@ func (q *Queue) Run(ctx context.Context) error {
 	q.workers.Go(func() { q.watchLibraries(background) })
 	q.workers.Go(func() { q.updateDaily(background) })
 	q.workers.Go(func() { q.checkShows(background) })
+	q.workers.Go(func() { q.keepTidy(background) })
 	for ctx.Err() == nil {
 		next := q.fill(ctx)
 		select {

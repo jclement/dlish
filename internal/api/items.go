@@ -273,6 +273,24 @@ func (s *Server) getItem(_ http.ResponseWriter, r *http.Request) (any, error) {
 	return s.itemByID(r.Context(), id)
 }
 
+func (s *Server) deleteItem(_ http.ResponseWriter, r *http.Request) (any, error) {
+	id, err := pathID(r)
+	if err != nil {
+		return nil, err
+	}
+	ctx := context.WithoutCancel(r.Context())
+	deleted, err := s.Queue.Delete(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	item, err := s.Store.GetItem(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	shown, err := s.showItem(ctx, item)
+	return DeletedItem{Item: shown, Left: append([]string{}, deleted.Left...), Problem: deleted.Problem}, err
+}
+
 func (s *Server) postItem(_ http.ResponseWriter, r *http.Request) (any, error) {
 	wanted, err := decode[AddRequest](r)
 	if err != nil {

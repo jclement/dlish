@@ -1,0 +1,77 @@
+// Deleting a filed video. Everything here errs on the side of leaving a file.
+package filing
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+
+	"github.com/jclement/dlish/internal/model"
+)
+
+// Remove deletes the files of one video from a library, and the folders that this leaves empty. files
+// must come from Apply. A file that dlish did not write, or that has changed since, stays, and so does
+// everything else in the folder: those left are returned. One that is gone already is no error.
+//
+// It returns ErrNotMounted, and touches nothing, if the library is not there. After any other error it
+// can be called again.
+func Remove(library model.Library, files []File) (left []File, err error) {
+	root, err := openLibrary(library)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	folders := map[string]bool{}
+	for _, file := range files {
+		info, err := root.Lstat(file.Path)
+		if errors.Is(err, fs.ErrNotExist) {
+			folders[path.Dir(file.Path)] = true
+			continue
+		}
+		if err != nil {
+			return left, fmt.Errorf("looking at %s: %w", file.Path, err)
+		}
+		if file.Found || file.Shared || !info.Mode().IsRegular() || info.Size() != file.Size {
+			left = append(left, file)
+			continue
+		}
+		if err := root.Remove(file.Path); err != nil {
+			return left, fmt.Errorf("deleting %s: %w", file.Path, err)
+		}
+		folders[path.Dir(file.Path)] = true
+	}
+	for folder := range folders {
+		removeEmpty(root, folder)
+	}
+	return left, nil
+}
+
+// removeEmpty deletes a folder if nothing is in it. The disk itself refuses to delete one that holds
+// anything, so there is no gap between looking and deleting.
+func removeEmpty(root *os.Root, folder string) {
+	if folder == "." || folder == stagingRoot {
+		return
+	}
+	if info, err := root.Lstat(folder); err == nil && info.IsDir() {
+		_ = root.Remove(folder)
+	}
+}
+
+// HasArtwork reports whether a show's folder has a picture of a name, "poster" or "fanart", of any type.
+func HasArtwork(library model.Library, showFolder, name string) (bool, error) {
+	root, err := openLibrary(library)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = root.Close() }()
+	for _, extension := range imageExtensions {
+		if _, err := root.Lstat(path.Join(showFolder, name+"."+extension)); err == nil {
+			return true, nil
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return false, fmt.Errorf("looking for artwork: %w", err)
+		}
+	}
+	return false, nil
+}

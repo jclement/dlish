@@ -203,8 +203,13 @@ func (s *Server) postPreview(_ http.ResponseWriter, r *http.Request) (any, error
 	if pick.Check(len(found.probe.Listing.Entries), pick.What == queue.PickNone) != nil {
 		return answer, nil
 	}
-	count, err := s.Queue.CountPick(r.Context(), *found.probe.Listing, pick)
-	answer.Picked = &PickCount{New: count.New, IsLimit: count.IsLimit, Have: count.Have, Queued: count.Queued, Removed: count.Removed}
+	skip, err := readSkip(wanted.Skip)
+	if err != nil {
+		return nil, err
+	}
+	count, err := s.Queue.CountPick(r.Context(), *found.probe.Listing, pick, skip)
+	answer.Picked = &PickCount{New: count.New, IsLimit: count.IsLimit, Have: count.Have, Queued: count.Queued, Removed: count.Removed,
+		Skipped: count.Skipped}
 	return answer, err
 }
 

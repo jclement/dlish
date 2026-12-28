@@ -68,6 +68,11 @@ export interface Media {
   StartsAt: string; // scheduled start of an upcoming stream; zero otherwise
   Thumbnail: string;
   SizeBytes: number /* int64 */; // estimate; zero when unknown
+  IsShort: boolean; // one of YouTube's Shorts
+  /**
+   * IsMembersOnly is set for a video only paying members may watch, whether or not dlish may.
+   */
+  IsMembersOnly: boolean;
   /**
    * AudioExt is the file type an audio-only download would have, such as "opus". Empty when unknown.
    */
@@ -86,6 +91,14 @@ export interface Listing {
   ChannelID: string;
   Source: Source; // SourceChannel or SourcePlaylist
   Thumbnail: string;
+  /**
+   * Poster and Fanart are a channel's own pictures. Empty when the site gives none.
+   */
+  Poster: string;
+  /**
+   * Poster and Fanart are a channel's own pictures. Empty when the site gives none.
+   */
+  Fanart: string;
   Entries: ListingEntry[];
 }
 /**
@@ -113,6 +126,12 @@ export interface ListingEntry {
    */
   Episode: number /* int */;
   IsSpecial: boolean;
+  /**
+   * IsShort, LiveStatus and IsMembersOnly are as in Media. A listing often does not say.
+   */
+  IsShort: boolean;
+  LiveStatus: LiveStatus;
+  IsMembersOnly: boolean;
   /**
    * Tab tells apart the lists a channel is made of, such as its videos and its streams.
    */
@@ -237,4 +256,22 @@ export interface Progress {
   Total: number /* int64 */; // zero when unknown
   Speed: number /* float64 */; // bytes per second
   ETA: number;
+}
+
+//////////
+// source: skip.go
+/*
+What a subscription leaves out.
+*/
+
+/**
+ * Skip says which videos of a subscription are not wanted. The zero value leaves out none.
+ */
+export interface Skip {
+  shorts?: boolean;
+  replays?: boolean; // of live streams
+  members_only?: boolean;
+  words?: string[]; // in the title; a phrase counts as one
+  shorter_than?: number;
+  longer_than?: number;
 }

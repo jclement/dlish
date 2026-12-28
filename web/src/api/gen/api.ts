@@ -107,6 +107,24 @@ export interface PreviewRequest {
    * Pick asks what a choice of videos from a listing would come to.
    */
   pick?: Pick;
+  /**
+   * Skip is what a subscription would leave out. Leave it out for a download that happens once.
+   */
+  skip?: Skip;
+}
+/**
+ * Skip is what a subscription leaves out. Zero values leave out nothing.
+ */
+export interface Skip {
+  shorts: boolean;
+  replays: boolean; // of live streams
+  members_only: boolean;
+  /**
+   * Words are words or phrases in the title. Case does not matter, and only whole words count.
+   */
+  words: string[];
+  shorter_than_seconds: number /* int64 */;
+  longer_than_seconds: number /* int64 */;
 }
 /**
  * Pick is a choice of videos from a listing.
@@ -126,12 +144,13 @@ export interface Pick {
 export interface PickCount {
   new: number /* int */; // to download
   /**
-   * IsLimit means it may be fewer, as some videos show their date only on their own page.
+   * IsLimit means it may be fewer, as some videos show their date or length only on their own page.
    */
   is_limit: boolean;
   have: number /* int */;
   queued: number /* int */;
   removed: number /* int */; // deleted or skipped before; they stay that way
+  skipped: number /* int */; // left out by PreviewRequest.Skip
 }
 /**
  * Lookup is the answer. Exactly one of Media and Listing is set.
@@ -257,6 +276,7 @@ export interface AddShowRequest {
   profile_id?: number /* int64 */; // zero uses the library's
   subscribe: boolean;
   pick: Pick;
+  skip?: Skip; // only for a subscription
 }
 /**
  * AddedShow is what came of it.
@@ -277,6 +297,9 @@ export interface Subscription {
   library_id: number /* int64 */; // for new videos; zero if that library is gone
   profile_id: number /* int64 */; // zero uses the library's
   paused: boolean;
+  skip: Skip;
+  keep_last: number /* int */; // keeps this many of its newest videos; zero keeps all
+  keep_days: number /* int */; // keeps videos for so long after they arrive; zero is for ever
   checking: boolean; // now
   checked_at?: string;
   next_check_at?: string;
@@ -306,12 +329,31 @@ export interface Subscription {
   latest: Item[];
 }
 /**
- * SubscriptionChange is what can be changed about a subscription. Videos already filed stay put.
+ * SubscriptionChange is what can be changed about a subscription. It replaces every setting. Videos
+ * already filed stay put, but those beyond keep_last or keep_days are deleted; ask first what that
+ * comes to, with KeepRequest.
  */
 export interface SubscriptionChange {
   library_id: number /* int64 */;
   profile_id: number /* int64 */;
   paused: boolean;
+  skip: Skip;
+  keep_last: number /* int */;
+  keep_days: number /* int */;
+}
+/**
+ * KeepRequest asks what a subscription would delete if it kept only so much. It changes nothing.
+ */
+export interface KeepRequest {
+  keep_last: number /* int */;
+  keep_days: number /* int */;
+}
+/**
+ * KeepPreview is the answer.
+ */
+export interface KeepPreview {
+  count: number /* int */;
+  size_bytes: number /* int64 */;
 }
 /**
  * Item is a video dlish knows, with its unfinished job if there is one.
@@ -325,6 +367,20 @@ export interface Item {
   added_at: string;
   files: File[];
   job?: Job;
+}
+/**
+ * DeletedItem is what came of deleting a video. Its entry stays, so that it is not fetched again.
+ */
+export interface DeletedItem {
+  item: Item;
+  /**
+   * Left are files that stay, because dlish did not write them or they have changed since.
+   */
+  left: string[];
+  /**
+   * Problem is a sentence if files could not be deleted yet. dlish tries again by itself.
+   */
+  problem?: string;
 }
 /**
  * File is one file on disk, as an absolute path in the container.

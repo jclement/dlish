@@ -115,7 +115,7 @@ func TestFirstStart(t *testing.T) {
 
 func TestConnectionSettings(t *testing.T) {
 	s, _ := openTest(t)
-	for pragma, want := range map[string]string{"journal_mode": "wal", "foreign_keys": "1", "synchronous": "2", "user_version": "2"} {
+	for pragma, want := range map[string]string{"journal_mode": "wal", "foreign_keys": "1", "synchronous": "2", "user_version": "3"} {
 		var got string
 		must(t, s.db.QueryRow("PRAGMA "+pragma).Scan(&got))
 		if got != want {

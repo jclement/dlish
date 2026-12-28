@@ -94,6 +94,19 @@ type PreviewRequest struct {
 	LibraryID int64 `json:"library_id"`
 	// Pick asks what a choice of videos from a listing would come to.
 	Pick *Pick `json:"pick,omitempty"`
+	// Skip is what a subscription would leave out. Leave it out for a download that happens once.
+	Skip *Skip `json:"skip,omitempty"`
+}
+
+// Skip is what a subscription leaves out. Zero values leave out nothing.
+type Skip struct {
+	Shorts      bool `json:"shorts"`
+	Replays     bool `json:"replays"` // of live streams
+	MembersOnly bool `json:"members_only"`
+	// Words are words or phrases in the title. Case does not matter, and only whole words count.
+	Words              []string `json:"words"`
+	ShorterThanSeconds int64    `json:"shorter_than_seconds"`
+	LongerThanSeconds  int64    `json:"longer_than_seconds"`
 }
 
 // Pick is a choice of videos from a listing.
@@ -108,11 +121,12 @@ type Pick struct {
 // PickCount is what a choice comes to, so that a button can say it.
 type PickCount struct {
 	New int `json:"new"` // to download
-	// IsLimit means it may be fewer, as some videos show their date only on their own page.
+	// IsLimit means it may be fewer, as some videos show their date or length only on their own page.
 	IsLimit bool `json:"is_limit"`
 	Have    int  `json:"have"`
 	Queued  int  `json:"queued"`
 	Removed int  `json:"removed"` // deleted or skipped before; they stay that way
+	Skipped int  `json:"skipped"` // left out by PreviewRequest.Skip
 }
 
 // Lookup is the answer. Exactly one of Media and Listing is set.
@@ -215,6 +229,7 @@ type AddShowRequest struct {
 	ProfileID int64  `json:"profile_id,omitempty"` // zero uses the library's
 	Subscribe bool   `json:"subscribe"`
 	Pick      Pick   `json:"pick"`
+	Skip      *Skip  `json:"skip,omitempty"` // only for a subscription
 }
 
 // AddedShow is what came of it.
@@ -233,7 +248,10 @@ type Subscription struct {
 	LibraryID int64        `json:"library_id"` // for new videos; zero if that library is gone
 	ProfileID int64        `json:"profile_id"` // zero uses the library's
 	Paused    bool         `json:"paused"`
-	Checking  bool         `json:"checking"` // now
+	Skip      Skip         `json:"skip"`
+	KeepLast  int          `json:"keep_last"` // keeps this many of its newest videos; zero keeps all
+	KeepDays  int          `json:"keep_days"` // keeps videos for so long after they arrive; zero is for ever
+	Checking  bool         `json:"checking"`  // now
 	CheckedAt *time.Time   `json:"checked_at,omitempty"`
 	NextCheck *time.Time   `json:"next_check_at,omitempty"`
 	// EveryHours is how often it is checked.
@@ -252,11 +270,28 @@ type Subscription struct {
 	Latest []Item `json:"latest"`
 }
 
-// SubscriptionChange is what can be changed about a subscription. Videos already filed stay put.
+// SubscriptionChange is what can be changed about a subscription. It replaces every setting. Videos
+// already filed stay put, but those beyond keep_last or keep_days are deleted; ask first what that
+// comes to, with KeepRequest.
 type SubscriptionChange struct {
 	LibraryID int64 `json:"library_id"`
 	ProfileID int64 `json:"profile_id"`
 	Paused    bool  `json:"paused"`
+	Skip      Skip  `json:"skip"`
+	KeepLast  int   `json:"keep_last"`
+	KeepDays  int   `json:"keep_days"`
+}
+
+// KeepRequest asks what a subscription would delete if it kept only so much. It changes nothing.
+type KeepRequest struct {
+	KeepLast int `json:"keep_last"`
+	KeepDays int `json:"keep_days"`
+}
+
+// KeepPreview is the answer.
+type KeepPreview struct {
+	Count     int   `json:"count"`
+	SizeBytes int64 `json:"size_bytes"`
 }
 
 // ---- Items and jobs ----
@@ -271,6 +306,15 @@ type Item struct {
 	AddedAt     time.Time       `json:"added_at"`
 	Files       []File          `json:"files"`
 	Job         *Job            `json:"job,omitempty"`
+}
+
+// DeletedItem is what came of deleting a video. Its entry stays, so that it is not fetched again.
+type DeletedItem struct {
+	Item Item `json:"item"`
+	// Left are files that stay, because dlish did not write them or they have changed since.
+	Left []string `json:"left"`
+	// Problem is a sentence if files could not be deleted yet. dlish tries again by itself.
+	Problem string `json:"problem,omitempty"`
 }
 
 // File is one file on disk, as an absolute path in the container.

@@ -9,6 +9,7 @@ type Changes struct {
 	items  map[int64]bool
 	status bool
 	shows  bool
+	setup  bool
 	reload bool
 	signal chan struct{}
 }
@@ -41,6 +42,14 @@ func (c *Changes) Shows() {
 	c.ring()
 }
 
+// Setup records that something in the exported setup changed: a subscription, or a deleted video.
+func (c *Changes) Setup() {
+	c.mu.Lock()
+	c.setup = true
+	c.mu.Unlock()
+	c.ring()
+}
+
 // Reload records a change that only reading everything again can show, such as an item that is gone.
 func (c *Changes) Reload() {
 	c.mu.Lock()
@@ -61,19 +70,19 @@ func (c *Changes) Ready() <-chan struct{} { return c.signal }
 
 // Changed is what to look at again.
 type Changed struct {
-	Items                 []int64
-	Status, Shows, Reload bool
+	Items                        []int64
+	Status, Shows, Setup, Reload bool
 }
 
 // Take returns and forgets what changed since the last call.
 func (c *Changes) Take() Changed {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	taken := Changed{Status: c.status, Shows: c.shows, Reload: c.reload}
+	taken := Changed{Status: c.status, Shows: c.shows, Setup: c.setup, Reload: c.reload}
 	for id := range c.items {
 		taken.Items = append(taken.Items, id)
 	}
 	clear(c.items)
-	c.status, c.shows, c.reload = false, false, false
+	c.status, c.shows, c.setup, c.reload = false, false, false, false
 	return taken
 }

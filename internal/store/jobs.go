@@ -395,8 +395,8 @@ func (s *Store) CompleteJob(ctx context.Context, job Job, libraryID int64, files
 		if err := replaceFiles(ctx, tx, job.ItemID, files); err != nil {
 			return err
 		}
-		if err := execOne(ctx, tx, "UPDATE item SET state = 'have', library_id = ?, updated_at = ? WHERE id = ?",
-			libraryID, s.now().UnixMilli(), job.ItemID); err != nil {
+		if err := execOne(ctx, tx, "UPDATE item SET state = 'have', library_id = ?, arrived_at = ?, updated_at = ? WHERE id = ?",
+			libraryID, s.now().UnixMilli(), s.now().UnixMilli(), job.ItemID); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, "DELETE FROM filing_journal WHERE job_id = ?", job.ID)
@@ -461,7 +461,7 @@ func (s *Store) MoveUp(ctx context.Context, itemID int64) error {
 			return ErrNotFound
 		}
 		now := s.now().UnixMilli()
-		if err := execOne(ctx, tx, "UPDATE item SET not_before = NULL, updated_at = ? WHERE id = ?", now, itemID); err != nil {
+		if err := execOne(ctx, tx, "UPDATE item SET not_before = NULL, asked = 1, updated_at = ? WHERE id = ?", now, itemID); err != nil {
 			return err
 		}
 		if err := execOne(ctx, tx, "UPDATE job SET priority = ?, updated_at = ? WHERE id = ?", PriorityPasted, now, job.ID); err != nil {

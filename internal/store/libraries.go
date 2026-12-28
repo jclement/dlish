@@ -153,6 +153,7 @@ func (s *Store) DeleteLibrary(ctx context.Context, id int64) error {
 		var isDefault, isUsed bool
 		if err := tx.QueryRowContext(ctx, `SELECT is_default, EXISTS (
 				SELECT 1 FROM item WHERE library_id = library.id AND state IN ('wanted', 'have', 'missing'))
+				OR EXISTS (SELECT 1 FROM file WHERE library_id = library.id)
 				OR EXISTS (SELECT 1 FROM show WHERE library_id = library.id AND subscribed = 1)
 			FROM library WHERE id = ?`, id).Scan(&isDefault, &isUsed); err != nil {
 			return translate(err)

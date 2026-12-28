@@ -37,6 +37,7 @@ type File struct {
 	Kind   FileKind
 	Size   int64
 	Shared bool // belongs to the show, not to this video
+	Found  bool // dlish did not write it, or someone has changed it since. Remove leaves it alone
 }
 
 // Result is what Apply did.
@@ -154,7 +155,7 @@ func (f *filer) confirmAll(entry *journalEntry) (allThere bool, err error) {
 		if !inPlace && move.Kind != FileMedia && (isGone || isRewritten) {
 			allThere = false
 			if err == nil {
-				move.Size = info.Size()
+				move.Size, move.Found = info.Size(), true
 				present = append(present, move)
 			}
 			continue
@@ -173,7 +174,7 @@ func (f *filer) confirmAll(entry *journalEntry) (allThere bool, err error) {
 func (e journalEntry) result() Result {
 	result := Result{ShowFolder: e.ShowFolder, Rejected: e.Rejected}
 	for _, move := range e.Moves {
-		result.Files = append(result.Files, File{Path: move.To, Kind: move.Kind, Size: move.Size, Shared: move.Shared})
+		result.Files = append(result.Files, File{Path: move.To, Kind: move.Kind, Size: move.Size, Shared: move.Shared, Found: move.Found})
 	}
 	return result
 }
@@ -400,7 +401,7 @@ func (f *filer) describe(folder, base string, names []string) []File {
 		if !known || err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		files = append(files, File{Path: path.Join(folder, name), Kind: kind, Size: info.Size()})
+		files = append(files, File{Path: path.Join(folder, name), Kind: kind, Size: info.Size(), Found: true})
 	}
 	slices.SortStableFunc(files, func(a, b File) int {
 		return boolToInt(a.Kind == FileMedia) - boolToInt(b.Kind == FileMedia)
@@ -494,6 +495,7 @@ func (f *filer) settle(from string, move *Move, staged, existing fs.FileInfo, ma
 		}
 	}
 	if move.KeepExisting {
+		move.Found = true
 		return nil // the staged copy goes when staging does
 	}
 	return ErrCollision
@@ -535,6 +537,7 @@ func (f *filer) moveInto(from string, move *Move) error {
 // same show writing the shared tvshow.nfo.
 func (f *filer) lostRace(move *Move) error {
 	if move.KeepExisting {
+		move.Found = true
 		return nil
 	}
 	return ErrCollision

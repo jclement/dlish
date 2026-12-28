@@ -228,7 +228,6 @@ func (s *Server) readRule(r *http.Request) (model.Rule, error) {
 	if err != nil {
 		return model.Rule{}, err
 	}
-	const longest = int64(1<<63-1) / int64(time.Second)
 	match := given.Match
 	if match.LongerThanSeconds < 0 || match.ShorterThanSeconds < 0 ||
 		match.LongerThanSeconds > longest || match.ShorterThanSeconds > longest {

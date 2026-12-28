@@ -178,6 +178,7 @@ func (q *Queue) wantAgain(ctx context.Context, item store.Item, media model.Medi
 	} else if err != nil {
 		return item, err
 	}
+	q.Changes.Setup() // it may have been a tombstone
 	if err := q.Store.UpdateItemMedia(ctx, item.ID, media); err != nil {
 		return item, err
 	}

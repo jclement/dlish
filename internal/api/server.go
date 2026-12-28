@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jclement/dlish/internal/picture"
 	"github.com/jclement/dlish/internal/queue"
 	"github.com/jclement/dlish/internal/store"
 	"github.com/jclement/dlish/internal/updater"
@@ -38,23 +39,23 @@ type Config struct {
 // Server answers HTTP. Create one with New and keep Run going while it is in use.
 type Server struct {
 	Config
-	hub        *hub
-	lookups    *lookups
-	logins     *loginLimit
-	thumbnails *thumbnails
-	origins    *http.CrossOriginProtection
-	export     exporter
+	hub      *hub
+	lookups  *lookups
+	logins   *loginLimit
+	pictures *picture.Fetcher
+	origins  *http.CrossOriginProtection
+	export   exporter
 }
 
 // New prepares a server.
 func New(cfg Config) (*Server, error) {
-	pictures, err := newThumbnails(cfg.Proxy.URL())
+	pictures, err := picture.New(cfg.Proxy.URL())
 	if err != nil {
 		return nil, err
 	}
 	return &Server{
 		Config: cfg, hub: newHub(), lookups: newLookups(cfg.Queue.Probe), logins: newLoginLimit(),
-		thumbnails: pictures, origins: http.NewCrossOriginProtection(),
+		pictures: pictures, origins: http.NewCrossOriginProtection(),
 	}, nil
 }
 
@@ -102,6 +103,7 @@ func (s *Server) routes() []route {
 		{method: "GET", path: "/items", answer: s.getItems},
 		{method: "POST", path: "/items", answer: s.postItem},
 		{method: "GET", path: "/items/{id}", answer: s.getItem},
+		{method: "DELETE", path: "/items/{id}", answer: s.deleteItem},
 		{method: "POST", path: "/jobs/{id}/retry", answer: s.postRetry},
 		{method: "POST", path: "/jobs/{id}/cancel", answer: s.postCancel},
 		{method: "POST", path: "/sites/{site}/retry", answer: s.postSignInRetry},
@@ -114,6 +116,7 @@ func (s *Server) routes() []route {
 		{method: "PUT", path: "/subscriptions/{id}", answer: s.putSubscription},
 		{method: "DELETE", path: "/subscriptions/{id}", answer: s.deleteSubscription},
 		{method: "POST", path: "/subscriptions/{id}/check", answer: s.postCheck},
+		{method: "POST", path: "/subscriptions/{id}/keep-preview", answer: s.postKeepPreview},
 
 		{method: "GET", path: "/libraries", answer: s.getLibraries},
 		{method: "POST", path: "/libraries", answer: s.postLibrary},

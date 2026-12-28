@@ -133,11 +133,12 @@ func TestSiteKeepsMeaningfulSubdomain(t *testing.T) {
 
 const channelJSON = `{"_type": "playlist", "extractor_key": "YoutubeTab", "id": "@kettle", "uploader_id": "@kettle",
 	"channel_id": "UCxxxx", "channel": "Copper Kettle", "title": "Copper Kettle - Home",
-	"webpage_url": "https://www.youtube.com/@kettle", "thumbnails": [{"url": "https://i.test/s"}, {"url": "https://i.test/l"}],
+	"webpage_url": "https://www.youtube.com/@kettle", "thumbnails": [{"url": "https://i.test/s"}, {"url": "https://i.test/p", "id": "avatar_uncropped"},
+		{"url": "https://i.test/f", "id": "banner_uncropped"}, {"url": "https://i.test/l"}],
 	"entries": [
 		{"_type": "playlist", "entries": [
 			{"_type": "url", "ie_key": "Youtube", "id": "a", "url": "https://www.youtube.com/watch?v=a", "title": "A", "duration": 60},
-			{"_type": "url", "ie_key": "Youtube", "id": "b", "url": "https://www.youtube.com/watch?v=b", "title": null}]},
+			{"_type": "url", "ie_key": "Youtube", "id": "b", "url": "https://www.youtube.com/shorts/b", "title": null}]},
 		{"_type": "playlist", "entries": [
 			{"_type": "url", "ie_key": "Youtube", "id": "a", "url": "https://www.youtube.com/watch?v=a", "title": "A"},
 			{"_type": "url", "ie_key": "Youtube", "id": "x", "url": "file:///etc/passwd"}, null]}]}`
@@ -161,16 +162,28 @@ func TestListingEntryDetails(t *testing.T) {
 	}
 }
 
+func TestWhatSkipsGoBy(t *testing.T) {
+	entry := mustParse(t, `{"_type": "url", "ie_key": "Youtube", "id": "a", "url": "https://www.youtube.com/watch?v=a",
+		"live_status": "was_live", "availability": "subscriber_only"}`).listingEntry()
+	if entry.LiveStatus != model.LiveWas || !entry.IsMembersOnly || entry.IsShort {
+		t.Errorf("entry: %+v", entry)
+	}
+	media := mediaFrom(t, "https://www.youtube.com/watch?v=a", `{"media_type": "short", "availability": "public"}`)
+	if !media.IsShort || media.IsMembersOnly {
+		t.Errorf("media: %+v", media)
+	}
+}
+
 func TestChannelListing(t *testing.T) {
 	asked, _ := ParseURL("https://www.youtube.com/@kettle")
 	got := mustParse(t, channelJSON).listing(asked)
 	want := model.Listing{
 		Extractor: "youtubetab", ID: "UCxxxx", URL: "https://www.youtube.com/@kettle", Site: "youtube.com",
 		Title: "Copper Kettle", Channel: "Copper Kettle", ChannelID: "UCxxxx", Source: model.SourceChannel,
-		Thumbnail: "https://i.test/l",
+		Thumbnail: "https://i.test/l", Poster: "https://i.test/p", Fanart: "https://i.test/f",
 		Entries: []model.ListingEntry{
-			{Extractor: "youtube", ID: "a", URL: "https://www.youtube.com/watch?v=a", Title: "A", Duration: time.Minute, Tab: 1},
-			{Extractor: "youtube", ID: "b", URL: "https://www.youtube.com/watch?v=b", Title: "b", Tab: 1},
+			{Extractor: "youtube", ID: "a", URL: "https://www.youtube.com/watch?v=a", Title: "A", Duration: time.Minute, Tab: 1, LiveStatus: model.LiveNone},
+			{Extractor: "youtube", ID: "b", URL: "https://www.youtube.com/shorts/b", Title: "b", Tab: 1, LiveStatus: model.LiveNone, IsShort: true},
 		},
 	}
 	if !reflect.DeepEqual(got, want) {

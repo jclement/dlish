@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"testing"
+
+	"github.com/jclement/dlish/internal/picture"
 )
 
 func TestThumbnails(t *testing.T) {
@@ -23,7 +25,7 @@ func TestThumbnails(t *testing.T) {
 			w.Header().Set("Content-Type", "image/png")
 			_, _ = io.WriteString(w, `<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`)
 		case "/large":
-			_, _ = w.Write(append(jpeg, make([]byte, thumbnailMax)...))
+			_, _ = w.Write(append(jpeg, make([]byte, picture.MaxBytes)...))
 		case "/away":
 			http.Redirect(w, r, "file:///etc/passwd", http.StatusFound)
 		case "/private":

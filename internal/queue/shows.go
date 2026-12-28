@@ -80,8 +80,8 @@ func (p Pick) Check(count int, subscribe bool) error {
 }
 
 // apply marks what is wanted and returns every entry in the order to download: newest first for a
-// channel, and the list's own order for a playlist.
-func (p Pick) apply(listing model.Listing) []store.Entry {
+// channel, and the list's own order for a playlist. The newest are counted without what skip leaves out.
+func (p Pick) apply(listing model.Listing, skip model.Skip) []store.Entry {
 	entries := make([]store.Entry, len(listing.Entries))
 	for i, entry := range listing.Entries {
 		entries[i] = store.Entry{ListingEntry: entry, JobSite: jobSite(entry, listing)}
@@ -90,15 +90,18 @@ func (p Pick) apply(listing model.Listing) []store.Entry {
 	switch p.What {
 	case PickAll:
 		for i := range entries {
-			entries[i].Wanted = true
+			entries[i].Wanted = !skip.Entry(entries[i].ListingEntry)
 		}
 	case PickNewest:
-		for _, at := range newest[:min(p.Newest, len(newest))] {
-			entries[at].Wanted = true
+		left := p.Newest
+		for _, at := range newest {
+			if left > 0 && !skip.Entry(listing.Entries[at]) {
+				entries[at].Wanted, left = true, left-1
+			}
 		}
 	case PickSince:
-		for i := range entries {
-			entries[i].Wanted, entries[i].NotBefore = !isBefore(entries[i].ListingEntry, p.Since), p.Since
+		for i, entry := range listing.Entries {
+			entries[i].Wanted, entries[i].NotBefore = !isBefore(entry, p.Since) && !skip.Entry(entry), p.Since
 		}
 	case PickChosen:
 		for _, at := range p.Chosen {
@@ -148,25 +151,31 @@ func jobSite(entry model.ListingEntry, listing model.Listing) string {
 // Count is what a choice comes to.
 type Count struct {
 	New, Have, Queued, Removed int
-	// IsLimit means New may turn out lower, because some videos show their date only on their own page.
+	Skipped                    int // left out by the subscription
+	// IsLimit means New may turn out lower, because some videos show their date or length only on their
+	// own page.
 	IsLimit bool
 }
 
 // CountPick says what adding a listing with a choice would do now.
-func (q *Queue) CountPick(ctx context.Context, listing model.Listing, pick Pick) (Count, error) {
+func (q *Queue) CountPick(ctx context.Context, listing model.Listing, pick Pick, skip model.Skip) (Count, error) {
 	var count Count
 	known, err := q.Store.KnownEntries(ctx, listing.Entries)
 	if err != nil {
 		return count, err
 	}
-	for _, entry := range pick.apply(listing) {
+	hasLength := skip.ShorterThan > 0 || skip.LongerThan > 0
+	count.Skipped = countWanted(pick.apply(listing, model.Skip{}))
+	for _, entry := range pick.apply(listing, skip) {
 		if !entry.Wanted {
 			continue
 		}
+		count.Skipped--
 		switch found, isKnown := known[entry.Key()]; {
 		case !isKnown:
 			count.New++
-			count.IsLimit = count.IsLimit || pick.What == PickSince && (entry.PublishedAt.IsZero() || entry.IsRough)
+			count.IsLimit = count.IsLimit || pick.What == PickSince && (entry.PublishedAt.IsZero() || entry.IsRough) ||
+				hasLength && entry.Duration == 0
 		case found.State == model.ItemHave:
 			count.Have++
 		case found.Open:
@@ -178,6 +187,16 @@ func (q *Queue) CountPick(ctx context.Context, listing model.Listing, pick Pick)
 	return count, nil
 }
 
+func countWanted(entries []store.Entry) int {
+	count := 0
+	for _, entry := range entries {
+		if entry.Wanted {
+			count++
+		}
+	}
+	return count
+}
+
 // ---- Adding ----
 
 // NewShow is a listing someone wants.
@@ -187,6 +206,7 @@ type NewShow struct {
 	Route     store.Route
 	ProfileID int64 // zero means the library's
 	Subscribe bool
+	Skip      model.Skip // only for a subscription
 }
 
 // AddShow queues the chosen videos of a listing and, if asked to, subscribes to it. A *Refusal
@@ -198,7 +218,10 @@ func (q *Queue) AddShow(ctx context.Context, wanted NewShow) (store.Show, store.
 	if err := wanted.Pick.Check(len(wanted.Listing.Entries), wanted.Subscribe); err != nil {
 		return store.Show{}, store.Tally{}, err
 	}
-	request := store.NewShow{Listing: wanted.Listing, Entries: wanted.Pick.apply(wanted.Listing), Route: wanted.Route,
+	if !wanted.Subscribe {
+		wanted.Skip = model.Skip{}
+	}
+	request := store.NewShow{Listing: wanted.Listing, Entries: wanted.Pick.apply(wanted.Listing, wanted.Skip), Skip: wanted.Skip, Route: wanted.Route,
 		ProfileID: wanted.ProfileID, Subscribe: wanted.Subscribe, Since: wanted.Pick.checksSince(wanted.Listing, time.Now()),
 		// An empty answer can be a passing fault. What the site lists after it is not new.
 		Unlisted: len(wanted.Listing.Entries) == 0 && (wanted.Pick.What == PickNone || wanted.Pick.What == PickNewest)}
@@ -210,6 +233,7 @@ func (q *Queue) AddShow(ctx context.Context, wanted NewShow) (store.Show, store.
 		return show, tally, err
 	}
 	q.announce(tally)
+	q.Changes.Setup()
 	return show, tally, nil
 }
 
@@ -255,7 +279,7 @@ func (q *Queue) Example(ctx context.Context, listing model.Listing, library mode
 
 // ---- Reading a video's own page ----
 
-// Reasons why a video that was wanted is not downloaded after all. See store.LeaveOut.
+// errLeftOut ends a run whose video is not downloaded after all, with its job gone from the store.
 var errLeftOut = errors.New("this video was left out")
 
 // readDetails completes what a listing said about a video, and asks again about a stream that had not
@@ -264,7 +288,7 @@ var errLeftOut = errors.New("this video was left out")
 func (q *Queue) readDetails(r *run, runner ytdlp.Runner) error {
 	media := r.item.Media
 	if r.item.Detailed && !unfinished(media.LiveStatus) && r.job.ErrorClass != model.ErrNotLiveYet {
-		return nil
+		return q.leaveUnwanted(r)
 	}
 	probe, err := q.probeWith(r.ctx, runner, media.URL)
 	if err != nil {
@@ -280,15 +304,7 @@ func (q *Queue) readDetails(r *run, runner ytdlp.Runner) error {
 	if r.item.Detailed {
 		fresh.Extractor = media.Extractor // the item's identity cannot change any more
 	} else {
-		if fresh.Season == 0 && !fresh.IsSpecial {
-			fresh.Season, fresh.IsSpecial = media.Season, media.IsSpecial
-		}
-		fresh.Episode = cmp.Or(fresh.Episode, media.Episode)
-		if !fresh.PublishedAt.IsZero() && fresh.PublishedAt.Before(r.item.NotBefore) {
-			if err := q.leaveOut(r, 0); !errors.Is(err, store.ErrNoLimit) {
-				return err
-			} // else someone pasted its link since this run began
-		}
+		keepListed(&fresh, media)
 	}
 	err = q.Store.UpdateItemMedia(r.ctx, r.item.ID, fresh)
 	if errors.Is(err, store.ErrDuplicate) {
@@ -296,12 +312,15 @@ func (q *Queue) readDetails(r *run, runner ytdlp.Runner) error {
 		if err != nil {
 			return err
 		}
-		return q.leaveOut(r, known.ID)
+		return cmp.Or(q.Store.MergeItem(r.ctx, r.job, known.ID), errLeftOut)
 	}
 	if err != nil {
 		return err
 	}
 	r.item.Media, r.item.Detailed = fresh, true
+	if err := q.leaveUnwanted(r); err != nil {
+		return err
+	}
 	if unfinished(fresh.LiveStatus) {
 		return &ytdlp.Error{Class: model.ErrNotLiveYet,
 			Message: "This stream has not ended yet. dlish downloads the replay when it has."}
@@ -309,12 +328,14 @@ func (q *Queue) readDetails(r *run, runner ytdlp.Runner) error {
 	return nil
 }
 
-// leaveOut forgets the job and its item. instead is the item that already is this video, or zero.
-func (q *Queue) leaveOut(r *run, instead int64) error {
-	if err := q.Store.LeaveOut(r.ctx, r.job, instead); err != nil {
-		return err
+// keepListed fills in what only the listing said.
+func keepListed(fresh *model.Media, listed model.Media) {
+	if fresh.Season == 0 && !fresh.IsSpecial {
+		fresh.Season, fresh.IsSpecial = listed.Season, listed.IsSpecial
 	}
-	return errLeftOut
+	fresh.Episode = cmp.Or(fresh.Episode, listed.Episode)
+	fresh.IsShort = fresh.IsShort || listed.IsShort
+	fresh.IsMembersOnly = fresh.IsMembersOnly || listed.IsMembersOnly
 }
 
 func unfinished(status model.LiveStatus) bool {

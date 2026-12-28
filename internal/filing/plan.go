@@ -54,7 +54,7 @@ type Move struct {
 	// KeepExisting leaves a file that is already at To alone instead of failing.
 	KeepExisting bool  `json:"keep_existing,omitempty"`
 	Size         int64 `json:"size,omitempty"`
-	// Found is set when an identical file was at To before this job came to it.
+	// Found is set when a file was at To before this job came to it.
 	Found bool `json:"found,omitempty"`
 
 	content []byte // for files dlish writes itself

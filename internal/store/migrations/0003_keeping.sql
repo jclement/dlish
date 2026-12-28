@@ -1,0 +1,31 @@
+-- Deleting videos, leaving some of a subscription's out, and keeping only its newest.
+
+-- What a subscription leaves out, as model.Skip in JSON.
+ALTER TABLE show ADD COLUMN skip_json TEXT NOT NULL DEFAULT '{}';
+-- How many of its videos it keeps, and for how many days. 0 is no limit.
+ALTER TABLE show ADD COLUMN keep_last INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE show ADD COLUMN keep_days INTEGER NOT NULL DEFAULT 0;
+-- When the present subscription began. Its limits never touch videos from before it.
+ALTER TABLE show ADD COLUMN subscribed_at INTEGER;
+UPDATE show SET subscribed_at = created_at WHERE subscribed = 1;
+-- Addresses of a channel's pictures.
+ALTER TABLE show ADD COLUMN poster TEXT NOT NULL DEFAULT '';
+ALTER TABLE show ADD COLUMN fanart TEXT NOT NULL DEFAULT '';
+
+-- 1 where the show wants the video, 0 where it only lists it.
+ALTER TABLE show_entry ADD COLUMN wanted INTEGER NOT NULL DEFAULT 0;
+UPDATE show_entry SET wanted = 1 WHERE item_id IS NOT NULL;
+
+-- 1 if a person asked for this very video or list of videos. No subscription may then leave it out or
+-- delete it.
+ALTER TABLE item ADD COLUMN asked INTEGER NOT NULL DEFAULT 0;
+UPDATE item SET asked = 1 WHERE show_id IS NULL OR show_id IN (SELECT id FROM show WHERE subscribed = 0)
+  OR id IN (SELECT item_id FROM job WHERE priority >= 0);
+-- When its files were last filed.
+ALTER TABLE item ADD COLUMN arrived_at INTEGER;
+UPDATE item SET arrived_at = updated_at WHERE state = 'have';
+
+-- 1 if the file was in the library before dlish came to file it, so that it is not dlish's to delete.
+-- 2 if nobody noted which: a person may delete it, but nothing does so by itself.
+ALTER TABLE file ADD COLUMN found INTEGER NOT NULL DEFAULT 0;
+UPDATE file SET found = 2;

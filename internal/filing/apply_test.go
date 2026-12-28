@@ -232,7 +232,7 @@ func TestNeverOverwrites(t *testing.T) {
 		if _, err := Apply(t.Context(), jobID, req, &memoryJournal{}); !errors.As(err, &already) || already.Path != base+" [dQx3].mkv" {
 			t.Fatalf("err = %v", err)
 		}
-		if last := len(already.Files) - 1; last != 4 || already.Files[last] != (File{Path: already.Path, Kind: FileMedia, Size: 9}) {
+		if last := len(already.Files) - 1; last != 4 || already.Files[last] != (File{Path: already.Path, Kind: FileMedia, Size: 9, Found: true}) {
 			t.Errorf("files there = %+v", already.Files)
 		}
 		if after := readTree(t, req.Library); after[base+" [dQx3].mkv"] != before[base+" [dQx3].mkv"] {

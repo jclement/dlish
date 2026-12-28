@@ -5,9 +5,12 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jclement/dlish/internal/model"
 	"github.com/jclement/dlish/internal/queue"
@@ -17,7 +20,15 @@ import (
 const (
 	latestInList = 2
 	latestShown  = 20
+
+	mostWords    = 50 // to skip
+	longestWord  = 100
+	mostKept     = 100_000
+	mostKeptDays = 36_500
 )
+
+// longest is the most seconds that fit a time.Duration.
+const longest = int64(1<<63-1) / int64(time.Second)
 
 // ---- A listing ----
 
@@ -100,6 +111,42 @@ func readPick(asked Pick) (queue.Pick, error) {
 	return pick, nil
 }
 
+func readSkip(asked *Skip) (model.Skip, error) {
+	if asked == nil {
+		return model.Skip{}, nil
+	}
+	skip := model.Skip{Shorts: asked.Shorts, Replays: asked.Replays, MembersOnly: asked.MembersOnly,
+		ShorterThan: time.Duration(asked.ShorterThanSeconds) * time.Second, LongerThan: time.Duration(asked.LongerThanSeconds) * time.Second}
+	if asked.ShorterThanSeconds < 0 || asked.LongerThanSeconds < 0 || asked.ShorterThanSeconds > longest || asked.LongerThanSeconds > longest {
+		return skip, invalid("Write a length to skip in whole minutes, or leave it empty.")
+	}
+	if skip.LongerThan > 0 && skip.LongerThan < skip.ShorterThan {
+		return skip, invalid("Those two lengths skip every video. Make the longer one longer, or empty one of them.")
+	}
+	for _, word := range asked.Words {
+		if word = strings.TrimSpace(word); word == "" {
+			continue
+		}
+		if utf8.RuneCountInString(word) > longestWord || len(skip.Words) == mostWords {
+			return skip, invalid(fmt.Sprintf("Use at most %d words or phrases to skip, each up to %d letters long.", mostWords, longestWord))
+		}
+		skip.Words = append(skip.Words, word)
+	}
+	return skip, nil
+}
+
+func showSkip(skip model.Skip) Skip {
+	return Skip{Shorts: skip.Shorts, Replays: skip.Replays, MembersOnly: skip.MembersOnly, Words: append([]string{}, skip.Words...),
+		ShorterThanSeconds: int64(skip.ShorterThan.Seconds()), LongerThanSeconds: int64(skip.LongerThan.Seconds())}
+}
+
+func readKeep(last, days int) (store.Keep, error) {
+	if last < 0 || last > mostKept || days < 0 || days > mostKeptDays {
+		return store.Keep{}, invalid("Keep at least 1 video or 1 day, or keep everything.")
+	}
+	return store.Keep{Last: last, Days: days}, nil
+}
+
 // ---- Adding ----
 
 func (s *Server) postShow(_ http.ResponseWriter, r *http.Request) (any, error) {
@@ -118,6 +165,10 @@ func (s *Server) postShow(_ http.ResponseWriter, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	skip, err := readSkip(wanted.Skip)
+	if err != nil {
+		return nil, err
+	}
 	decision, _, err := s.decide(r.Context(), found.probe, wanted.LibraryID)
 	if err != nil {
 		return nil, err
@@ -126,7 +177,7 @@ func (s *Server) postShow(_ http.ResponseWriter, r *http.Request) (any, error) {
 		return nil, err
 	}
 	show, tally, err := s.Queue.AddShow(r.Context(), queue.NewShow{Listing: *found.probe.Listing, Pick: pick, ProfileID: wanted.ProfileID,
-		Route: store.Route{LibraryID: decision.LibraryID, RuleID: decision.RuleID, Reason: decision.Text}, Subscribe: wanted.Subscribe})
+		Route: store.Route{LibraryID: decision.LibraryID, RuleID: decision.RuleID, Reason: decision.Text}, Subscribe: wanted.Subscribe, Skip: skip})
 	if err != nil {
 		return nil, err
 	}
@@ -161,7 +212,8 @@ func (s *Server) showSubscriptions(ctx context.Context, shows []store.Show, late
 		total := totals[show.ID]
 		shown[i] = Subscription{
 			ID: show.ID, Title: show.Listing.Title, Source: show.Listing.Source, Site: show.Listing.Site, URL: show.Listing.URL,
-			LibraryID: show.LibraryID, ProfileID: show.ProfileID, Paused: show.Paused, Checking: s.Queue.IsChecking(show.ID),
+			LibraryID: show.LibraryID, ProfileID: show.ProfileID, Paused: show.Paused,
+			Skip: showSkip(show.Skip), KeepLast: show.Keep.Last, KeepDays: show.Keep.Days, Checking: s.Queue.IsChecking(show.ID),
 			EveryHours: int(queue.CheckEvery(show.Listing).Hours()), Problem: show.Problem, ItemCount: total.Items,
 			MembersCount: total.MembersOnly, LoginSite: show.LoginSite, WaitingCount: total.Waiting, NewCount: total.Recent, SizeBytes: total.Bytes,
 		}
@@ -224,9 +276,35 @@ func (s *Server) putSubscription(_ http.ResponseWriter, r *http.Request) (any, e
 		if err := s.checkProfile(ctx, wanted.ProfileID); err != nil {
 			return err
 		}
+		if show.Skip, err = readSkip(&wanted.Skip); err != nil {
+			return err
+		}
+		if show.Keep, err = readKeep(wanted.KeepLast, wanted.KeepDays); err != nil {
+			return err
+		}
 		show.LibraryID, show.ProfileID, show.Paused = wanted.LibraryID, wanted.ProfileID, wanted.Paused
 		return s.Store.SaveSubscription(ctx, show)
 	})
+}
+
+func (s *Server) postKeepPreview(_ http.ResponseWriter, r *http.Request) (any, error) {
+	wanted, err := decode[KeepRequest](r)
+	if err != nil {
+		return nil, err
+	}
+	id, err := pathID(r)
+	if err != nil {
+		return nil, err
+	}
+	show, err := s.subscribed(r.Context(), id)
+	if err != nil {
+		return nil, err
+	}
+	if show.Keep, err = readKeep(wanted.KeepLast, wanted.KeepDays); err != nil {
+		return nil, err
+	}
+	excess, err := s.Store.CountExcess(r.Context(), show)
+	return KeepPreview{Count: excess.Items, SizeBytes: excess.Bytes}, err
 }
 
 func (s *Server) postCheck(_ http.ResponseWriter, r *http.Request) (any, error) {
@@ -247,7 +325,9 @@ func (s *Server) changeSubscription(r *http.Request, change func(context.Context
 		return nil, err
 	}
 	s.Queue.Changes.Shows()
+	s.Queue.Changes.Setup()
 	s.Queue.WakeChecks()
+	s.Queue.Tidy()
 	return s.subscription(r.Context(), id)
 }
 
@@ -263,6 +343,7 @@ func (s *Server) deleteSubscription(_ http.ResponseWriter, r *http.Request) (any
 		return nil, err
 	}
 	s.Queue.Changes.Shows()
+	s.Queue.Changes.Setup()
 	return nil, nil
 }
 

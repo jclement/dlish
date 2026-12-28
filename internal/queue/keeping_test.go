@@ -1,0 +1,322 @@
+package queue
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jclement/dlish/internal/filing"
+	"github.com/jclement/dlish/internal/model"
+	"github.com/jclement/dlish/internal/store"
+)
+
+// again asks for a video that dlish knows.
+func (w *world) again(link string) store.Item {
+	w.t.Helper()
+	probe, err := w.queue.Probe(w.t.Context(), link)
+	w.must(err)
+	item, err := w.queue.Add(w.t.Context(), *probe.Media, store.Route{LibraryID: w.library.ID, Reason: "test"}, 0, true)
+	w.must(err)
+	return item
+}
+
+// keep changes what a subscription keeps and leaves out.
+func (w *world) keep(show store.Show, keep store.Keep, skip model.Skip) {
+	w.t.Helper()
+	show = w.show(show.ID)
+	show.Keep, show.Skip = keep, skip
+	w.must(w.store.SaveSubscription(w.t.Context(), show))
+	w.queue.Tidy()
+}
+
+func (w *world) untilTree(files int) {
+	w.t.Helper()
+	w.until("the files to go", func() bool { return len(w.tree()) == files })
+}
+
+func (w *world) isKnown(show store.Show, id string) bool {
+	return slices.Contains(slices.Concat(w.ids(show, model.ItemWanted), w.ids(show, model.ItemHave)), id)
+}
+
+func TestDelete(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.start()
+	link := w.fake.Video("example.test", "one", nil)
+	item := w.add(link)
+	w.untilJob(item, model.JobDone)
+
+	marker := filepath.Join(w.library.Path, filing.MarkerName)
+	content, err := os.ReadFile(marker)
+	w.must(err)
+	w.must(os.Remove(marker))
+	tree := w.tree()
+	if _, err := w.queue.Delete(t.Context(), item.ID); !isKnown(err) || !strings.Contains(err.Error(), "Nothing was deleted") {
+		t.Errorf("with the disk away: %v", err)
+	}
+	if got, err := w.store.GetItem(t.Context(), item.ID); err != nil || got.State != model.ItemHave || !slices.Equal(w.tree(), tree) {
+		t.Errorf("with the disk away: %s, %q", got.State, w.tree())
+	}
+	w.must(os.WriteFile(marker, content, 0o644))
+
+	mine := filepath.Join(w.library.Path, filepath.Dir(tree[0]), "my notes.txt")
+	w.must(os.WriteFile(mine, []byte("mine"), 0o644))
+	deleted, err := w.queue.Delete(t.Context(), item.ID)
+	if err != nil || len(deleted.Left) != 0 || deleted.Problem != "" {
+		t.Errorf("deleted: %+v, %v", deleted, err)
+	}
+	if left := w.tree(); len(left) != 1 || filepath.Base(left[0]) != "my notes.txt" {
+		t.Errorf("on disk: %q", left)
+	}
+	if _, err := w.queue.Delete(t.Context(), item.ID); !isKnown(err) {
+		t.Errorf("again: %v", err)
+	}
+	w.must(os.Remove(mine))
+
+	probe, err := w.queue.Probe(t.Context(), link)
+	w.must(err)
+	if _, err := w.queue.Add(t.Context(), *probe.Media, store.Route{LibraryID: w.library.ID}, 0, false); !isKnown(err) {
+		t.Errorf("a deleted video came back unasked: %v", err)
+	}
+	w.untilJob(w.again(link), model.JobDone)
+	w.wantFiled(item)
+}
+
+func TestDeleteLeavesAChangedFile(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.start()
+	item := w.add(w.fake.Video("example.test", "one", nil))
+	w.untilJob(item, model.JobDone)
+	tree := w.tree()
+	video := tree[slices.IndexFunc(tree, func(name string) bool { return strings.HasSuffix(name, ".mkv") })]
+	w.must(os.WriteFile(filepath.Join(w.library.Path, video), []byte("a better copy from somewhere else"), 0o644))
+	deleted, err := w.queue.Delete(t.Context(), item.ID)
+	if err != nil || len(deleted.Left) != 1 || deleted.Left[0] != filepath.Join(w.library.Path, video) || len(w.tree()) != 1 {
+		t.Errorf("%+v, %v; on disk %q", deleted, err, w.tree())
+	}
+}
+
+// dlish can stop between noting that a video is deleted and deleting its files.
+func TestInterruptedDelete(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.start()
+	gone, back := w.add(w.fake.Video("example.test", "gone", nil)), w.add(w.fake.Video("example.test", "back", nil))
+	w.untilJob(gone, model.JobDone)
+	w.untilJob(back, model.JobDone)
+	w.must(w.stop())
+	w.open(w.dir)
+	w.must(w.store.DeleteItem(t.Context(), gone.ID))
+	w.must(w.store.DeleteItem(t.Context(), back.ID))
+	w.again("https://example.test/back") // someone changed their mind, so its files must stay
+	w.queue.tidy(t.Context(), true)
+	if tree := w.tree(); len(tree) == 0 || slices.ContainsFunc(tree, func(name string) bool { return !strings.Contains(name, "back") }) {
+		t.Errorf("on disk: %q", tree)
+	}
+	w.start()
+	w.untilJob(back, model.JobDone)
+	w.wantFiled(back)
+	// They were dlish's before, so they still are.
+	if deleted, err := w.queue.Delete(t.Context(), back.ID); err != nil || len(deleted.Left) != 0 || len(w.tree()) != 0 {
+		t.Errorf("%+v, %v; on disk %q", deleted, err, w.tree())
+	}
+}
+
+func TestKeepsTheLast(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.noFeed()
+	now := time.Now()
+	var links []any
+	for i, name := range []string{"a", "b", "c", "d"} {
+		links = append(links, w.filmsVideo(name, now.AddDate(0, 0, -1-i)))
+	}
+	show, _ := w.addShow(w.films(links...), Pick{What: PickAll}, true)
+	w.keep(show, store.Keep{Last: 2}, model.Skip{})
+	w.start()
+	w.untilHave(show, "a", "b")
+	w.until("the older ones to be left out", func() bool { return !w.isKnown(show, "c") && !w.isKnown(show, "d") })
+	if w.fake.Count("download") != 2 {
+		t.Errorf("downloaded what goes at once; yt-dlp ran %q", w.fake.Log())
+	}
+	files := len(w.tree())
+
+	w.films(append([]any{w.filmsVideo("new", now)}, links...)...)
+	w.untilHealthy()
+	w.must(w.queue.CheckNow(t.Context(), show.ID))
+	w.untilHave(show, "a", "new")
+	w.untilTree(files)
+	if got := w.ids(show, model.ItemDeleted); !slices.Equal(got, []string{"b"}) {
+		t.Errorf("deleted %v", got)
+	}
+	// Neither a check nor a person asking for everything once more fetches what went.
+	w.films(append([]any{w.filmsVideo("new", now)}, links...)...)
+	w.must(w.queue.CheckNow(t.Context(), show.ID))
+	w.until("the check to end", func() bool { return !w.queue.IsChecking(show.ID) })
+	if w.fake.Count("download") != 3 {
+		t.Errorf("yt-dlp ran %q", w.fake.Log())
+	}
+}
+
+// What an unmounted disk holds is neither deleted nor marked so.
+func TestKeepingWaitsForTheDisk(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.noFeed()
+	a, b := w.filmsVideo("a", time.Now()), w.filmsVideo("b", time.Now().AddDate(0, 0, -1))
+	show, _ := w.addShow(w.films(a, b), Pick{What: PickAll}, true)
+	w.start()
+	w.untilHave(show, "a", "b")
+	w.must(w.stop())
+	tree := w.tree()
+	marker := filepath.Join(w.library.Path, filing.MarkerName)
+	content, err := os.ReadFile(marker)
+	w.must(err)
+	w.must(os.Remove(marker))
+	w.keep(show, store.Keep{Last: 1}, model.Skip{})
+	w.queue.tidy(t.Context(), true)
+	if !slices.Equal(w.tree(), tree) || len(w.ids(show, model.ItemHave)) != 2 {
+		t.Errorf("have %v, on disk %q", w.ids(show, model.ItemHave), w.tree())
+	}
+	w.must(os.WriteFile(marker, content, 0o644))
+	w.queue.tidy(t.Context(), true)
+	if len(w.tree()) != len(tree)/2 || !slices.Equal(w.ids(show, model.ItemHave), []string{"a"}) {
+		t.Errorf("have %v, on disk %q", w.ids(show, model.ItemHave), w.tree())
+	}
+}
+
+func TestSteadyClock(t *testing.T) {
+	start := time.Now()
+	clock := newSteadyClock(start)
+	if clock.isSteady(start.Add(settleTime / 2)) {
+		t.Error("steady too soon")
+	}
+	if !clock.isSteady(start.Add(settleTime)) {
+		t.Error("not steady after an hour")
+	}
+	if agree(time.Hour, 366*24*time.Hour) || agree(time.Hour, -time.Hour) || !agree(time.Hour, time.Hour+time.Second) {
+		t.Error("a corrected date is not noticed, or a second counts as one")
+	}
+}
+
+// Some of what a subscription skips shows only on a video's own page.
+func TestSkip(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.noFeed()
+	page := func(name string, extra map[string]any) string {
+		extra["channel"], extra["channel_id"], extra["timestamp"] = "Films", filmsID, time.Now().Unix()
+		return w.fake.Video("www.youtube.com", name, extra)
+	}
+	plain := page("plain", map[string]any{})
+	links := []any{plain, page("short", map[string]any{"media_type": "short"}), page("replay", map[string]any{"live_status": "was_live"}),
+		page("members", map[string]any{"availability": "subscriber_only"}), page("closed", map[string]any{}),
+		page("long", map[string]any{"duration": 7200}), page("asked", map[string]any{"media_type": "short"})}
+	w.fake.OnProbe("closed", `fail "Join this channel to get access to members-only content like this video"`)
+	listed := map[string]any{"_type": "url", "ie_key": "Fake", "id": "trailer", "url": "https://www.youtube.com/trailer", "title": "Big Film: Trailer"}
+
+	show, _ := w.addShow(w.films(append(links, listed)...), Pick{What: PickAll}, true)
+	if !w.isKnown(show, "trailer") {
+		t.Fatal("nothing is skipped by default")
+	}
+	w.add("https://www.youtube.com/asked")
+	w.keep(show, store.Keep{}, model.Skip{Shorts: true, Replays: true, MembersOnly: true, Words: []string{"trailer"}, LongerThan: time.Hour})
+	w.fake.Video("www.youtube.com", "trailer", map[string]any{"title": "Big Film: Trailer", "channel": "Films", "channel_id": filmsID})
+	w.start()
+	w.untilHave(show, "asked", "plain")
+	w.until("the rest to be left out", func() bool { return len(w.ids(show, model.ItemWanted)) == 0 })
+	if w.fake.Count("download") != 2 {
+		t.Errorf("yt-dlp ran %q", w.fake.Log())
+	}
+
+	// A later listing says so itself, and what was left out does not count as new.
+	lists := w.fake.Count("probe " + filmsID)
+	another := map[string]any{"_type": "url", "ie_key": "Fake", "id": "another", "url": "https://www.youtube.com/another", "title": "TRAILER 2"}
+	w.films(append(links, listed, another)...)
+	w.untilHealthy()
+	w.must(w.queue.CheckNow(t.Context(), show.ID))
+	w.until("the check to end", func() bool { return !w.queue.IsChecking(show.ID) && w.fake.Count("probe "+filmsID) > lists })
+	if w.isKnown(show, "another") || w.fake.Count("probe another") != 0 || w.fake.Count("probe short") != 1 {
+		t.Errorf("yt-dlp ran %q", w.fake.Log())
+	}
+}
+
+func TestCountWithSkip(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	listing := model.Listing{Source: model.SourceChannel, Site: "youtube.com", Entries: []model.ListingEntry{
+		{Extractor: "youtube", ID: "a", IsShort: true, Duration: time.Minute}, {Extractor: "youtube", ID: "b", Duration: time.Hour},
+		{Extractor: "youtube", ID: "c"}}}
+	for name, test := range map[string]struct {
+		pick Pick
+		skip model.Skip
+		want Count
+	}{
+		"nothing":                      {Pick{What: PickAll}, model.Skip{}, Count{New: 3}},
+		"Shorts":                       {Pick{What: PickAll}, model.Skip{Shorts: true}, Count{New: 2, Skipped: 1}},
+		"lengths may be wrong":         {Pick{What: PickAll}, model.Skip{LongerThan: time.Minute}, Count{New: 2, Skipped: 1, IsLimit: true}},
+		"the newest 2 of what is left": {Pick{What: PickNewest, Newest: 2}, model.Skip{Shorts: true}, Count{New: 2}},
+	} {
+		if got, err := w.queue.CountPick(t.Context(), listing, test.pick, test.skip); err != nil || got != test.want {
+			t.Errorf("%s: %+v, %v", name, got, err)
+		}
+	}
+}
+
+func TestArtwork(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	w.noFeed()
+	w.library.Layout = model.LayoutShow
+	w.must(w.store.UpdateLibrary(t.Context(), w.library))
+	png := "\x89PNG\x0d\x0a\x1a\x0a and more"
+	fetched := make(chan string, 9)
+	w.queue.readPicture = func(_ context.Context, link string) ([]byte, error) {
+		fetched <- link
+		if strings.HasSuffix(link, "/banner") {
+			return nil, errors.New("404")
+		}
+		return []byte(png), nil
+	}
+	a, b := w.filmsVideo("a", time.Now()), w.filmsVideo("b", time.Now())
+	link := w.fake.List("www.youtube.com", filmsID, []any{a, b}, map[string]any{"id": filmsID, "channel_id": filmsID, "channel": "Films",
+		"thumbnails": []any{map[string]any{"id": "avatar_uncropped", "url": "https://i.test/avatar"}, map[string]any{"id": "banner_uncropped", "url": "https://i.test/banner"}}})
+	show, tally := w.addShow(link, Pick{What: PickAll}, true)
+	w.start()
+	w.untilHave(show, "a", "b")
+	w.must(w.stop())
+	close(fetched)
+	asked := map[string]int{}
+	for link := range fetched {
+		asked[link]++
+	}
+	if asked["https://i.test/avatar"] != 1 || asked["https://i.test/banner"] == 0 {
+		t.Errorf("fetched %v", asked)
+	}
+	posters := func() (found []string) {
+		for _, name := range w.tree() {
+			if strings.HasPrefix(filepath.Base(name), "poster.") || strings.HasPrefix(filepath.Base(name), "fanart.") {
+				found = append(found, name)
+			}
+		}
+		return found
+	}
+	if got := posters(); len(got) != 1 || filepath.Base(got[0]) != "poster.png" {
+		t.Errorf("pictures: %q", got)
+	}
+	// It belongs to the show, so it outlives any one video.
+	for _, id := range tally.Added {
+		if deleted, err := w.queue.Delete(t.Context(), id); err != nil || len(deleted.Left) != 0 {
+			t.Errorf("%+v, %v", deleted, err)
+		}
+	}
+	if got := posters(); len(got) != 1 {
+		t.Errorf("after deleting its videos: %q", w.tree())
+	}
+}

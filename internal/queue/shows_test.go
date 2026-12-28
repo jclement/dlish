@@ -92,7 +92,7 @@ func TestPick(t *testing.T) {
 		"none":                      {channel, Pick{What: PickNone}, ""},
 	} {
 		var got []string
-		all := test.pick.apply(test.listing)
+		all := test.pick.apply(test.listing, model.Skip{})
 		for _, entry := range all {
 			if entry.Wanted {
 				got = append(got, entry.ID)
