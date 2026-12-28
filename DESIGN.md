@@ -147,9 +147,10 @@ nobody wanted, because that is how a check knows what is new.
   deleted stay on record, and the video's sheet says so until they are gone.
 - **Which are the newest** (`isNewer`). Dates decide. Where they are equal or missing, the order of the
   listing does (`show_entry.place`), unless it contradicts the dates anywhere. A listing has an order only if
-  its dates or episode numbers all run one way. Without any, only a YouTube channel is known to begin with its
-  newest video (`newestFirst`). A new video has a place only if it was listed above all known ones. If a
-  playlist grows at its other end, its places are forgotten.
+  every entry has a date, or every one an episode number, and all of them run one way. Without that, only a
+  YouTube channel is known to begin with its newest video (`newestFirst`). A new video has a place only if it
+  was listed above all known ones, and known ones that are missing above it then lose theirs. If a playlist
+  grows at its other end, its places are forgotten.
 - **A number never deletes a video while it keeps an older one** (`beyond`). A video goes only if N others are
   certainly newer, and every video that the number keeps is too. So one video of unknown age can hold up the
   others. The question and the subscription's page say how many stay for that reason.

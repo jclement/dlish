@@ -371,8 +371,10 @@ func TestNewestFirst(t *testing.T) {
 		"numbers and dates at odds": {[]model.ListingEntry{{ID: "a", PublishedAt: day(1), Episode: 2}, {ID: "b", PublishedAt: day(3), Episode: 1}}, ""},
 		"rough dates of one day": {[]model.ListingEntry{{ID: "a", PublishedAt: day(1), IsRough: true},
 			{ID: "b", PublishedAt: day(1).Add(time.Minute), IsRough: true}}, "a b"},
-		"several lists": {[]model.ListingEntry{{ID: "a", Tab: 1}, {ID: "b", Tab: 2}}, ""},
-		"empty":         {nil, ""},
+		"a few dates that fall": {[]model.ListingEntry{{ID: "a", PublishedAt: day(2)}, {ID: "b"}, {ID: "c", PublishedAt: day(1)}}, "a b c"},
+		"a few dates that rise": {[]model.ListingEntry{{ID: "a", PublishedAt: day(1)}, {ID: "b"}, {ID: "c", PublishedAt: day(2)}}, ""},
+		"several lists":         {[]model.ListingEntry{{ID: "a", Tab: 1}, {ID: "b", Tab: 2}}, ""},
+		"empty":                 {nil, ""},
 	} {
 		youtube.Entries = test.entries
 		if got := strings.ReplaceAll(strings.Join(newestFirst(youtube), ""), " ", ""); got != strings.ReplaceAll(test.want, " ", "") {
@@ -383,6 +385,23 @@ func TestNewestFirst(t *testing.T) {
 	playlist := model.Listing{Source: model.SourcePlaylist, Site: "youtube.com", ID: "PL1", Entries: elsewhere.Entries}
 	if newestFirst(elsewhere) != nil || newestFirst(playlist) != nil {
 		t.Error("the order of an undated playlist or a channel elsewhere counts")
+	}
+	// A few dates or numbers can run one way by chance in a shuffled list.
+	for name, test := range map[string]struct {
+		entries []model.ListingEntry
+		want    int
+	}{
+		"some dated":    {[]model.ListingEntry{{ID: "a", PublishedAt: day(2)}, {ID: "b"}, {ID: "c", PublishedAt: day(1)}}, 0},
+		"some numbered": {[]model.ListingEntry{{ID: "a", Episode: 1}, {ID: "b"}, {ID: "c", Episode: 2}}, 0},
+		"some numbered, all of one day": {[]model.ListingEntry{{ID: "a", PublishedAt: day(1), Episode: 1}, {ID: "b", PublishedAt: day(1)},
+			{ID: "c", PublishedAt: day(1), Episode: 2}}, 0},
+		"all numbered, some dated": {[]model.ListingEntry{{ID: "a", PublishedAt: day(1), Episode: 1}, {ID: "b", Episode: 2},
+			{ID: "c", PublishedAt: day(2), Episode: 3}}, 3},
+	} {
+		playlist.Entries = test.entries
+		if got := newestFirst(playlist); len(got) != test.want {
+			t.Errorf("%s: %q", name, got)
+		}
 	}
 }
 

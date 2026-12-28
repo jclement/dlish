@@ -138,9 +138,10 @@ func byDate(entries []model.ListingEntry) []int {
 }
 
 // newestFirst returns the keys of a listing from the newest video to the oldest, going by the order it has
-// them in, or nothing if that says nothing about their age. Dates or numbers in it show which way it runs.
-// Without any, only a YouTube channel is known to begin with its newest video. Nothing tells how the parts of
-// a listing made of several fit together.
+// them in, or nothing if that says nothing about their age. Dates or numbers show which way it runs, but only
+// if every entry has one: a few can run one way by chance, and the place of the others would be a guess.
+// Without that, only a YouTube channel is known to begin with its newest video, unless a date in it says
+// otherwise. Nothing tells how the parts of a listing made of several fit together.
 func newestFirst(listing model.Listing) []string {
 	entries := listing.Entries
 	keys := make([]string, len(entries))
@@ -150,9 +151,11 @@ func newestFirst(listing model.Listing) []string {
 		}
 		keys[i] = entry.Key()
 	}
-	rises, falls := directions(entries)
-	switch {
-	case rises && falls, !rises && !falls && !isYouTubeChannel(listing):
+	byDate := directionOf(entries, func(e model.ListingEntry) bool { return !e.PublishedAt.IsZero() }, compareDates)
+	byNumber := directionOf(entries, func(e model.ListingEntry) bool { return e.Episode > 0 && !e.IsSpecial }, compareNumbers)
+	rises, falls := byDate.rises || byNumber.rises, byDate.falls || byNumber.falls
+	switch isShown := byDate.isShown() || byNumber.isShown(); {
+	case rises && falls, !isShown && (rises || !isYouTubeChannel(listing)):
 		return nil
 	case rises:
 		slices.Reverse(keys)
@@ -160,27 +163,32 @@ func newestFirst(listing model.Listing) []string {
 	return keys
 }
 
-// directions reports whether entries become newer anywhere on the way down a listing, and whether they become
-// older. Each date is compared with the one before it, and each number too, however far up that is.
-func directions(entries []model.ListingEntry) (rises, falls bool) {
-	var dated, numbered *model.ListingEntry
-	note := func(order int) { rises, falls = rises || order > 0, falls || order < 0 }
-	for i := range entries {
-		entry := &entries[i]
-		if !entry.PublishedAt.IsZero() {
-			if dated != nil {
-				note(compareDates(*entry, *dated))
-			}
-			dated = entry
+// direction says whether entries become newer anywhere on the way down a listing, and whether they become
+// older. isWhole is set if every entry had its say.
+type direction struct{ rises, falls, isWhole bool }
+
+func (d direction) isShown() bool { return d.isWhole && d.rises != d.falls }
+
+// directionOf compares each entry that has what counts with the one before it, however far up that is.
+func directionOf(entries []model.ListingEntry, has func(model.ListingEntry) bool, compare func(a, b model.ListingEntry) int) direction {
+	found := direction{isWhole: true}
+	var last *model.ListingEntry
+	for i, entry := range entries {
+		if !has(entry) {
+			found.isWhole = false
+			continue
 		}
-		if entry.Episode > 0 && !entry.IsSpecial {
-			if numbered != nil {
-				note(cmp.Or(cmp.Compare(entry.Season, numbered.Season), cmp.Compare(entry.Episode, numbered.Episode)))
-			}
-			numbered = entry
+		if last != nil {
+			order := compare(entry, *last)
+			found.rises, found.falls = found.rises || order > 0, found.falls || order < 0
 		}
+		last = &entries[i]
 	}
-	return rises, falls
+	return found
+}
+
+func compareNumbers(a, b model.ListingEntry) int {
+	return cmp.Or(cmp.Compare(a.Season, b.Season), cmp.Compare(a.Episode, b.Episode))
 }
 
 // compareDates is 0 for rough dates less than a day apart, which can come from the time of asking.

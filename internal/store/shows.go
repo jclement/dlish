@@ -278,7 +278,8 @@ func (s *Store) addEntries(ctx context.Context, tx *sql.Tx, show Show, entries [
 //
 // Only new videos above all the old ones are certainly newer. One that appears further down can be
 // anything, and has no place. If a playlist grows at its other end, it runs the other way than thought,
-// or was cut short before. Then no place in it is certain any more.
+// or was cut short before. Then no place in it is certain any more. A known video that stood above the first
+// one still listed is missing here, so nothing tells whether the new ones are newer: it loses its place.
 func placeEntries(ctx context.Context, tx *sql.Tx, show Show, order []string) (place func() error, err error) {
 	before, err := seenEntries(ctx, tx, show.ID)
 	if err != nil {
@@ -298,8 +299,11 @@ func placeEntries(ctx context.Context, tx *sql.Tx, show Show, order []string) (p
 		if isUnrelated || fresh == 0 {
 			return nil
 		}
-		var top int64
-		if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(place), 0) FROM show_entry WHERE show_id = ?", show.ID).Scan(&top); err != nil {
+		top, first, err := listedPlaces(ctx, tx, show.ID, order[fresh:])
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE show_entry SET place = NULL WHERE show_id = ? AND place > ?", show.ID, first); err != nil {
 			return err
 		}
 		for i, key := range order[:fresh] {
@@ -310,6 +314,27 @@ func placeEntries(ctx context.Context, tx *sql.Tx, show Show, order []string) (p
 		}
 		return nil
 	}, nil
+}
+
+// listedPlaces returns the highest place in a show, and that of the first of keys that has one. Without any
+// it is 0, which is below all places.
+func listedPlaces(ctx context.Context, tx *sql.Tx, showID int64, keys []string) (top, first int64, err error) {
+	places := map[string]int64{}
+	rows, err := tx.QueryContext(ctx, "SELECT entry_key, place FROM show_entry WHERE show_id = ? AND place IS NOT NULL", showID)
+	if _, err := collect(rows, err, func(row scanner) (key string, err error) {
+		var place int64
+		err = row.Scan(&key, &place)
+		places[key], top = place, max(top, place)
+		return key, err
+	}); err != nil {
+		return 0, 0, err
+	}
+	for _, key := range keys {
+		if place, isPlaced := places[key]; isPlaced {
+			return top, place, nil
+		}
+	}
+	return top, 0, nil
 }
 
 const (

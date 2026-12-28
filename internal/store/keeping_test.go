@@ -306,21 +306,25 @@ func TestPlaces(t *testing.T) {
 	}
 	for name, test := range map[string]struct {
 		source model.Source
+		lost   string // has no place before the check
 		then   []string
 		want   string // from the newest; those without a place are left out
 	}{
-		"new ones on top":              {model.SourcePlaylist, []string{"d", "c", "a", "b"}, "dcab"},
-		"one further down":             {model.SourcePlaylist, []string{"d", "a", "c", "b"}, "dab"},
-		"nothing new":                  {model.SourcePlaylist, []string{"b", "a"}, "ab"},
-		"nothing familiar":             {model.SourcePlaylist, []string{"c", "d"}, "ab"},
-		"order unclear":                {model.SourcePlaylist, nil, "ab"},
-		"a playlist grows at the end":  {model.SourcePlaylist, []string{"a", "b", "c", "d"}, ""},
-		"more of a channel than first": {model.SourceChannel, []string{"a", "b", "c", "d"}, "ab"},
+		"new ones on top":       {model.SourcePlaylist, "", []string{"d", "c", "a", "b"}, "dcab"},
+		"one further down":      {model.SourcePlaylist, "", []string{"d", "a", "c", "b"}, "dab"},
+		"nothing new":           {model.SourcePlaylist, "", []string{"b", "a"}, "ab"},
+		"the newest is missing": {model.SourcePlaylist, "", []string{"c", "b"}, "cb"},
+		"the newest is missing, and the next has no place": {model.SourcePlaylist, "b", []string{"c", "b"}, "c"},
+		"nothing familiar":             {model.SourcePlaylist, "", []string{"c", "d"}, "ab"},
+		"order unclear":                {model.SourcePlaylist, "", nil, "ab"},
+		"a playlist grows at the end":  {model.SourcePlaylist, "", []string{"a", "b", "c", "d"}, ""},
+		"more of a channel than first": {model.SourceChannel, "", []string{"a", "b", "c", "d"}, "ab"},
 	} {
 		s, _ := openTest(t)
 		listing := films
 		listing.Source = test.source
 		show, _ := addShow(t, s, listing, true, listed("a", "b"))
+		change(t, s, "UPDATE show_entry SET place = NULL WHERE entry_key = ?", "youtube "+test.lost)
 		_, err := s.RecordCheck(t.Context(), show.ID, Check{Entries: listed("c", "d"), Order: keys(test.then...)}, func(Show) Route { return Route{LibraryID: 2} })
 		must(t, err)
 		rows, err := s.db.Query("SELECT entry_key FROM show_entry WHERE place IS NOT NULL ORDER BY place DESC")
