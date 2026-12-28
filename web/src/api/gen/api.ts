@@ -531,7 +531,12 @@ export interface WatchFront {
 export interface WatchFound {
   shows: WatchCard[];
   videos: FoundVideo[];
+  more: boolean; // other videos match as well
   unread: number /* int */; // videos whose chapters and subtitles are not searched yet
+  /**
+   * Unreadable is how many could not be read, however often dlish tried.
+   */
+  unreadable: number /* int */;
 }
 /**
  * FoundVideo is a video that matches, with the lines in it that do.

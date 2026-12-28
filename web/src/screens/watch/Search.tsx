@@ -50,35 +50,48 @@ export function SearchBox({ words }: { words: string }) {
   );
 }
 
+const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
+
 export function Results({ words }: { words: string }) {
   const found = useSearch(words);
   if (found.isPending) return <Loading />;
   if (found.isError) return <LoadError error={found.error} retry={found.refetch} />;
-  const { shows, videos, unread } = found.data;
+  const { shows, videos, more, unread, unreadable } = found.data;
+  // What was found for other words stays in sight until the answer comes, and must not pass for it.
+  const isOld = found.isPlaceholderData;
+  if (isOld && !shows.length && !videos.length) return <Loading />;
   const total = [
     shows.length > 0 && count(shows.length, "show"),
-    videos.length > 0 && count(videos.length, "video"),
+    videos.length > 0 && (more ? `the best ${videos.length} videos` : count(videos.length, "video")),
   ].filter(Boolean);
   return (
     <>
       <p role="status" className="mb-4 text-mute">
-        {total.length ? total.join(" and ") : `Nothing on disk has “${words}”.`}
-        {unread > 0 && ` Chapters and subtitles of ${count(unread, "video")} are still being read.`}
+        {isOld
+          ? `Searching for “${words}”.`
+          : total.length
+            ? `${sentence(total.join(" and "))}.`
+            : `Nothing on disk has “${words}”.`}
+        {!isOld && more && " Another word narrows it down."}
+        {!isOld && unread > 0 && ` Chapters and subtitles of ${count(unread, "video")} are still to be read.`}
+        {!isOld && unreadable > 0 && ` Chapters or subtitles of ${count(unreadable, "video")} could not be read.`}
       </p>
-      {shows.length > 0 && (
-        <ul aria-label="Shows" className="strip mb-7">
-          {shows.map((show) => (
-            <li key={show.item_id}>
-              <Card card={show} sizes="280px" />
-            </li>
+      <div aria-busy={isOld} className={isOld ? "opacity-50" : ""}>
+        {shows.length > 0 && (
+          <ul aria-label="Shows" className="strip mb-7">
+            {shows.map((show) => (
+              <li key={show.item_id}>
+                <Card card={show} sizes="280px" />
+              </li>
+            ))}
+          </ul>
+        )}
+        <ol aria-label="Videos">
+          {videos.map((video) => (
+            <Result key={video.video.item_id} found={video} />
           ))}
-        </ul>
-      )}
-      <ol aria-label="Videos">
-        {videos.map((video) => (
-          <Result key={video.video.item_id} found={video} />
-        ))}
-      </ol>
+        </ol>
+      </div>
     </>
   );
 }
@@ -98,7 +111,10 @@ function Result({ found: { video, moments } }: { found: FoundVideo }) {
         {moments.length > 0 && (
           <ul className="mt-1.5">
             {moments.map((moment) => (
-              <li key={`${moment.kind} ${moment.start_seconds}`}>
+              // Subtitles in two languages may both have a line at this time. The server never sends the same one twice.
+              <li
+                key={`${moment.kind} ${moment.start_seconds} ${moment.text.map(({ text }) => text).join("")}`}
+              >
                 <MomentLine id={video.item_id} moment={moment} />
               </li>
             ))}

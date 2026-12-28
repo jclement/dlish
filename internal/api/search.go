@@ -3,22 +3,33 @@ package api
 import (
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jclement/dlish/internal/store"
 )
 
-const maxSearchLength = 200
+const (
+	maxSearchLength = 200 // letters, of any language
+	// searchesAtOnce leaves most of the processor to the rest. A page that types on gives up its older searches.
+	searchesAtOnce = 2
+)
 
 func (s *Server) getSearch(_ http.ResponseWriter, r *http.Request) (any, error) {
 	words := r.URL.Query().Get("q")
-	if len(words) > maxSearchLength {
+	if utf8.RuneCountInString(words) > maxSearchLength {
 		return nil, invalid("Search for fewer words.")
+	}
+	select {
+	case s.searches <- struct{}{}:
+		defer func() { <-s.searches }()
+	case <-r.Context().Done():
+		return nil, r.Context().Err()
 	}
 	found, err := s.Store.Search(r.Context(), words)
 	if err != nil {
 		return nil, err
 	}
-	answer := WatchFound{Shows: showCards(found.Shows), Videos: []FoundVideo{}, Unread: found.Unread}
+	answer := WatchFound{Shows: showCards(found.Shows), Videos: []FoundVideo{}, Unread: found.Unread, Unreadable: found.Unreadable, More: found.More}
 	for _, video := range found.Videos {
 		moments := []Moment{}
 		for _, moment := range video.Moments {

@@ -26,11 +26,23 @@ export interface Page<T> {
 
 type Method = "GET" | "POST" | "PUT" | "DELETE";
 
-async function send(method: Method, path: string, body?: BodyInit, type?: string): Promise<unknown> {
+async function send(
+  method: Method,
+  path: string,
+  body?: BodyInit,
+  type?: string,
+  signal?: AbortSignal,
+): Promise<unknown> {
   let response: Response;
   try {
-    response = await fetch(BASE + path, { method, body, headers: type ? { "Content-Type": type } : {} });
-  } catch {
+    response = await fetch(BASE + path, {
+      method,
+      body,
+      headers: type ? { "Content-Type": type } : {},
+      signal,
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
     throw new ApiError({
       code: "NO_ANSWER",
       message: "dlish is not answering. Check that it is running, then try again.",
@@ -48,8 +60,13 @@ async function send(method: Method, path: string, body?: BodyInit, type?: string
   );
 }
 
-/** Sends a request and returns its `data`. A body is sent as JSON. */
-export async function request<T>(method: Method, path: string, body?: unknown): Promise<T> {
+/** Sends a request and returns its `data`. A body is sent as JSON. The signal gives the request up. */
+export async function request<T>(
+  method: Method,
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
   // The server refuses any change that is not JSON, so requests without a body say so too.
   const isChange = method !== "GET";
   const answer = await send(
@@ -57,6 +74,7 @@ export async function request<T>(method: Method, path: string, body?: unknown): 
     path,
     body === undefined ? undefined : JSON.stringify(body),
     isChange ? "application/json" : undefined,
+    signal,
   );
   return (answer as { data: T } | null)?.data as T;
 }

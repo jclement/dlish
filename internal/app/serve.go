@@ -29,11 +29,21 @@ const (
 	settingReady = "libraries_ready"
 	// httpStopLimit is for requests under way. Downloads have their own, longer limit.
 	httpStopLimit = 5 * time.Second
+	// indexStopLimit is for the video whose chapters and subtitles are being read.
+	indexStopLimit = 3 * time.Second
 )
 
 // Serve runs dlish until ctx ends, then stops it within 30 seconds, leaving downloads resumable.
 // web is the built interface. ready, if not nil, is told the address once dlish answers.
 func Serve(ctx context.Context, cfg Config, version string, web fs.FS, ready func(net.Addr)) error {
+	return serveWith(ctx, cfg, version, web, ready, func(db *store.Store, tools playback.Tools) backgroundWork {
+		return indexer.New(db, tools)
+	})
+}
+
+// serveWith is Serve with the part that reads videos for the search, which tests replace.
+func serveWith(ctx context.Context, cfg Config, version string, web fs.FS, ready func(net.Addr),
+	newIndex func(*store.Store, playback.Tools) backgroundWork) error {
 	programs, err := findTools()
 	if err != nil {
 		return err
@@ -93,7 +103,7 @@ func Serve(ctx context.Context, cfg Config, version string, web fs.FS, ready fun
 	if ready != nil {
 		ready(listener.Addr())
 	}
-	return run(ctx, jobs, server, indexer.New(db, tools), listener)
+	return run(ctx, jobs, server, newIndex(db, tools), listener)
 }
 
 // openStore opens the database and, on the first start only, creates the first libraries.
@@ -128,8 +138,11 @@ func prepareLibraries(ctx context.Context, db *store.Store, cfg Config) error {
 	return db.SetSetting(ctx, settingReady, "true")
 }
 
+// backgroundWork goes on until ctx ends, and may then take its time.
+type backgroundWork interface{ Run(ctx context.Context) }
+
 // run works until ctx ends or a part fails, then stops everything.
-func run(ctx context.Context, jobs *queue.Queue, server *api.Server, index *indexer.Indexer, listener net.Listener) error {
+func run(ctx context.Context, jobs *queue.Queue, server *api.Server, index backgroundWork, listener net.Listener) error {
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	web := &http.Server{
@@ -146,7 +159,8 @@ func run(ctx context.Context, jobs *queue.Queue, server *api.Server, index *inde
 		jobsErr = jobs.Run(ctx)
 	})
 	parts.Go(func() { server.Run(ctx) })
-	parts.Go(func() { index.Run(ctx) })
+	indexed := make(chan struct{})
+	go func() { defer close(indexed); index.Run(ctx) }()
 	parts.Go(func() {
 		defer stop()
 		if err := web.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
@@ -161,5 +175,11 @@ func run(ctx context.Context, jobs *queue.Queue, server *api.Server, index *inde
 		_ = web.Close()
 	}
 	parts.Wait()
+	// Reading from a share that does not answer cannot be stopped. What it reads is saved whole or not at all.
+	select {
+	case <-indexed:
+	case <-time.After(indexStopLimit):
+		slog.Warn("stopping without the search, which waits for a disk")
+	}
 	return errors.Join(jobsErr, webErr)
 }

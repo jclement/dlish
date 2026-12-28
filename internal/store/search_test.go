@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -20,7 +21,7 @@ func read(t *testing.T, s *Store, id int64, passages ...Passage) {
 	t.Helper()
 	files, err := s.ListFiles(t.Context(), id)
 	must(t, err)
-	must(t, s.SavePassages(t.Context(), id, files, passages))
+	must(t, s.SavePassages(t.Context(), id, files, passages, true))
 }
 
 func rename(t *testing.T, s *Store, id int64, title, channel, description string) {
@@ -110,8 +111,8 @@ func TestReadingAgain(t *testing.T) {
 	must(t, err)
 	unread := func(want int) {
 		t.Helper()
-		if ids, err := s.ListUnread(ctx, 0, 10); err != nil || len(ids) != want {
-			t.Fatalf("unread: %v, %v, want %d", ids, err, want)
+		if found, _ := search(t, s, ""); found.Unread != want {
+			t.Fatalf("%d unread, want %d", found.Unread, want)
 		}
 	}
 	unread(1)
@@ -128,7 +129,7 @@ func TestReadingAgain(t *testing.T) {
 	_, err = s.db.ExecContext(ctx, "INSERT INTO file (item_id, library_id, rel_path, kind, size) VALUES (?, 1, 'new.mkv', 'media', 9)", id)
 	must(t, err)
 	unread(1)
-	must(t, s.SavePassages(ctx, id, files, []Passage{says(SubtitlePassage, "late words")}))
+	must(t, s.SavePassages(ctx, id, files, []Passage{says(SubtitlePassage, "late words")}, true))
 	unread(1)
 	if _, got := search(t, s, "words"); got != nil {
 		t.Errorf("words of files that are gone are found in %v", got)
@@ -179,5 +180,194 @@ func TestSearchingManyVideos(t *testing.T) {
 		if len(ids) < maxFoundVideos/2 || took > 5*time.Second { // generous: test machines are slow
 			t.Errorf("%q: %d videos in %v", words, len(ids), took)
 		}
+	}
+}
+
+func deleteItem(t *testing.T, s *Store, id int64) {
+	t.Helper()
+	for _, statement := range []string{"DELETE FROM file WHERE item_id = ?", "DELETE FROM item WHERE id = ?"} {
+		_, err := s.db.ExecContext(t.Context(), statement, id)
+		must(t, err)
+	}
+}
+
+// LeaveOut deletes items, and SQLite gives the ID of the newest one to the next.
+func TestAddingAfterTheNewestIsGone(t *testing.T) {
+	s, c := openTest(t)
+	gone := addFiled(t, s, c, "a", "", 0, time.Minute)
+	read(t, s, gone, says(SubtitlePassage, "forgotten words"))
+	deleteItem(t, s, gone)
+	next := addFiled(t, s, c, "b", "", 0, time.Minute)
+	if next != gone {
+		t.Fatalf("the test needs the same ID again: %d and %d", gone, next)
+	}
+	for _, words := range []string{"forgotten", "forgott"} {
+		if _, got := search(t, s, words); got != nil {
+			t.Errorf("%q is still found in %v", words, got)
+		}
+	}
+	if found, _ := search(t, s, "Video b"); len(found.Videos) != 1 || found.Unread != 1 {
+		t.Errorf("the new video: %+v", found)
+	}
+	// One whose files are still noted takes its passages along as well.
+	read(t, s, next, says(SubtitlePassage, "more words"))
+	_, err := s.db.ExecContext(t.Context(), "UPDATE file SET item_id = ? WHERE item_id = ?", addFiled(t, s, c, "c", "", 0, time.Minute), next)
+	must(t, err)
+	_, err = s.db.ExecContext(t.Context(), "DELETE FROM item WHERE id = ?", next)
+	must(t, err)
+	var left int
+	must(t, s.db.QueryRow("SELECT (SELECT COUNT(*) FROM passage) + (SELECT COUNT(*) FROM passages_read WHERE item_id = ?)", next).Scan(&left))
+	if left != 0 {
+		t.Errorf("%d rows are left behind", left)
+	}
+	_, err = s.db.ExecContext(t.Context(), "INSERT INTO passage_search (passage_search) VALUES ('integrity-check')")
+	must(t, err)
+}
+
+func TestReadingLater(t *testing.T) {
+	s, c := openTest(t)
+	ctx := t.Context()
+	id := addFiled(t, s, c, "a", "", 0, time.Minute)
+	files, err := s.ListFiles(ctx, id)
+	must(t, err)
+	isDue := func() bool {
+		t.Helper()
+		_, err := s.NextUnread(ctx, nil)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			t.Fatal(err)
+		}
+		return err == nil
+	}
+	wait := firstReadWait
+	for try := 1; try <= maxReadTries; try++ {
+		if !isDue() {
+			t.Fatalf("not due for try %d", try)
+		}
+		passages := []Passage{says(SubtitlePassage, "what could be read")}
+		if try > 2 {
+			passages = nil // worse than before, so what is known stays
+		}
+		must(t, s.SavePassages(ctx, id, files, passages, false))
+		if isDue() {
+			t.Fatalf("due again at once after try %d", try)
+		}
+		found, got := search(t, s, "read")
+		if len(got) != 1 {
+			t.Errorf("after try %d what could be read is not found", try)
+		}
+		if isLast := try == maxReadTries; found.Unread != 1 && !isLast || isLast && (found.Unread != 0 || found.Unreadable != 1) {
+			t.Errorf("after try %d: %d unread, %d unreadable", try, found.Unread, found.Unreadable)
+		}
+		c.now = c.now.Add(wait - time.Minute)
+		if isDue() {
+			t.Errorf("due too early after try %d", try)
+		}
+		c.now = c.now.Add(time.Minute)
+		wait *= 2
+	}
+	if isDue() {
+		t.Error("tried for ever")
+	}
+	// Other files are a new beginning.
+	_, err = s.db.ExecContext(ctx, "INSERT INTO file (item_id, library_id, rel_path, kind, size) VALUES (?, 1, 'new.srt', 'subtitle', 9)", id)
+	must(t, err)
+	if !isDue() {
+		t.Error("not read again with other files")
+	}
+}
+
+func TestNewArrivalsAreReadFirst(t *testing.T) {
+	s, c := openTest(t)
+	ctx := t.Context()
+	old := addFiled(t, s, c, "old", "", 0, time.Minute)
+	newer := addFiled(t, s, c, "newer", "", 0, time.Minute)
+	next := func(want int64, away ...int64) {
+		t.Helper()
+		if got, err := s.NextUnread(ctx, away); err != nil || got != want {
+			t.Errorf("next is %d, %v, want %d", got, err, want)
+		}
+	}
+	next(newer)
+	// It waited in the queue for long, so its ID is low, but it arrived just now.
+	_, err := s.db.ExecContext(ctx, "UPDATE item SET updated_at = ? WHERE id = ?", c.now.Add(time.Hour).UnixMilli(), old)
+	must(t, err)
+	next(old)
+	_, err = s.db.ExecContext(ctx, "UPDATE item SET library_id = 2 WHERE id = ?", old)
+	must(t, err)
+	next(newer, 2)
+}
+
+func TestTheLineWithMostOfTheWords(t *testing.T) {
+	s, c := openTest(t)
+	id := addFiled(t, s, c, "a", "", 0, time.Minute)
+	read(t, s, id, says(SubtitlePassage, "so the first thing", "is water", "and some tea", "the the the", "in the kettles we have", "a kettle"))
+	for words, want := range map[string]time.Duration{"the kettle": 50 * time.Second, "tea kettle": 50 * time.Second, "kettle the zeb": 0, "the": 10 * time.Second} {
+		found, _ := search(t, s, words)
+		if want == 0 {
+			if len(found.Videos) != 0 {
+				t.Errorf("%q found %+v", words, found.Videos)
+			}
+			continue
+		}
+		if len(found.Videos) != 1 || found.Videos[0].Moments[0].Start != want {
+			t.Errorf("%q leads to %+v, want %v", words, found.Videos, want)
+		}
+	}
+	// Each word in a line of its own: the one that means more wins.
+	read(t, s, id, says(SubtitlePassage, "so the first thing", "is water", "and finally a kettle"))
+	if found, _ := search(t, s, "the kettle"); found.Videos[0].Moments[0].Start != 30*time.Second {
+		t.Errorf("the line is %+v", found.Videos[0].Moments[0])
+	}
+}
+
+func TestEveryBeginningOfAWord(t *testing.T) {
+	s, c := openTest(t)
+	titled := addFiled(t, s, c, "a", "", 0, time.Minute)
+	said := addFiled(t, s, c, "b", "", 0, time.Minute)
+	rename(t, s, titled, "Universités running relational m² houses", "Slow Travel", "")
+	read(t, s, said, says(SubtitlePassage, "the generations were wandering"))
+	for word, want := range map[string]int64{"universités": titled, "running": titled, "relational": titled, "generations": said, "wandering": said} {
+		for n := range []rune(word) {
+			typed := string([]rune(word)[:n+1])
+			if _, got := search(t, s, typed); !slices.Contains(got, want) {
+				t.Errorf("%q does not find %q", typed, word)
+			}
+		}
+	}
+	for _, words := range []string{"slow universi", "m² house", "m²"} {
+		if _, got := search(t, s, words); !slices.Equal(got, []int64{titled}) {
+			t.Errorf("%q found %v", words, got)
+		}
+	}
+	rename(t, s, titled, "Boats", "Slow Travel", "")
+	if _, got := search(t, s, "runni"); got != nil {
+		t.Errorf("the old title is still found in %v", got)
+	}
+}
+
+func TestATalkativeVideoHidesNobody(t *testing.T) {
+	s, c := openTest(t)
+	quiet := addFiled(t, s, c, "quiet", "", 0, time.Minute)
+	loud := addFiled(t, s, c, "loud", "", 0, time.Minute)
+	read(t, s, quiet, says(SubtitlePassage, "once in a long evening of talking about boats and bridges somebody said chess and nobody heard it"))
+	read(t, s, loud, slices.Repeat([]Passage{says(SubtitlePassage, "chess")}, bestPassages+100)...)
+	if found, got := search(t, s, "chess"); !slices.Contains(got, quiet) || found.More {
+		t.Errorf("found %v, more: %v", got, found.More)
+	}
+	for n := range maxFoundVideos {
+		addFiled(t, s, c, fmt.Sprintf("chess %d", n), "", 0, time.Minute)
+	}
+	if found, got := search(t, s, "chess"); len(got) != maxFoundVideos || !found.More {
+		t.Errorf("found %d, more: %v", len(got), found.More)
+	}
+}
+
+func TestDescriptionsCannotForgeMarks(t *testing.T) {
+	s, c := openTest(t)
+	id := addFiled(t, s, c, "a", "", 0, time.Minute)
+	rename(t, s, id, "Boats", "Slow Travel", "a "+MatchStart+"forged"+MatchEnd+" word")
+	found, _ := search(t, s, "word")
+	if text := found.Videos[0].Moments[0].Text; strings.Count(text, MatchStart) != 1 {
+		t.Errorf("the line is %q", text)
 	}
 }

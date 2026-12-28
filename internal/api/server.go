@@ -48,6 +48,7 @@ type Server struct {
 	player     *player
 	origins    *http.CrossOriginProtection
 	export     exporter
+	searches   chan struct{} // holds one for each search that runs
 }
 
 // New prepares a server.
@@ -63,6 +64,7 @@ func New(cfg Config) (*Server, error) {
 	return &Server{
 		Config: cfg, hub: newHub(), lookups: newLookups(cfg.Queue.Probe), logins: newLoginLimit(),
 		thumbnails: pictures, player: player, origins: http.NewCrossOriginProtection(),
+		searches: make(chan struct{}, searchesAtOnce),
 	}, nil
 }
 

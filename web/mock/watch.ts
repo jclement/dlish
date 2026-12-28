@@ -140,7 +140,9 @@ export class Watching {
         video: this.card(item),
         moments: has(said) ? [{ kind: "subtitle", start_seconds: 21.4, text }] : [],
       })),
+      more: videos.length > 8,
       unread: 0,
+      unreadable: 0,
     };
   }
 

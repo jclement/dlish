@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -79,4 +80,62 @@ func TestSearchPastADamagedVideo(t *testing.T) {
 	if len(found.Videos) != 1 {
 		t.Error("its subtitles should be found all the same")
 	}
+}
+
+// A share that fails for a moment loses nothing, whether opening the file fails or reading it.
+func TestSearchAfterADiskFault(t *testing.T) {
+	t.Parallel()
+	w := newWatchable(t)
+	folder := filepath.Dir(w.path)
+	w.must(os.Rename(folder, folder+".away"))
+	if unread := w.readAll(500 * time.Millisecond); unread != 1 {
+		t.Fatalf("%d videos unread without their folder, want 1", unread)
+	}
+	w.must(os.Rename(folder+".away", folder))
+	db, err := sql.Open("sqlite", filepath.Join(w.config, "dlish.db"))
+	w.must(err)
+	defer func() { _ = db.Close() }()
+	hurry := func() { // instead of waiting for the next try
+		_, err := db.Exec("UPDATE passages_read SET next_at = 0 WHERE next_at IS NOT NULL")
+		w.must(err)
+	}
+
+	// ffprobe says that the disk failed. The subtitles are found all the same, and the video stays unread.
+	hurry()
+	good := w.tools.FFprobe
+	w.tools.FFprobe = filepath.Join(t.TempDir(), "ffprobe")
+	w.must(os.WriteFile(w.tools.FFprobe, []byte("#!/bin/sh\necho 'fd:: Input/output error' >&2\nexit 1\n"), 0o700))
+	if unread := w.readAll(time.Second); unread != 1 {
+		t.Errorf("%d videos unread after a disk fault, want 1", unread)
+	}
+	var found WatchFound
+	w.b.want(http.StatusOK, "GET", "/watch/search?q=hello", nil, &found)
+	if len(found.Videos) != 1 {
+		t.Error("its subtitles should be found meanwhile")
+	}
+	w.tools.FFprobe = good
+	hurry()
+	if unread := w.readAll(20 * time.Second); unread != 0 {
+		t.Errorf("%d videos unread once the disk works, want 0", unread)
+	}
+}
+
+func TestSearchesTakeTurns(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	b := w.signedIn()
+	for range searchesAtOnce {
+		w.server.searches <- struct{}{}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, "GET", w.http.URL+prefix+"/watch/search?q=a", nil)
+	w.must(err)
+	if response, err := b.client.Do(request); err == nil {
+		_ = response.Body.Close()
+		t.Errorf("one search too many was answered with %d", response.StatusCode)
+	}
+	<-w.server.searches
+	b.want(http.StatusOK, "GET", "/watch/search?q=a", nil, nil)
+	b.want(http.StatusOK, "GET", "/watch/search?q="+strings.Repeat("%E6%97%A5", 100), nil, nil) // as many as the page lets one type
 }

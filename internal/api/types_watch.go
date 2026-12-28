@@ -34,7 +34,10 @@ type WatchFront struct {
 type WatchFound struct {
 	Shows  []WatchCard  `json:"shows"`
 	Videos []FoundVideo `json:"videos"`
+	More   bool         `json:"more"`   // other videos match as well
 	Unread int          `json:"unread"` // videos whose chapters and subtitles are not searched yet
+	// Unreadable is how many could not be read, however often dlish tried.
+	Unreadable int `json:"unreadable"`
 }
 
 // FoundVideo is a video that matches, with the lines in it that do.

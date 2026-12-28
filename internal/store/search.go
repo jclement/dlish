@@ -13,6 +13,9 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -51,25 +54,48 @@ type Line struct {
 	Text  string
 }
 
-// ListUnread returns videos on disk whose files were not read yet, the newest first, below an ID if it is
-// not zero.
-func (s *Store) ListUnread(ctx context.Context, below int64, limit int) ([]int64, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM item WHERE state = 'have' AND library_id IS NOT NULL AND (?1 = 0 OR id < ?1)
-		AND id NOT IN (SELECT item_id FROM passages_read) ORDER BY id DESC LIMIT ?2`, below, limit)
-	list, err := collect(rows, err, func(row scanner) (id int64, err error) { return id, row.Scan(&id) })
+// NextUnread returns the video to read next, the last one to arrive first, or ErrNotFound. It leaves out
+// libraries that are away, and videos that could not be read a moment ago.
+func (s *Store) NextUnread(ctx context.Context, away []int64) (int64, error) {
+	leftOut, err := toJSON(append([]int64{}, away...)) // never null, which nothing is unequal to
 	if err != nil {
-		return nil, fmt.Errorf("listing videos to read: %w", err)
+		return 0, err
 	}
-	return list, nil
+	var id int64
+	err = s.db.QueryRowContext(ctx, `SELECT item.id FROM item LEFT JOIN passages_read ON passages_read.item_id = item.id
+		WHERE state = 'have' AND library_id IS NOT NULL AND library_id NOT IN (SELECT value FROM json_each(?1))
+			AND (passages_read.item_id IS NULL OR next_at <= ?2)
+		ORDER BY updated_at DESC, item.id DESC LIMIT 1`, leftOut, s.now().UnixMilli()).Scan(&id)
+	if err != nil {
+		return 0, fmt.Errorf("looking for a video to read: %w", translate(err))
+	}
+	return id, nil
 }
 
+// How long to wait before reading a video again that could not be read: twice as long each time. After the
+// last try, almost a day later, only other files or a new download bring it back.
+const (
+	firstReadWait = 10 * time.Minute
+	maxReadTries  = 8
+)
+
 // SavePassages replaces what is known to be said in a video. files are those that were read: if the video
-// has others by now, nothing is saved, and it stays unread.
-func (s *Store) SavePassages(ctx context.Context, itemID int64, files []File, passages []Passage) error {
+// has others by now, nothing is saved, and it stays unread. isWhole is false if a file could not be read
+// this time. Then the video will be due again later, and keeps what was read before if that was more.
+func (s *Store) SavePassages(ctx context.Context, itemID int64, files []File, passages []Passage, isWhole bool) error {
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		now, err := listFiles(ctx, tx, itemID)
 		if err != nil || !slices.Equal(now, files) {
 			return err
+		}
+		if !isWhole {
+			var before int
+			if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM passage WHERE item_id = ?", itemID).Scan(&before); err != nil {
+				return err
+			}
+			if before > len(passages) {
+				return s.markRead(ctx, tx, itemID, isWhole)
+			}
 		}
 		if _, err := tx.ExecContext(ctx, "DELETE FROM passage WHERE item_id = ?", itemID); err != nil {
 			return err
@@ -92,13 +118,28 @@ func (s *Store) SavePassages(ctx context.Context, itemID int64, files []File, pa
 				return err
 			}
 		}
-		_, err = tx.ExecContext(ctx, "INSERT OR REPLACE INTO passages_read (item_id) VALUES (?)", itemID)
-		return err
+		return s.markRead(ctx, tx, itemID, isWhole)
 	})
 	if err != nil {
 		return fmt.Errorf("saving what is said in item %d: %w", itemID, err)
 	}
 	return nil
+}
+
+// markRead notes that a video was read, or when to try again.
+func (s *Store) markRead(ctx context.Context, tx *sql.Tx, itemID int64, isWhole bool) error {
+	tries, next := 0, any(nil)
+	if !isWhole {
+		err := tx.QueryRowContext(ctx, "SELECT tries FROM passages_read WHERE item_id = ?", itemID).Scan(&tries)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if tries++; tries < maxReadTries {
+			next = s.now().Add(firstReadWait << (tries - 1)).UnixMilli()
+		}
+	}
+	_, err := tx.ExecContext(ctx, "INSERT OR REPLACE INTO passages_read (item_id, tries, next_at) VALUES (?, ?, ?)", itemID, tries, next)
+	return err
 }
 
 // plainLine takes out line breaks and anything else that could pass for our own marks.
@@ -130,22 +171,30 @@ type FoundVideo struct {
 type Found struct {
 	Shows  []Card
 	Videos []FoundVideo
-	Unread int // videos whose chapters and subtitles are not searched yet
+	// More is true if other videos match as well.
+	More bool
+	// Unread is how many videos have chapters and subtitles still to be read, and Unreadable how many were
+	// tried too often.
+	Unread, Unreadable int
 }
 
 // Search looks for videos that have all the words. The last word may be unfinished.
 func (s *Store) Search(ctx context.Context, words string) (Found, error) {
 	var found Found
 	fail := func(err error) (Found, error) { return Found{}, fmt.Errorf("searching: %w", err) }
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM item WHERE state = 'have' AND library_id IS NOT NULL
-		AND id NOT IN (SELECT item_id FROM passages_read)`).Scan(&found.Unread); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(CASE WHEN passages_read.item_id IS NULL OR next_at IS NOT NULL THEN 1 END),
+			COUNT(CASE WHEN tries > 0 AND next_at IS NULL THEN 1 END)
+		FROM item LEFT JOIN passages_read ON passages_read.item_id = item.id
+		WHERE state = 'have' AND library_id IS NOT NULL`).Scan(&found.Unread, &found.Unreadable); err != nil {
 		return fail(err)
 	}
-	match := matchExpression(words)
+	match, err := s.matchExpression(ctx, words)
+	if err != nil {
+		return fail(err)
+	}
 	if match == "" {
 		return found, nil
 	}
-	var err error
 	if found.Shows, err = s.searchShows(ctx, words, match); err != nil {
 		return fail(err)
 	}
@@ -161,23 +210,63 @@ func (s *Store) Search(ctx context.Context, words string) (Found, error) {
 	if err != nil {
 		return fail(err)
 	}
-	if found.Videos, err = s.mergeFound(ctx, found.Shows, byTitle, byAnything, said); err != nil {
+	if found.Videos, found.More, err = s.mergeFound(ctx, found.Shows, byTitle, byAnything, said); err != nil {
 		return fail(err)
 	}
 	return found, nil
 }
 
-// matchExpression turns what someone typed into FTS5's language. Only letters and digits get through, each
-// word in quotes, so nothing typed can be an operator.
-func matchExpression(typed string) string {
+// matchExpression turns what someone typed into FTS5's language. Only what FTS5 takes for a part of a word
+// gets through, each word in quotes, so nothing typed can be an operator.
+func (s *Store) matchExpression(ctx context.Context, typed string) (string, error) {
 	words := strings.FieldsFunc(typed, func(letter rune) bool {
-		return !unicode.IsLetter(letter) && !unicode.IsDigit(letter) && !unicode.IsMark(letter)
+		return !unicode.IsLetter(letter) && !unicode.IsNumber(letter) && !unicode.IsMark(letter)
 	})
 	if len(words) == 0 {
-		return ""
+		return "", nil
 	}
 	words = words[:min(len(words), maxSearchWords)]
-	return `"` + strings.Join(words, `" "`) + `"*`
+	last := words[len(words)-1]
+	complete, err := s.completions(ctx, last)
+	if err != nil {
+		return "", err
+	}
+	either := []string{`"` + last + `"*`}
+	for _, word := range complete {
+		either = append(either, `"`+word+`"`)
+	}
+	var match strings.Builder
+	for _, word := range words[:len(words)-1] {
+		match.WriteString(`"` + word + `" AND `)
+	}
+	return match.String() + "(" + strings.Join(either, " OR ") + ")", nil
+}
+
+const (
+	// A beginning shorter than this is never longer than the stem, so the index of stems has it.
+	shortestBeginning = 3
+	maxCompletions    = 30
+)
+
+// completions returns words that begin like this, the most frequent first.
+func (s *Store) completions(ctx context.Context, beginning string) ([]string, error) {
+	folded := foldWord(beginning)
+	if utf8.RuneCountInString(folded) < shortestBeginning {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT term FROM word_list WHERE term >= ? AND term < ? ORDER BY doc DESC, term LIMIT ?",
+		folded, folded+string(unicode.MaxRune), maxCompletions)
+	return collect(rows, err, func(row scanner) (word string, err error) { return word, row.Scan(&word) })
+}
+
+// foldWord writes a word as the index does: small letters without accents.
+func foldWord(word string) string {
+	return strings.Map(func(letter rune) rune {
+		if letter >= 0x300 && letter <= 0x36f { // the accents, once they stand apart
+			return -1
+		}
+		return unicode.ToLower(letter)
+	}, norm.NFD.String(word))
 }
 
 // foundIn is a video, and lines of it.
@@ -194,7 +283,7 @@ func (s *Store) searchVideos(ctx context.Context, match string) ([]foundIn, erro
 			ORDER BY score LIMIT ?2)
 		SELECT video_search.rowid, snippet(video_search, 2, ?3, ?4, '…', 16) FROM video_search
 		JOIN best ON best.id = video_search.rowid WHERE video_search MATCH ?1 ORDER BY best.score, best.id DESC`,
-		match, maxFoundVideos, MatchStart, MatchEnd)
+		match, maxFoundVideos+1, MatchStart, MatchEnd) // one more, to know whether there are more
 	return collect(rows, err, func(row scanner) (foundIn, error) {
 		var video foundIn
 		var description string
@@ -206,38 +295,88 @@ func (s *Store) searchVideos(ctx context.Context, match string) ([]foundIn, erro
 	})
 }
 
+const (
+	bestOfAll = `SELECT rowid AS id, rank AS score FROM passage_search WHERE passage_search MATCH ?1 ORDER BY rank LIMIT ?2`
+	// bestOfEach takes longer, as it looks up the video of every match.
+	bestOfEach = `SELECT id, score FROM (
+			SELECT id, score, ROW_NUMBER() OVER (PARTITION BY item_id ORDER BY score, id) AS place FROM (
+				SELECT passage.id, passage.item_id, passage_search.rank AS score FROM passage_search
+				JOIN passage ON passage.id = passage_search.rowid WHERE passage_search MATCH ?1)
+		) WHERE place <= ?5 ORDER BY score LIMIT ?2`
+)
+
+// searchPassages finds lines. One video that keeps saying a word may have all of the best ones. If so, it
+// looks again and takes only a few of each.
 func (s *Store) searchPassages(ctx context.Context, match string) ([]foundIn, error) {
-	rows, err := s.db.QueryContext(ctx, `WITH best AS MATERIALIZED (
-			SELECT rowid AS id, rank AS score FROM passage_search WHERE passage_search MATCH ?1 ORDER BY rank LIMIT ?2)
-		SELECT passage.item_id, passage.kind, passage.starts, highlight(passage_search, 0, ?3, ?4) FROM passage_search
+	said, isFull, err := s.bestPassages(ctx, bestOfAll, match)
+	if err != nil || !isFull {
+		return said, err
+	}
+	videos := map[int64]bool{}
+	for _, one := range said {
+		videos[one.itemID] = true
+	}
+	if len(videos) > maxFoundVideos {
+		return said, nil
+	}
+	said, _, err = s.bestPassages(ctx, bestOfEach, match)
+	return said, err
+}
+
+// bestPassages reads the passages that best names. isFull means that there may be others.
+func (s *Store) bestPassages(ctx context.Context, best, match string) (said []foundIn, isFull bool, err error) {
+	rows, err := s.db.QueryContext(ctx, `WITH best AS MATERIALIZED (`+best+`)
+		SELECT passage.item_id, passage.kind, passage.starts, highlight(passage_search, 0, ?3, ?4), (SELECT COUNT(*) FROM best)
+		FROM passage_search
 		JOIN best ON best.id = passage_search.rowid JOIN passage ON passage.id = best.id JOIN item ON item.id = passage.item_id
 		WHERE passage_search MATCH ?1 AND item.state = 'have' AND item.library_id IS NOT NULL
-		ORDER BY best.score, best.id`, match, bestPassages, MatchStart, MatchEnd)
-	return collect(rows, err, func(row scanner) (foundIn, error) {
+		ORDER BY best.score, best.id`, match, bestPassages, MatchStart, MatchEnd, maxMoments)
+	said, err = collect(rows, err, func(row scanner) (foundIn, error) {
 		var video foundIn
 		var kind PassageKind
 		var starts, text string
-		if err := row.Scan(&video.itemID, &kind, &starts, &text); err != nil {
+		var count int
+		if err := row.Scan(&video.itemID, &kind, &starts, &text, &count); err != nil {
 			return video, err
 		}
-		start, line, err := firstMatch(starts, text)
+		isFull = count == bestPassages
+		start, line, err := bestLine(starts, text)
 		video.moments = []Moment{{Kind: kind, Start: start, Text: line}}
 		return video, err
 	})
+	return said, isFull, err
 }
 
-// firstMatch finds the first line of a passage with a found word, and when it is said.
-func firstMatch(startsJSON, text string) (time.Duration, string, error) {
+// bestLine finds the line of a passage that says most of what was looked for, and when. Lines are compared
+// by the letters of their different found words, so that "kettle" counts for more than "the".
+func bestLine(startsJSON, text string) (time.Duration, string, error) {
 	var starts []int64
 	if err := json.Unmarshal([]byte(startsJSON), &starts); err != nil {
 		return 0, "", fmt.Errorf("reading a passage's times: %w", err)
 	}
-	for n, line := range strings.Split(text, "\n") {
-		if n < len(starts) && strings.Contains(line, MatchStart) {
-			return time.Duration(starts[n]) * time.Millisecond, line, nil
+	best, most := -1, 0
+	lines := strings.Split(text, "\n")
+	for n, line := range lines {
+		if letters := foundLetters(line); n < len(starts) && letters > most {
+			best, most = n, letters
 		}
 	}
-	return 0, "", errors.New("a passage was found without a word in it")
+	if best < 0 {
+		return 0, "", errors.New("a passage was found without a word in it")
+	}
+	return time.Duration(starts[best]) * time.Millisecond, lines[best], nil
+}
+
+func foundLetters(marked string) int {
+	letters, seen := 0, map[string]bool{}
+	for _, after := range strings.Split(marked, MatchStart)[1:] {
+		word, _, _ := strings.Cut(after, MatchEnd)
+		if word = foldWord(word); !seen[word] {
+			seen[word] = true
+			letters += utf8.RuneCountInString(word)
+		}
+	}
+	return letters
 }
 
 // searchShows finds shows by name. A channel's name is in the index; a playlist's is only its folder's.
@@ -271,7 +410,7 @@ func (s *Store) searchShows(ctx context.Context, words, match string) ([]Card, e
 }
 
 // mergeFound puts the lists behind each other, with each video once and all that was found in it.
-func (s *Store) mergeFound(ctx context.Context, shows []Card, byTitle, byAnything, said []foundIn) ([]FoundVideo, error) {
+func (s *Store) mergeFound(ctx context.Context, shows []Card, byTitle, byAnything, said []foundIn) (videos []FoundVideo, more bool, err error) {
 	var order []int64
 	moments := map[int64][]Moment{}
 	isTitled := map[int64]bool{}
@@ -286,9 +425,8 @@ func (s *Store) mergeFound(ctx context.Context, shows []Card, byTitle, byAnythin
 	}
 	cards, err := s.cardsByID(ctx, order)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	var videos []FoundVideo
 	for _, id := range order {
 		card, isThere := cards[id]
 		isInShow := slices.ContainsFunc(shows, func(show Card) bool {
@@ -298,11 +436,12 @@ func (s *Store) mergeFound(ctx context.Context, shows []Card, byTitle, byAnythin
 		if !isThere || isInShow && !isTitled[id] && len(moments[id]) == 0 {
 			continue
 		}
-		if videos = append(videos, FoundVideo{Card: card, Moments: bestMoments(moments[id])}); len(videos) == maxFoundVideos {
-			break
+		if len(videos) == maxFoundVideos {
+			return videos, true, nil
 		}
+		videos = append(videos, FoundVideo{Card: card, Moments: bestMoments(moments[id])})
 	}
-	return videos, nil
+	return videos, false, nil
 }
 
 // bestMoments keeps a few lines: chapters first, and the description only if nothing is said.

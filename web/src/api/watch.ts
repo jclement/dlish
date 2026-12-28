@@ -39,7 +39,9 @@ export function useWatchCards({ library, unwatched, sort }: CardSearch) {
 export const useSearch = (words: string) =>
   useQuery({
     queryKey: [...watchKey, "search", words],
-    queryFn: () => request<WatchFound>("GET", `/watch/search?${new URLSearchParams({ q: words })}`),
+    // Using the signal ends a search whose words are not the last any more.
+    queryFn: ({ signal }) =>
+      request<WatchFound>("GET", `/watch/search?${new URLSearchParams({ q: words })}`, undefined, signal),
     enabled: words !== "",
     placeholderData: (last) => (words ? last : undefined),
   });
