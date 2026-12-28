@@ -152,6 +152,10 @@ func (s *Store) CompleteSubtitles(ctx context.Context, job Job, files []File) er
 				}
 			}
 		}
+		// The site answered, so searches take their usual turn again.
+		if _, err := tx.ExecContext(ctx, "DELETE FROM subtitles_pause WHERE site = ?", job.Site); err != nil {
+			return err
+		}
 		_, err := tx.ExecContext(ctx, "DELETE FROM filing_journal WHERE job_id = ?", job.ID)
 		return err
 	})

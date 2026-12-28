@@ -196,16 +196,10 @@ func TestCancelSubtitles(t *testing.T) {
 	}
 }
 
-func TestSubtitlesWithoutTheVideo(t *testing.T) {
+func TestSubtitlesAreNotAskedInVain(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	item := w.filed("one")
-	w.must(os.Remove(w.path("one", ".mkv")))
-	w.must(w.queue.GetSubtitles(t.Context(), item.ID, english))
-	job := w.untilJob(item, model.JobNeedsUser)
-	if !strings.Contains(job.ErrorText, "not where dlish put it") || w.fake.Count("subs") != 0 {
-		t.Errorf("%q, ran %q", job.ErrorText, w.fake.Log())
-	}
 	var refused *Refusal
 	for _, want := range []store.Subtitles{{}, {Langs: []string{"--exec"}}} {
 		if err := w.queue.GetSubtitles(t.Context(), item.ID, want); !errors.As(err, &refused) {

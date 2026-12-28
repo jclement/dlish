@@ -18,6 +18,14 @@ type schedule struct {
 	network   []time.Duration // before each further try
 	unknown   time.Duration   // one more try for a failure dlish does not know
 	sitePause time.Duration
+	// refused is before each further try of a job that its site refused. Each is longer than sitePause, so that
+	// other jobs go first when the pause ends, and one that is always refused cannot hold them up.
+	refused []time.Duration
+	// searchGaps is how many of the usual gaps, about 30 seconds in all, come after a search for subtitles that was
+	// one of many. Such searches take moments, and would ask a site more often than downloads ever do.
+	searchGaps int
+	// signIn is how long searches leave a site alone that wants a signed-in account for one after another.
+	signIn time.Duration
 	// extractor is the longest wait for an update check, which normally ends it much sooner. It
 	// outlasts the updater's own limit of 20 minutes.
 	extractor time.Duration
@@ -34,6 +42,9 @@ var defaultSchedule = schedule{
 	network:    []time.Duration{time.Minute, 10 * time.Minute, time.Hour, 6 * time.Hour, 24 * time.Hour},
 	unknown:    10 * time.Minute,
 	sitePause:  time.Hour,
+	refused:    []time.Duration{2 * time.Hour, 4 * time.Hour, 8 * time.Hour, 16 * time.Hour},
+	searchGaps: 4,
+	signIn:     24 * time.Hour,
 	extractor:  30 * time.Minute,
 	soon:       time.Minute,
 	notMounted: 5 * time.Minute,
@@ -49,8 +60,8 @@ const maxAttempts = 6
 // rechecks is how often a video of a show that is private or gone gets another try.
 const rechecks = 2
 
-// refusalsToHold is how many downloads in a row a site refuses without a signed-in account before the
-// rest of the show waits for a person.
+// refusalsToHold is how many jobs of a kind in a row a site refuses without a signed-in account before the
+// rest of the show waits for a person, or its searches for subtitles for a day.
 const refusalsToHold = 3
 
 // failed is a failure with everything needed to decide on it.
@@ -62,6 +73,8 @@ type failed struct {
 	// not mounted.
 	waitOnly bool
 	final    bool // trying again is pointless
+	// onlySubtitles marks trouble with a subtitle file alone, which says nothing about downloads.
+	onlySubtitles bool
 }
 
 // errGaveUp ends a job that crashes dlish or fails in changing ways.
@@ -73,7 +86,7 @@ func explain(err error) failed {
 	var check *filing.CheckError
 	switch {
 	case errors.As(err, &engine):
-		return failed{class: engine.Class, text: engine.Message, detail: engine.Raw}
+		return failed{class: engine.Class, text: engine.Message, detail: engine.Raw, onlySubtitles: engine.OnlySubtitles}
 	case errors.Is(err, errGaveUp):
 		return failed{class: model.ErrUnknown, text: Sentence(err), final: true}
 	case errors.Is(err, filing.ErrVideoGone):
@@ -95,9 +108,11 @@ func explain(err error) failed {
 // verdict is what to record, and what to do beyond this job.
 type verdict struct {
 	store.Failure
-	pauseSite   bool
-	holdForDisk bool
-	freshen     bool // look for a newer yt-dlp, then try again
+	pauseSite time.Time // when its jobs may start again; zero for no pause
+	// pauseSubtitles is the same for only its searches for subtitles.
+	pauseSubtitles time.Time
+	holdForDisk    bool
+	freshen        bool // look for a newer yt-dlp, then try again
 }
 
 // decide applies the table. previous is the class of the job's last failure.
@@ -114,8 +129,17 @@ func (s schedule) decide(failure failed, job store.Job, item store.Item, now tim
 	}
 	switch failure.class {
 	case model.ErrRateLimited:
-		wait(s.sitePause)
-		result.KeepAttempts, result.pauseSite = true, true
+		// Only searches are held back by what only they need.
+		if job.Kind == store.JobSubtitles && failure.onlySubtitles {
+			result.pauseSubtitles = now.Add(s.sitePause)
+		} else {
+			result.pauseSite = now.Add(s.sitePause)
+		}
+		if job.Attempt < len(s.refused) {
+			wait(s.refused[job.Attempt])
+		} else {
+			result.Text += " It went on like that, so dlish has stopped trying."
+		}
 	case model.ErrNotLiveYet:
 		wait(s.notLive)
 		if item.Media.StartsAt.After(result.RunAfter) {

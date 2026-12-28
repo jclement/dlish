@@ -65,9 +65,10 @@ out, which is what makes taking over at once safe.
   A filing that finds one gone moves it again, or stops and keeps staging.
 - **A plain link's identity** is yt-dlp's ID and a hash of the page's address, because that ID is only
   the last part of it. A link whose address changes each time therefore counts as new each time.
-- **Waiting is not failing.** A rate limit, a full disk, a disk that is not mounted and a stream that
-  has not ended do not use up attempts. A rate limit pauses the site; a full disk pauses everything
-  until 1 GB more is free or someone asks for a retry.
+- **Waiting is not failing.** A full disk, a disk that is not mounted and a stream that has not ended do not use
+  up attempts. A full disk pauses everything until 1 GB more is free or someone asks for a retry.
+- **One refused video does not hold the rest.** A rate limit pauses the site for an hour. The job that met it
+  waits longer, 2 hours and then twice as long each time, so others go first. It stops at the fifth refusal.
 - **A library whose disk is away holds up only itself.** Its jobs are not claimed until a check, once a
   minute, finds it well again. No job is claimed before the first check after a start.
 - **Pause, stop and cancel** end yt-dlp but let filing finish, which takes moments. Cancelling a job
@@ -94,16 +95,25 @@ already. Profiles leave machine-made subtitles out, and most videos have no othe
   after new videos and before the back catalogue, since each takes moments and an old channel can take weeks.
 - **The video stays `have`**, whatever becomes of the job, and does not count as newly arrived. It can be
   watched, and deleted: that ends the job, and so does anything else that takes the video off the disk. Limits
-  spare it only while the job runs or files.
+  spare it only while the job runs or files. If the video turns out to be gone, the job ends by itself and the
+  video counts as missing, so that it can be downloaded again.
 - **Filing only adds** (`filing.AddSubtitles`). It uses the journal, names the files after the video and moves
   nothing but subtitles. One that is there stays, and is recorded as found and not as dlish's own. Each run
   starts from an empty staging folder, because yt-dlp takes half a file for a whole one.
-- **None is an answer, not a failure.** `no_subtitles` notes for which languages, and whether machine-made
-  ones would have done. Asking for many passes over a video only if that covers the new wishes. When many were asked
-  for, a video that is private, gone or for members counts as having none, so that nobody has to dismiss
-  hundreds. A refusal, or a site that says it holds some back, is a failure and is never noted.
-- **It says nothing about yt-dlp's health.** Success does not count for the version in use, because finding
-  subtitles does not prove that it can download.
+- **It never holds up downloads.** A refusal of a subtitle file alone pauses only the searches of that site
+  (`subtitles_pause`). A refusal of the whole site pauses everything there, and afterwards every download that can
+  run goes before the searches, however many wait, until one of them is answered. A site that wants a signed-in
+  account for three in a row gets no searches for a day; the show's downloads go on.
+- **Many take their time.** After a search that was one of many, the next such one waits about 30 seconds.
+  Otherwise they would be faster than any download, and near the number of requests at which YouTube refuses.
+- **None is an answer, not a failure.** It counts only if yt-dlp says that the site lists none in these languages
+  and gave no warning about something it could not fetch (`ytdlp/subtitles.go`). An empty file, a missing one and
+  subtitles that the site holds back, if they were asked for, are failures. `no_subtitles` notes for which
+  languages, and whether machine-made ones would have done. Asking for many passes over a video only if that
+  covers the new wishes. When many were asked for, a video that is private, gone or for members counts as having
+  none, so that nobody has to dismiss hundreds.
+- **It says nothing about yt-dlp's health.** Neither success nor failure counts for or against the version in
+  use, because subtitles do not show whether it can download.
 
 ## How a whole show works
 

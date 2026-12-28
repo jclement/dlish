@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -209,4 +210,67 @@ func TestMigrationKeepsJobs(t *testing.T) {
 	if job.Kind != JobDownload || len(job.Subtitles.Langs) != 0 {
 		t.Errorf("job %+v", job)
 	}
+}
+
+// What was read from subtitles before misses lines, so it is read again.
+func TestMigrationReadsSubtitlesAgain(t *testing.T) {
+	const withSubtitles = `INSERT INTO file (item_id, library_id, rel_path, kind, size) VALUES (4, 1, 'Films/four.en.srt', 'subtitle', 9);
+		INSERT INTO passages_read VALUES (4, 0, NULL);`
+	for name, test := range map[string]struct {
+		extra string
+		want  error
+	}{"with subtitles": {withSubtitles, nil}, "without": {"", ErrNotFound}} {
+		s := openOld(t, [2]string{"0001_init.sql", step1}, [2]string{"0002_shows.sql"}, [2]string{"0003_watching.sql", step3},
+			[2]string{"0004_search.sql", step4}, [2]string{"0005_keeping.sql", test.extra + "INSERT OR IGNORE INTO passages_read SELECT id, 0, NULL FROM item; PRAGMA user_version = 5;"})
+		if id, err := s.NextUnread(t.Context(), nil); !errors.Is(err, test.want) || err == nil && id != 4 {
+			t.Errorf("%s: next to read is %d, %v", name, id, err)
+		}
+	}
+}
+
+// Once the site refused, every download that can run goes before the searches, until one of those is answered.
+func TestSubtitlesGoLastAfterARefusal(t *testing.T) {
+	s, clock := openTest(t)
+	ctx := t.Context()
+	var ids []int64
+	for _, name := range []string{"back1", "back2", "sub1", "sub2", "sub3"} {
+		ids = append(ids, addItem(t, s, name, boxingDay).ID)
+	}
+	for _, id := range ids[:2] {
+		_, _, err := s.EnqueueJob(ctx, NewJob{ItemID: id, Site: testSite, Priority: PriorityBackfill})
+		must(t, err)
+	}
+	arrive(t, s, ids[2:]...)
+	_, err := s.AskAllSubtitles(ctx, Shelf{LibraryID: 2}, english, sameSite)
+	must(t, err)
+	next := func(want string) Job {
+		t.Helper()
+		job := claim(t, s)
+		if job.Kind != want {
+			t.Fatalf("claimed a %s job, want %s", job.Kind, want)
+		}
+		return job
+	}
+	refused := next(JobSubtitles)
+	must(t, s.PauseSite(ctx, testSite, clock.read().Add(time.Hour)))
+	must(t, s.FailJob(ctx, refused, Failure{Class: model.ErrRateLimited, RunAfter: clock.read().Add(2 * time.Hour)}))
+	wantNoJob(t, s)
+	clock.advance(time.Hour)
+	must(t, s.CancelJob(ctx, next(JobDownload).ID))
+	must(t, s.CancelJob(ctx, next(JobDownload).ID))
+	must(t, s.CompleteSubtitles(ctx, next(JobSubtitles), nil))
+	_, _, err = s.EnqueueJob(ctx, NewJob{ItemID: ids[0], Site: testSite, Priority: PriorityBackfill})
+	must(t, err)
+	last := next(JobSubtitles) // it was answered, so searches go before the back catalogue again
+
+	// A refusal of the subtitles alone does not hold up downloads.
+	must(t, s.PauseSubtitles(ctx, testSite, clock.read().Add(3*time.Hour)))
+	must(t, s.FailJob(ctx, last, Failure{Class: model.ErrRateLimited, RunAfter: clock.read()}))
+	must(t, s.CancelJob(ctx, next(JobDownload).ID))
+	wantNoJob(t, s)
+	if pauses, err := s.SubtitlePauses(ctx); err != nil || len(pauses) != 1 {
+		t.Errorf("paused %v, %v", pauses, err)
+	}
+	must(t, s.RetryJob(ctx, last.ID)) // someone asked for it
+	next(JobSubtitles)
 }

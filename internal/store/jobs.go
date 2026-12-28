@@ -41,8 +41,10 @@ const (
 )
 
 // inTurn is SQL for the order in which jobs run. Subtitles go before downloads of the same priority: they take
-// moments, and an old channel can take weeks.
-const inTurn = "priority DESC, kind DESC, id"
+// moments, and an old channel can take weeks. Where the site refused lately they go last, however many wait, so
+// that they cannot use up every hour between two refusals.
+const inTurn = `(job.kind = 'subtitles' AND job.site IN (SELECT site FROM subtitles_pause WHERE goes_last = 1)),
+	priority DESC, kind DESC, id`
 
 // Job is one download, or one search for subtitles, waiting, running or finished. Finished jobs are the history.
 type Job struct {
@@ -249,6 +251,8 @@ func (s *Store) CountWaiting(ctx context.Context) ([]Queued, error) {
 type Skip struct {
 	Sites     []string
 	Libraries []int64 // such as those whose disk is not there
+	// Searches are sites where no search for subtitles that is one of many may start.
+	Searches []string
 }
 
 // isHeld is SQL for a job of a show that waits for a person to sign in. One that a person pasted is not
@@ -257,7 +261,7 @@ const isHeld = `(job.priority < 0 AND EXISTS (SELECT 1 FROM item JOIN show ON sh
 	WHERE item.id = job.item_id AND show.login_site = job.site))`
 
 // ClaimJob takes the next job that may run: the first inTurn, whose time has come, whose
-// site has nothing running and is not paused, and that is neither held nor in skip. It first returns
+// site has nothing running and is not paused, also not for its kind, and that is neither held nor in skip. It first returns
 // expired leases to the queue. It returns ErrNoJob when there is nothing to do.
 func (s *Store) ClaimJob(ctx context.Context, lease time.Duration, ytdlpVersion string, skip Skip) (Job, error) {
 	var job Job
@@ -268,8 +272,12 @@ func (s *Store) ClaimJob(ctx context.Context, lease time.Duration, ytdlpVersion 
 			return err
 		}
 		var id int64
-		args := []any{now.UnixMilli(), now.UnixMilli()}
+		args := []any{now.UnixMilli(), now.UnixMilli(), now.UnixMilli()}
 		for _, site := range skip.Sites {
+			args = append(args, site)
+		}
+		args = append(args, PriorityBackfill)
+		for _, site := range skip.Searches {
 			args = append(args, site)
 		}
 		for _, library := range skip.Libraries {
@@ -279,7 +287,9 @@ func (s *Store) ClaimJob(ctx context.Context, lease time.Duration, ytdlpVersion 
 			WHERE state IN ('queued', 'waiting') AND run_after <= ?
 				AND site NOT IN (SELECT site FROM job WHERE state = 'running')
 				AND site NOT IN (SELECT site FROM site_pause WHERE until > ?)
+				AND NOT (kind = 'subtitles' AND site IN (SELECT site FROM subtitles_pause WHERE until > ?))
 				AND site NOT IN (`+placeholders(len(skip.Sites))+`)
+				AND NOT (kind = 'subtitles' AND priority <= ? AND site IN (`+placeholders(len(skip.Searches))+`))
 				AND NOT EXISTS (SELECT 1 FROM item WHERE item.id = job.item_id AND library_id IN (`+placeholders(len(skip.Libraries))+`))
 				AND NOT `+isHeld+`
 			ORDER BY `+inTurn+` LIMIT 1`, args...).Scan(&id)
@@ -375,8 +385,8 @@ type Failure struct {
 	Detail string // yt-dlp's own words
 	// RunAfter is the next try. Zero means a person must decide first.
 	RunAfter time.Time
-	// KeepAttempts leaves the attempt count alone, for waits that are nobody's failure: a site's
-	// rate limit, or a stream that has not started.
+	// KeepAttempts leaves the attempt count alone, for waits that are nobody's failure: a disk that is
+	// away, or a stream that has not started.
 	KeepAttempts bool
 }
 
@@ -492,7 +502,8 @@ func (s *Store) MoveUp(ctx context.Context, itemID int64) error {
 }
 
 // RetryJob runs a waiting or stopped job as soon as possible, with its attempts and last error
-// forgotten. Someone asked for it, so it also ends a pause of the job's site.
+// forgotten. Someone asked for it, so it also ends a pause of the job's site, and for a search for
+// subtitles what holds those back.
 func (s *Store) RetryJob(ctx context.Context, id int64) error {
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		now := s.now().UnixMilli()
@@ -500,7 +511,11 @@ func (s *Store) RetryJob(ctx context.Context, id int64) error {
 			error_detail = '', updated_at = ? WHERE id = ? AND state IN ('queued', 'waiting', 'needs_user')`, now, now, id); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, "DELETE FROM site_pause WHERE site = (SELECT site FROM job WHERE id = ?)", id)
+		if _, err := tx.ExecContext(ctx, "DELETE FROM site_pause WHERE site = (SELECT site FROM job WHERE id = ?)", id); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `DELETE FROM subtitles_pause
+			WHERE site = (SELECT site FROM job WHERE id = ? AND kind = 'subtitles')`, id)
 		return err
 	})
 	if err != nil {
@@ -511,22 +526,50 @@ func (s *Store) RetryJob(ctx context.Context, id int64) error {
 
 // ---- Waiting together ----
 
-// PauseSite keeps every job of a site from starting before a time.
+// PauseSite keeps every job of a site from starting before a time. From then on downloads go before searches for
+// subtitles, until one of those is answered.
 func (s *Store) PauseSite(ctx context.Context, site string, until time.Time) error {
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO site_pause (site, until) VALUES (?, ?)
-		ON CONFLICT (site) DO UPDATE SET until = max(until, excluded.until)`, site, until.UnixMilli()); err != nil {
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO site_pause (site, until) VALUES (?, ?)
+			ON CONFLICT (site) DO UPDATE SET until = max(until, excluded.until)`, site, until.UnixMilli()); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO subtitles_pause (site, until, goes_last) VALUES (?, 0, 1)
+			ON CONFLICT (site) DO UPDATE SET goes_last = 1`, site)
+		return err
+	})
+	if err != nil {
 		return fmt.Errorf("pausing %s: %w", site, err)
+	}
+	return nil
+}
+
+// PauseSubtitles keeps only a site's searches for subtitles from starting before a time.
+func (s *Store) PauseSubtitles(ctx context.Context, site string, until time.Time) error {
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO subtitles_pause (site, until, goes_last) VALUES (?, ?, 0)
+		ON CONFLICT (site) DO UPDATE SET until = max(until, excluded.until)`, site, until.UnixMilli()); err != nil {
+		return fmt.Errorf("pausing subtitles from %s: %w", site, err)
 	}
 	return nil
 }
 
 // SitePauses returns the sites paused now and until when.
 func (s *Store) SitePauses(ctx context.Context) (map[string]time.Time, error) {
+	return s.pauses(ctx, "site_pause")
+}
+
+// SubtitlePauses returns the sites where only searches for subtitles are paused now, and until when.
+func (s *Store) SubtitlePauses(ctx context.Context) (map[string]time.Time, error) {
+	return s.pauses(ctx, "subtitles_pause")
+}
+
+// pauses reads one of the two tables of pauses.
+func (s *Store) pauses(ctx context.Context, table string) (map[string]time.Time, error) {
 	type pause struct {
 		site  string
 		until sql.NullInt64
 	}
-	rows, err := s.db.QueryContext(ctx, "SELECT site, until FROM site_pause WHERE until > ?", s.now().UnixMilli())
+	rows, err := s.db.QueryContext(ctx, "SELECT site, until FROM "+table+" WHERE until > ?", s.now().UnixMilli())
 	pauses, err := collect(rows, err, func(row scanner) (found pause, err error) {
 		err = row.Scan(&found.site, &found.until)
 		return found, err

@@ -13,7 +13,9 @@ type Error struct {
 	Class   model.ErrorClass
 	Message string // one plain sentence, or yt-dlp's own words when dlish does not know the failure
 	Raw     string // everything yt-dlp said, without the proxy credential
-	cause   error
+	// OnlySubtitles means that the video could be had, and only a subtitle file could not.
+	OnlySubtitles bool
+	cause         error
 }
 
 func (e *Error) Error() string { return e.Message }

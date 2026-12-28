@@ -30,12 +30,21 @@ func TestSubtitlesReachThePlayerAndTheSearch(t *testing.T) {
 	if unread := w.readAll(20 * time.Second); unread != 0 {
 		t.Fatalf("%d unread", unread)
 	}
+	// While only searches are held back, a waiting one says until when.
+	until := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	if err := w.store.PauseSubtitles(t.Context(), "example.test", until); err != nil {
+		t.Fatal(err)
+	}
 	w.fake.OnSubs("one", `printf '1\n00:00:03,000 --> 00:00:04,000\nBonjour dirigeable\n' > media.fr.srt`)
 	var item Item
 	w.b.want(http.StatusOK, "POST", w.base+"/subtitles", SubtitlesRequest{Languages: []string{"fr"}}, &item)
 	if item.State != "have" || item.Job == nil || item.Job.Kind != "subtitles" {
 		t.Errorf("asked: %+v", item)
 	}
+	if item.Job == nil || item.Job.RunAfter == nil || !item.Job.RunAfter.Equal(until) {
+		t.Fatalf("it does not say that it waits until %s: %+v", until, item.Job)
+	}
+	w.b.want(http.StatusOK, "POST", fmt.Sprintf("/jobs/%d/retry", item.Job.ID), nil, nil)
 	if item = w.b.untilIdle(w.id); item.State != "have" || item.NoSubtitles {
 		t.Errorf("the video: %+v", item)
 	}

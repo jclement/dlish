@@ -19,14 +19,20 @@ func TestDecide(t *testing.T) {
 		wait    time.Duration // zero: a person must decide
 		keep    bool
 		site    bool
+		subs    bool
 		hold    bool
 		freshen bool
 	}{
-		"network, first":           {failure: failed{class: model.ErrNetwork}, wait: time.Minute},
-		"network, second":          {failure: failed{class: model.ErrNetwork}, job: store.Job{Attempt: 1}, wait: 10 * time.Minute},
-		"network, fifth":           {failure: failed{class: model.ErrNetwork}, job: store.Job{Attempt: 4}, wait: 24 * time.Hour},
-		"network, sixth":           {failure: failed{class: model.ErrNetwork}, job: store.Job{Attempt: 5}},
-		"rate limited":             {failure: failed{class: model.ErrRateLimited}, job: store.Job{Attempt: 5}, wait: time.Hour, keep: true, site: true},
+		"network, first":       {failure: failed{class: model.ErrNetwork}, wait: time.Minute},
+		"network, second":      {failure: failed{class: model.ErrNetwork}, job: store.Job{Attempt: 1}, wait: 10 * time.Minute},
+		"network, fifth":       {failure: failed{class: model.ErrNetwork}, job: store.Job{Attempt: 4}, wait: 24 * time.Hour},
+		"network, sixth":       {failure: failed{class: model.ErrNetwork}, job: store.Job{Attempt: 5}},
+		"rate limited":         {failure: failed{class: model.ErrRateLimited}, wait: 2 * time.Hour, site: true},
+		"rate limited, fourth": {failure: failed{class: model.ErrRateLimited}, job: store.Job{Attempt: 3}, wait: 16 * time.Hour, site: true},
+		"rate limited, fifth":  {failure: failed{class: model.ErrRateLimited}, job: store.Job{Attempt: 4}, site: true},
+		"a search refused":     {failure: failed{class: model.ErrRateLimited}, job: store.Job{Kind: store.JobSubtitles}, wait: 2 * time.Hour, site: true},
+		"a subtitle file refused": {failure: failed{class: model.ErrRateLimited, onlySubtitles: true},
+			job: store.Job{Kind: store.JobSubtitles}, wait: 2 * time.Hour, subs: true},
 		"needs login":              {failure: failed{class: model.ErrNeedsLogin}},
 		"members only":             {failure: failed{class: model.ErrMembersOnly}},
 		"unavailable":              {failure: failed{class: model.ErrUnavailable}},
@@ -52,7 +58,7 @@ func TestDecide(t *testing.T) {
 			if !got.RunAfter.IsZero() {
 				wait = got.RunAfter.Sub(now)
 			}
-			if wait != test.wait || got.KeepAttempts != test.keep || got.pauseSite != test.site || got.holdForDisk != test.hold || got.freshen != test.freshen {
+			if wait != test.wait || got.KeepAttempts != test.keep || got.pauseSite.IsZero() == test.site || got.pauseSubtitles.IsZero() == test.subs || got.holdForDisk != test.hold || got.freshen != test.freshen {
 				t.Errorf("wait %s, verdict %+v", wait, got)
 			}
 		})

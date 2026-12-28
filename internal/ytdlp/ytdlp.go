@@ -14,7 +14,6 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -166,42 +165,6 @@ func (r Runner) Download(ctx context.Context, req Request, onProgress func(model
 		return Result{}, localFailure(err)
 	}
 	return result, nil
-}
-
-// withheld is yt-dlp saying that a site has subtitles which it did not hand over.
-var withheld = regexp.MustCompile(`(?i)missing subtitles languages`)
-
-// Subtitles fetches only the subtitles that req.Profile asks for into req.Dir, and lists them. None means that the
-// video has none; whatever else kept them away is an error. Its folder must be empty, as a part of a subtitle
-// left by an earlier run would pass for the whole.
-func (r Runner) Subtitles(ctx context.Context, req Request) ([]File, error) {
-	link, err := ParseURL(req.URL)
-	if err != nil {
-		return nil, err
-	}
-	args, err := r.subtitlesArgs(req.Profile, link.String())
-	if err != nil {
-		return nil, err
-	}
-	var warnings string
-	if err := r.run(ctx, invocation{args: args, dir: req.Dir, cookies: req.Cookies, stdout: io.Discard, said: &warnings}); err != nil {
-		return nil, err
-	}
-	entries, err := os.ReadDir(req.Dir)
-	if err != nil {
-		return nil, localFailure(fmt.Errorf("listing the download folder: %w", err))
-	}
-	var found []File
-	for _, entry := range entries {
-		if file, ok := identify(entry); ok && file.Role == RoleSubtitle {
-			file.Path = filepath.Join(req.Dir, entry.Name())
-			found = append(found, file)
-		}
-	}
-	if len(found) == 0 && withheld.MatchString(warnings) {
-		return nil, &Error{Class: model.ErrUnknown, Message: "The site did not say which subtitles this video has.", Raw: warnings}
-	}
-	return found, nil
 }
 
 // localFailure wraps a problem that came after yt-dlp succeeded.

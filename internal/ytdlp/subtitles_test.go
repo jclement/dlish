@@ -53,7 +53,7 @@ func TestSubtitles(t *testing.T) {
 		return Request{URL: testLink, Dir: t.TempDir(), Profile: model.Profile{SubLangs: []string{"en"}}}
 	}
 	t.Run("some", func(t *testing.T) {
-		files, err := fakeRunner(t, "touch media.en.srt media.jpg media.en.vtt.part; ln -s /etc/passwd media.fr.srt").Subtitles(t.Context(), request(t))
+		files, err := fakeRunner(t, "echo words > media.en.srt; touch media.de.srt media.jpg media.en.vtt.part; ln -s /etc/passwd media.fr.srt").Subtitles(t.Context(), request(t))
 		if err != nil || len(files) != 1 || filepath.Base(files[0].Path) != "media.en.srt" || files[0].Lang != "en" {
 			t.Errorf("files %+v, %v", files, err)
 		}
@@ -64,17 +64,60 @@ func TestSubtitles(t *testing.T) {
 			t.Errorf("files %+v, %v", files, err)
 		}
 	})
+	const lost = "ERROR: Unable to download video subtitles for 'en': HTTP Error "
 	for name, test := range map[string]struct {
-		script string
-		class  model.ErrorClass
+		error string
+		class model.ErrorClass
+		only  bool
 	}{
-		"slowed down": {"echo 'ERROR: Unable to download video subtitles: HTTP Error 429: Too Many Requests' >&2; exit 1", model.ErrRateLimited},
-		"withheld": {"echo 'WARNING: [youtube] x: There are missing subtitles languages because a PO token was not provided' >&2",
-			model.ErrUnknown},
+		"file refused":    {lost + "429: Too Many Requests", model.ErrRateLimited, true},
+		"file missing":    {lost + "404: Not Found", model.ErrNetwork, true},
+		"file forbidden":  {lost + "403: Forbidden", model.ErrNetwork, true},
+		"video refused":   {"ERROR: [youtube] x: HTTP Error 429: Too Many Requests", model.ErrRateLimited, false},
+		"video not there": {"ERROR: [youtube] x: Private video", model.ErrUnavailable, false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := fakeRunner(t, test.script).Subtitles(t.Context(), request(t))
-			_ = wantClass(t, err, test.class)
+			_, err := fakeRunner(t, `echo "`+test.error+`" >&2; exit 1`).Subtitles(t.Context(), request(t))
+			if failed := wantClass(t, err, test.class); failed.OnlySubtitles != test.only {
+				t.Errorf("only the subtitles: %v", failed.OnlySubtitles)
+			}
 		})
 	}
+	t.Run("empty file", func(t *testing.T) {
+		_, err := fakeRunner(t, "touch media.en.srt").Subtitles(t.Context(), request(t))
+		_ = wantClass(t, err, model.ErrNetwork)
+	})
+}
+
+// A run that ends well without a file means "none" only if yt-dlp says so and could read everything.
+func TestNoSubtitlesOrNotRead(t *testing.T) {
+	const missing = "WARNING: [youtube] x: There are missing subtitles languages because a PO token was not provided. "
+	for warning, want := range map[string]struct {
+		auto  bool
+		class model.ErrorClass // empty: there are none
+	}{
+		"": {},
+		"WARNING: [youtube] x: Unable to download JSON metadata: HTTP Error 429: Too Many Requests":             {class: model.ErrRateLimited},
+		"WARNING: [youtube] x: Unable to download API page: The read operation timed out":                       {class: model.ErrNetwork},
+		"WARNING: [youtube] x: Unable to download webpage: HTTP Error 404: Not Found":                           {class: model.ErrNetwork},
+		"WARNING: [youtube] x: Unable to download webpage: The read operation timed out. Retrying (1/3)...":     {},
+		"WARNING: [youtube] Unable to fetch GVS PO Token for web client: Missing required Visitor Data.":        {},
+		"WARNING: [youtube] x: n challenge solving failed: Some formats may be missing.":                        {},
+		missing + "Automatic captions for 1 languages are missing.":                                             {},
+		missing + "Automatic captions for 2 languages are missing. ":                                            {auto: true, class: model.ErrUnknown},
+		missing + "Subtitles for these languages are missing: de, fr.":                                          {auto: true},
+		missing + "Subtitles for these languages are missing: de, en-GB. Automatic captions for 1 are missing.": {class: model.ErrUnknown},
+	} {
+		t.Run(warning, func(t *testing.T) {
+			request := Request{URL: testLink, Dir: t.TempDir(), Profile: model.Profile{SubLangs: []string{"en.*"}, AutoSubs: want.auto}}
+			files, err := fakeRunner(t, `echo "`+warning+`" >&2; echo "[info] `+noneListed+`"`).Subtitles(t.Context(), request)
+			if want.class != "" {
+				_ = wantClass(t, err, want.class)
+			} else if err != nil || len(files) != 0 {
+				t.Errorf("files %+v, %v", files, err)
+			}
+		})
+	}
+	_, err := fakeRunner(t, "true").Subtitles(t.Context(), Request{URL: testLink, Dir: t.TempDir(), Profile: model.Profile{SubLangs: []string{"en"}}})
+	_ = wantClass(t, err, model.ErrUnknown)
 }

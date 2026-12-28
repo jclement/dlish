@@ -194,10 +194,12 @@ func (s *Store) TotalsByLibrary(ctx context.Context) (map[int64]LibraryTotals, e
 	return totals, nil
 }
 
-// LibraryBusy reports whether an unfinished download is going to a library.
+// LibraryBusy reports whether files are on their way to a library: an unfinished download, or subtitles that are
+// being fetched or filed. A search for subtitles that only waits looks up the folder when its turn comes.
 func (s *Store) LibraryBusy(ctx context.Context, id int64) (busy bool, err error) {
 	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM item JOIN job ON job.item_id = item.id
-		WHERE library_id = ? AND job.state IN ('queued', 'running', 'waiting', 'needs_user'))`, id).Scan(&busy); err != nil {
+		WHERE library_id = ? AND job.state IN ('queued', 'running', 'waiting', 'needs_user')
+			AND (job.kind <> 'subtitles' OR job.state = 'running' OR EXISTS (SELECT 1 FROM filing_journal WHERE job_id = job.id)))`, id).Scan(&busy); err != nil {
 		return false, fmt.Errorf("looking for downloads into library %d: %w", id, err)
 	}
 	return busy, nil

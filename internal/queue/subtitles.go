@@ -8,15 +8,13 @@ import (
 	"io/fs"
 	"log/slog"
 	"slices"
+	"time"
 
 	"github.com/jclement/dlish/internal/filing"
 	"github.com/jclement/dlish/internal/model"
 	"github.com/jclement/dlish/internal/store"
 	"github.com/jclement/dlish/internal/ytdlp"
 )
-
-// errNotFiled ends a search for subtitles whose video has gone meanwhile.
-var errNotFiled = errors.New("the video is not on disk any more")
 
 // ---- Asking ----
 
@@ -72,12 +70,7 @@ func checkSubtitles(want store.Subtitles) error {
 // subtitles does the work of a job. begun is set if its files were being filed when something interrupted it.
 func (q *Queue) subtitles(r *run, library model.Library, begun bool) error {
 	if r.item.State != model.ItemHave {
-		if begun {
-			if err := filing.Undo(context.WithoutCancel(r.ctx), library, q.Store.FilingJournal(r.job)); err != nil {
-				return err
-			}
-		}
-		return errNotFiled
+		return filing.ErrVideoGone
 	}
 	if !begun {
 		if err := q.fetchSubtitles(r, library); err != nil {
@@ -148,7 +141,8 @@ func (q *Queue) fileSubtitles(r *run, library model.Library) error {
 	return q.Store.CompleteSubtitles(ctx, r.job, files)
 }
 
-// filedVideo returns the video itself among an item's files. It returns filing.ErrVideoGone if that is not there.
+// filedVideo returns the video itself among an item's files. It returns filing.ErrVideoGone if that is not there
+// although the library is.
 func (q *Queue) filedVideo(ctx context.Context, itemID int64, library model.Library) (store.File, error) {
 	files, err := q.Store.ListFiles(ctx, itemID)
 	if err != nil {
@@ -170,11 +164,44 @@ func (q *Queue) filedVideo(ctx context.Context, itemID int64, library model.Libr
 
 // ---- Ending early ----
 
+// isOneOfMany reports whether a job is a search for subtitles that nobody asked for by itself.
+func isOneOfMany(job store.Job) bool {
+	return job.Kind == store.JobSubtitles && job.Priority <= store.PriorityBackfill
+}
+
+func (q *Queue) pauseSubtitles(ctx context.Context, site string, until time.Time) {
+	if err := q.Store.PauseSubtitles(ctx, site, until); err != nil {
+		slog.Error("pausing searches for subtitles", "error", err)
+	}
+}
+
+// dropIfGone ends a search that failed if its video is not on disk any more, whatever it failed of. As long as it
+// was open, nobody could download the video again. It takes back what the search had filed.
+func (q *Queue) dropIfGone(ctx context.Context, r *run) bool {
+	item, err := q.Store.GetItem(ctx, r.item.ID)
+	if err == nil {
+		item, err = q.CheckStillThere(ctx, item)
+	}
+	if err != nil || item.State == model.ItemHave {
+		return false // the failure itself is then what to report
+	}
+	if err := q.undoFiling(ctx, r.job); err != nil {
+		slog.Error("taking back subtitles", "error", err)
+		return false
+	}
+	if err := q.Store.DropJob(ctx, r.job); err != nil {
+		slog.Error("dropping a search for subtitles", "error", err)
+		return false
+	}
+	q.discard(ctx, r.job)
+	return true
+}
+
 // isHopeless reports whether a search that was one of many failed because the site does not show the video any
 // more, or only to paying members. There are then no subtitles to be had, as if it had none. Nobody has to
 // decide anything, and an old channel can have hundreds. Whoever asks for one video is told why.
 func isHopeless(job store.Job, class model.ErrorClass) bool {
-	return job.Kind == store.JobSubtitles && job.Priority <= store.PriorityBackfill &&
+	return isOneOfMany(job) &&
 		slices.Contains([]model.ErrorClass{model.ErrUnavailable, model.ErrMembersOnly, model.ErrUnsupported}, class)
 }
 

@@ -30,6 +30,7 @@ type view struct {
 	server    *Server
 	libraries map[int64]model.Library
 	pauses    map[string]time.Time
+	subPauses map[string]time.Time // for searches for subtitles only
 	health    map[int64]queue.LibraryHealth
 	held      map[int64]string // the site each held show waits for
 }
@@ -43,11 +44,15 @@ func (s *Server) newView(ctx context.Context) (*view, error) {
 	if err != nil {
 		return nil, err
 	}
+	subPauses, err := s.Store.SubtitlePauses(ctx)
+	if err != nil {
+		return nil, err
+	}
 	held, err := s.Store.HeldShows(ctx)
 	if err != nil {
 		return nil, err
 	}
-	v := &view{server: s, libraries: map[int64]model.Library{}, pauses: pauses, health: s.Queue.Health(), held: held}
+	v := &view{server: s, libraries: map[int64]model.Library{}, pauses: pauses, subPauses: subPauses, health: s.Queue.Health(), held: held}
 	for _, library := range libraries {
 		v.libraries[library.ID] = library
 	}
@@ -88,6 +93,9 @@ func (v *view) job(job store.Job, item store.Item) *Job {
 		}
 		next := job.RunAfter
 		if pause := v.pauses[job.Site]; pause.After(next) {
+			next = pause
+		}
+		if pause := v.subPauses[job.Site]; job.Kind == store.JobSubtitles && pause.After(next) {
 			next = pause
 		}
 		if next.After(time.Now()) {
