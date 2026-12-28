@@ -8,6 +8,7 @@ import type { LeftOut, Subscription, SubscriptionChange } from "../api/gen/api";
 import { keys, useLibraries, useSubscription, useSubscriptions } from "../api/queries";
 import { ago, bytes, count } from "../lib/format";
 import { siteName } from "../lib/link";
+import { useLeaveWhenGone } from "../ui/gone";
 import { useSiteRetry } from "../ui/jobs";
 import { toast, toastError } from "../ui/messages";
 import { LoadError, Loading, Tape, Thumb, useTitle } from "../ui/parts";
@@ -123,10 +124,12 @@ function Row({ subscription, isOpen }: { subscription: Subscription; isOpen: boo
 // ---- One subscription ----
 
 function Details({ id }: { id: number }) {
-  const { data: subscription, error, isPending, refetch } = useSubscription(id);
+  const found = useSubscription(id);
+  const { data: subscription, error, isPending, refetch } = found;
   const navigate = useNavigate();
+  const isGone = useLeaveWhenGone(found, () => navigate({ to: "/subscriptions", replace: true }));
   if (isPending) return <Loading />;
-  if (error) return <LoadError error={error} retry={refetch} />;
+  if (error && !(isGone && subscription)) return <LoadError error={error} retry={refetch} />;
   const { latest, item_count: items, waiting_count: waiting, checked_at: checked } = subscription;
   return (
     <article>

@@ -604,6 +604,7 @@ export class World {
       fail(new Failure(404, "NOT_FOUND", "You are not subscribed to this any more."));
     if (method === "DELETE") {
       this.shows = this.shows.filter((other) => other !== show);
+      this.send({ type: "subscriptions" });
       return { data: null };
     }
     if (request.url.endsWith("/keep-preview"))

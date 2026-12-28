@@ -5,6 +5,7 @@ import type { WatchCard, WatchShow } from "../../api/gen/api";
 import { useShow, useWatchedMark } from "../../api/watch";
 import { count, published } from "../../lib/format";
 import { CardLink, CardPicture, episodeName } from "../../ui/cards";
+import { useLeaveWhenGone } from "../../ui/gone";
 import { Icon, LoadError, Loading, Tape, useTitle } from "../../ui/parts";
 import { Selectable, SelectButton, useSelection } from "../../ui/selecting";
 import { DeleteSelected } from "../DeleteQuestion";
@@ -13,6 +14,7 @@ import { EndShow } from "../EndShow";
 export function ShowPage({ library, showKey }: { library: number; showKey: string }) {
   const show = useShow(library, showKey);
   const navigate = useNavigate();
+  const isGone = useLeaveWhenGone(show, () => navigate({ to: "/watch", replace: true }));
   useTitle(show.data?.title ?? "Show");
   if (show.isPending)
     return (
@@ -20,7 +22,7 @@ export function ShowPage({ library, showKey }: { library: number; showKey: strin
         <Loading />
       </div>
     );
-  if (show.isError)
+  if (show.isError && !(isGone && show.data))
     return (
       <div className="wrap">
         <LoadError error={show.error} retry={show.refetch} />

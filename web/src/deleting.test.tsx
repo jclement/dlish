@@ -1,7 +1,7 @@
 // Selecting and deleting as a person does it, against the mock world.
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import type { UserEvent } from "@testing-library/user-event";
-import { beforeEach, expect, it } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 import { openApp } from "./test-app";
 
 beforeEach(() => localStorage.clear());
@@ -176,4 +176,55 @@ it("leaves deleted videos out of a show that is added again, unless ticked", asy
   const before = await count();
   await user.click(screen.getByRole("checkbox", { name: /^Also download the videos I deleted/ }));
   await waitFor(async () => expect(await count()).toBeGreaterThan(before));
+});
+
+/** Lets every live update in before the answers of requests that change something, and notes all errors shown. */
+function slowAnswers() {
+  const answer = fetch;
+  vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
+    const response = await answer(input, init);
+    if (init?.method !== "GET") await new Promise((done) => setTimeout(done, 100));
+    return response;
+  });
+  const errors: string[] = [];
+  const watcher = new MutationObserver(() => {
+    const again = screen.queryByRole("button", { name: "Try again" });
+    if (again) errors.push(again.parentElement?.parentElement?.textContent ?? "");
+  });
+  watcher.observe(document.body, { childList: true, subtree: true });
+  return errors;
+}
+
+it.each(["Unsubscribe, keep the videos", "Delete the show and its files"])(
+  "never says 'not found' on the way out of: %s",
+  async (way) => {
+    const { user, router, requests } = openApp("/subscriptions?show=117");
+    await button(way);
+    const errors = slowAnswers();
+    const isAsked = () => requests.filter((line) => line === "GET /api/v1/subscriptions/117").length;
+    const before = isAsked();
+    await press(user, way);
+    if (way.startsWith("Delete")) await yes(user, /^Delete \d+ videos$/);
+    await waitFor(() => expect(router.state.location.search).toEqual({}));
+    expect(await screen.findByText(/^(Unsubscribed from Otter & Bean|Deleting \d+ videos\.)/)).toBeDefined();
+    expect(isAsked()).toBeGreaterThan(before); // or this would test nothing
+    expect(errors).toEqual([]);
+  },
+);
+
+it("leaves a show's page once its last video is gone", async () => {
+  const { user, router, world } = openApp("/watch/show?library=1&key=youtube:channel:UC-otterbean");
+  await press(user, "Delete the show and its files");
+  await button(/^Delete \d+ videos$/);
+  const errors = slowAnswers();
+  await yes(user, /^Delete \d+ videos$/);
+  for (let i = 0; i < 10; i++) act(() => world.tick());
+  await waitFor(() => expect(router.state.location.pathname).toBe("/watch"));
+  expect(await screen.findByRole("region", { name: "Everything" })).toBeDefined();
+  expect(errors).toEqual([]);
+});
+
+it("still says so when a link leads to a subscription that is not there", async () => {
+  openApp("/subscriptions?show=999");
+  expect(await screen.findByRole("button", { name: "Try again" })).toBeDefined();
 });
