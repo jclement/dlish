@@ -1,12 +1,12 @@
 // One video, opened as a sheet over the page it was chosen from: where it is, why it is there, where
 // it came from, and what can be done about it.
 import { Link, useNavigate } from "@tanstack/react-router";
-import { type ReactNode, useEffect, useRef } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import type { Item } from "../api/gen/api";
 import { useItem, useStatus } from "../api/queries";
 import { bytes, dayName, published, timeOfDay } from "../lib/format";
 import { siteName } from "../lib/link";
-import { explainItem, JobActions, useJobChange } from "../ui/jobs";
+import { explainItem, JobActions, useDelete, useJobChange } from "../ui/jobs";
 import { Detail, Icon, LoadError, Loading, Tape, Thumb } from "../ui/parts";
 import { ProgressLine, percentOf } from "../ui/video";
 
@@ -70,6 +70,7 @@ function Facts({ item }: { item: Item }) {
       </div>
       {job && <JobState item={item} isPaused={status?.paused ?? false} />}
       {isGone && <Gone item={item} />}
+      {item.state === "have" && !job && <Delete item={item} />}
       <dl className="grid gap-x-5 gap-y-4 border-t border-line pt-4.5 md:grid-cols-[110px_1fr]">
         <Fact name="Library">
           <Tape id={item.library_id} />
@@ -145,6 +146,45 @@ function JobState({ item, isPaused }: { item: Item; isPaused: boolean }) {
           {job?.state === "running" ? "Stop the download" : "Take it out of the queue"}
         </button>
       </div>
+    </div>
+  );
+}
+
+/** Deletes the video, after asking in place. */
+function Delete({ item }: { item: Item }) {
+  const [isAsking, setAsking] = useState(false);
+  const remove = useDelete(item);
+  const first = useRef<HTMLButtonElement>(null);
+  const safe = useRef<HTMLButtonElement>(null);
+  const ask = (asking: boolean) => {
+    setAsking(asking);
+    // The other buttons are there only after this change is on screen.
+    setTimeout(() => (asking ? safe : first).current?.focus());
+  };
+  if (!isAsking) {
+    return (
+      <div>
+        <button ref={first} type="button" className="btn btn-text -ml-2" onClick={() => ask(true)}>
+          Delete the video
+        </button>
+      </div>
+    );
+  }
+  const size = item.files.reduce((sum, file) => sum + file.size_bytes, 0);
+  return (
+    <div role="alert" className="grid gap-3 bg-panel p-4.5">
+      <p>
+        <b>Delete this video and its files, {bytes(size)}?</b> It cannot be undone. dlish does not fetch the
+        video again unless you ask.
+      </p>
+      <p className="flex flex-wrap gap-2">
+        <button type="button" className="btn" disabled={remove.isPending} onClick={() => remove.mutate()}>
+          {remove.isPending ? "Deleting" : "Delete"}
+        </button>
+        <button ref={safe} type="button" className="btn btn-text" onClick={() => ask(false)}>
+          Keep it
+        </button>
+      </p>
     </div>
   );
 }

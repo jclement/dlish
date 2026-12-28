@@ -11,12 +11,13 @@ someone changing the code. Keep it true: a change that moves a boundary edits th
 | `internal/ytdlp` | Build arguments, run yt-dlp, parse progress and info JSON, classify errors | `model` |
 | `internal/egress` | Loopback proxy that refuses private addresses | nothing of ours |
 | `internal/feed` | Read a YouTube channel's public feed, through the egress proxy | `model` |
+| `internal/picture` | Fetch thumbnails and channel pictures, through the egress proxy | `ytdlp` |
 | `internal/updater` | Install, verify, test, switch and roll back yt-dlp versions | `ytdlp`, `model` |
 | `internal/routing` | Pure rule evaluation, with a reason for every rule | `model` |
 | `internal/filing` | Templates, safe names, sidecars, and moving files into place | `model` |
 | `internal/store` | SQLite and migrations. All SQL lives here | `model` |
 | `internal/queue` | Schedule and run jobs, retries, per-site limits, crash recovery | all above |
-| `internal/api` | HTTP, sign-in, server-sent events, embedded web UI | `queue`, `store`, `routing`, `filing`, `ytdlp` |
+| `internal/api` | HTTP, sign-in, server-sent events, embedded web UI | `queue`, `store`, `routing`, `filing`, `picture`, `ytdlp` |
 | `internal/app` | Read the environment, check what is needed, wire everything, start and stop | all above |
 | `internal/ytdlp/ytdlptest` | A shell script that stands in for yt-dlp, for tests only | nothing of ours |
 | `web` | React interface | the HTTP API |
@@ -41,7 +42,8 @@ someone changing the code. Keep it true: a change that moves a boundary edits th
 3. **Staging is `<library>/.dlish/<job>-<video hash>/`,** so the final rename stays on one filesystem.
    Sidecars move first and the video last.
 4. **Never overwrite, never delete without being asked.** A library whose `.dlish-library` marker is
-   absent is treated as unmounted: change nothing.
+   absent is treated as unmounted: change nothing. `filing.Remove` is the only thing that deletes a
+   filed video. See "How a video is deleted".
 5. **Routing explains itself.** Evaluation returns a verdict for every rule, not only the winner.
 6. **Secrets** (cookies, API keys) never appear in logs, API responses, exports, `info.json` or media
    files.
@@ -110,10 +112,35 @@ nobody wanted, because that is how a check knows what is new.
 - **Order.** Pasted links, then new videos from checks, then the rest of a show that was added.
   Pasting the link of a video that waits with a show moves it to the front, however old it is.
 - **Members-only videos** of a subscription are counted there and are not raised one by one.
+- **Skipping** (`model.Skip`) is decided from the listing where it says enough, and again once the
+  video's own page was read. What a site does not say never counts against a video. It is dropped only
+  if every show that wants it skips it, and is then noted like any other that nobody chose. New filters
+  apply to new and waiting videos, never to filed ones.
+- **A channel's pictures** (`queue/artwork.go`) come with the first video filed where the show's folder
+  has none. They belong to the folder, so deleting videos leaves them. A failure is only logged.
 - **Numbers** are `S{year}E{MMDD}{NN}`, in the order videos are filed. A playlist whose first filed
   video has the site's own season and episode uses those. `series` keeps the choice for good, and a
   taken or missing number gets the next free one of its season. Season 0 is specials, filed in
   `Season 00`. An episode number without a season means nothing.
+
+## How a video is deleted
+
+`store/keeping.go` decides, `queue/keeping.go` acts, `filing/remove.go` touches the disk.
+
+- **The database first.** The item becomes a tombstone (`deleted`), and its file records stay until the
+  files are gone. If dlish stops in between, the next round finishes it. If someone asks for the video
+  again first, nothing is deleted. Files are not filed and deleted at the same time (`Queue.shelves`).
+- **Only dlish's own files.** `file.found` marks one that was in the library before dlish came to file
+  it. That one stays, and so does one whose size has changed, a symlink, whatever else is in the folder,
+  and what the show shares. The folder goes only when it is empty.
+- **What a subscription no longer keeps** is deleted every hour and after each of its downloads: beyond
+  the newest N by the date of publishing, or N days after arriving. It spares what a person asked for
+  (`item.asked`: pasted, moved up, or part of a list downloaded once), what another show wants, what
+  came before the present subscription, what has an open download, and what is on a disk that is away.
+  Paused subscriptions delete nothing. Ages count only once the machine's date has been steady for an
+  hour. Files recorded before dlish noted who wrote them (`found = 2`) are left to a person.
+- **No download for the bin.** A video that has N newer ones already is dropped before it downloads. Its
+  page is still read, because only that has the true date.
 
 ## What the API protects
 
@@ -137,8 +164,9 @@ The egress proxy refuses private addresses and the networks of the machine's own
 devices at home usually have public IPv6 addresses. It cannot recognise other networks behind the same
 router. An interface that claims more than a /16 (IPv4) or /48 (IPv6) counts with its own address only.
 
-`libraries.yaml` in the config folder is rewritten after every change to libraries, rules and
-profiles. It is an export: dlish never reads it.
+`libraries.yaml` in the config folder is rewritten after every change to libraries, rules, profiles and
+subscriptions, and when a video is deleted, so that a new install can be told what not to fetch again.
+It is an export: dlish never reads it.
 
 ## Configuration
 

@@ -74,6 +74,28 @@ test("a channel is subscribed to with the keyboard alone", async ({ page }) => {
   await expect(page.getByRole("button", { name: "Resume" })).toBeVisible();
 });
 
+test("a limit says what it deletes, and a video goes only after a yes, by keyboard", async ({ page }) => {
+  await page.goto("/subscriptions?mock=normal&show=117");
+  await page.getByRole("button", { name: "Change what it keeps" }).press("Enter");
+  await expect(page.getByRole("checkbox", { name: "Shorts" })).toBeFocused();
+  expect(await problems(page)).toEqual([]);
+  await page.getByLabel("Only the newest").fill("1");
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("button", { name: "Go back" })).toBeFocused();
+  expect(await problems(page)).toEqual([]);
+  await page.getByRole("button", { name: /^Delete \d+ videos? and save$/ }).press("Enter");
+  await expect(page.getByText(/^Keep only the newest video/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Change what it keeps" })).toBeFocused();
+
+  await page.goto("/?mock=normal&item=102");
+  const sheet = page.getByRole("dialog");
+  await sheet.getByRole("button", { name: "Delete the video" }).press("Enter");
+  await expect(sheet.getByRole("button", { name: "Keep it" })).toBeFocused();
+  expect(await problems(page)).toEqual([]);
+  await sheet.getByRole("button", { name: "Delete", exact: true }).press("Enter");
+  await expect(sheet.getByText("This was deleted.")).toBeVisible();
+});
+
 const SCREENS: Record<string, string> = {
   home: "/?mock=normal",
   failures: "/?mock=failures",

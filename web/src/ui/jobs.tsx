@@ -3,7 +3,7 @@ import { type QueryClient, useMutation, useQueryClient } from "@tanstack/react-q
 import { Link } from "@tanstack/react-router";
 import { request } from "../api/client";
 import { applyEvent } from "../api/events";
-import type { Item, Status } from "../api/gen/api";
+import type { DeletedItem, Item, Status } from "../api/gen/api";
 import { keys } from "../api/queries";
 import { ACTION_TEXT, type Action, explain } from "../lib/failures";
 import { toast, toastError } from "./messages";
@@ -30,6 +30,23 @@ export function useJobChange(item: Item) {
     mutationFn: (change: "retry" | "cancel") => changeJob(client, item, change),
     onSuccess: (_, change) =>
       toast(change === "retry" ? "It will try again now." : "Skipped. Nothing was filed."),
+    onError: toastError,
+  });
+}
+
+/** Deletes a filed video, and says so if something stays on the disk. */
+export function useDelete(item: Item) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: () => request<DeletedItem>("DELETE", `/items/${item.id}`),
+    onSuccess: ({ item: changed, left, problem }) => {
+      applyEvent(client, { type: "item", item: changed });
+      for (const queryKey of [keys.home, keys.subscriptions]) client.invalidateQueries({ queryKey });
+      if (problem) toast(problem);
+      else if (left.length)
+        toast(`Deleted, but dlish left what it did not write or someone has changed: ${left.join(", ")}`);
+      else toast(`Deleted ${item.media.title}.`);
+    },
     onError: toastError,
   });
 }

@@ -111,6 +111,18 @@ describe("adding", () => {
     expect(requests.filter((sent) => sent.includes("/shows"))).toHaveLength(1);
   });
 
+  it("leaves out what a subscription skips, but nothing of a single download", async () => {
+    const { user } = openApp(add("https://www.youtube.com/@otterandbean"), "empty");
+    expect((await screen.findByRole("checkbox", { name: "Shorts" })).matches(":checked")).toBe(true);
+    await user.click(screen.getByRole("radio", { name: /^Everything there is/ }));
+    await screen.findByRole("button", { name: /^Subscribe and download \d+$/ });
+    await user.type(screen.getByLabelText(/Titles with these words/), "part");
+    expect(await screen.findByText(/\d+ videos skipped\./)).toBeDefined();
+    await user.click(screen.getByRole("radio", { name: /^Download once/ }));
+    expect(screen.queryByRole("checkbox", { name: "Shorts" })).toBeNull();
+    await waitFor(() => expect(screen.queryByText(/videos skipped\./)).toBeNull());
+  });
+
   it("offers only new videos when subscribing to a channel", async () => {
     const { user } = openApp(add("https://www.youtube.com/@kettle"), "empty");
     expect(await screen.findByText(/Nothing downloads today/)).toBeDefined();
@@ -381,6 +393,42 @@ describe("subscriptions", () => {
     await waitFor(() => expect(screen.queryByText("YouTube wants you signed in.")).toBeNull());
   });
 
+  it("skips by the title, and says so in its sentence", async () => {
+    const { user } = openApp("/subscriptions");
+    expect(
+      await screen.findByText("Keep everything, but skip Shorts and members-only videos."),
+    ).toBeDefined();
+    await user.click(screen.getByRole("button", { name: "Change what it keeps" }));
+    await user.click(screen.getByRole("checkbox", { name: "Shorts" }));
+    await user.type(screen.getByLabelText(/Titles with these words/), "trailer, sneak peek,");
+    await user.type(screen.getByLabelText(/Longer than/), "90");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(
+      await screen.findByText(
+        "Keep everything, but skip members-only videos, titles with “trailer” or “sneak peek” and videos longer than 90 minutes.",
+      ),
+    ).toBeDefined();
+    // Another change must not undo this one.
+    await user.click(screen.getByRole("button", { name: "Pause" }));
+    expect(await screen.findByRole("button", { name: "Resume" })).toBeDefined();
+    expect(screen.getByText(/titles with “trailer”/)).toBeDefined();
+  });
+
+  it("says how many videos a limit deletes, and deletes none before the answer", async () => {
+    const { user, requests } = openApp("/subscriptions");
+    await user.click(await screen.findByRole("button", { name: "Change what it keeps" }));
+    await user.type(screen.getByLabelText(/Only the newest/), "1");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    const agree = await screen.findByRole("button", { name: /^Delete \d+ videos? and save$/ });
+    expect(document.activeElement?.textContent).toBe("Go back");
+    await user.click(screen.getByRole("button", { name: "Go back" }));
+    expect(agree.isConnected).toBe(false);
+    expect(requests.some((request) => request.startsWith("PUT"))).toBe(false);
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await user.click(await screen.findByRole("button", { name: /and save$/ }));
+    expect(await screen.findByText(/^Keep only the newest video, but skip/)).toBeDefined();
+  });
+
   it("says how to get the first one", async () => {
     openApp("/subscriptions", "empty");
     expect(await screen.findByText("You have no subscriptions yet")).toBeDefined();
@@ -398,6 +446,22 @@ describe("the rest", () => {
     await user.click(within(sheet).getByRole("button", { name: "Close" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(router.state.location.pathname).toBe("/");
+  });
+
+  it("deletes a video only after asking", async () => {
+    const { user, requests } = openApp("/");
+    await user.click(
+      (await screen.findAllByRole("link", { name: "Soup from the back of the fridge" }))[0] as HTMLElement,
+    );
+    const sheet = await screen.findByRole("dialog");
+    await user.click(await within(sheet).findByRole("button", { name: "Delete the video" }));
+    await waitFor(() => expect(document.activeElement?.textContent).toBe("Keep it"));
+    await user.click(within(sheet).getByRole("button", { name: "Keep it" }));
+    expect(requests.some((request) => request.startsWith("DELETE"))).toBe(false);
+    await user.click(within(sheet).getByRole("button", { name: "Delete the video" }));
+    await user.click(within(sheet).getByRole("button", { name: "Delete" }));
+    expect(await within(sheet).findByText(/^This was deleted\./)).toBeDefined();
+    expect(within(sheet).getByRole("link", { name: "Download again" })).toBeDefined();
   });
 
   it("shows why the last library cannot go, and changes nothing", async () => {

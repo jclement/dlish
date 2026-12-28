@@ -12,6 +12,7 @@ import { toast, toastError } from "../ui/messages";
 import { LoadError, Loading, Tape, Thumb, useTitle } from "../ui/parts";
 import { VideoRow } from "../ui/video";
 import { QualityOptions } from "./addParts";
+import { Keeping } from "./Keeping";
 
 export function Subscriptions({ show }: { show: number | undefined }) {
   const list = useSubscriptions();
@@ -196,6 +197,9 @@ function useSave(subscription: Subscription) {
         library_id: subscription.library_id,
         profile_id: subscription.profile_id,
         paused: subscription.paused,
+        skip: subscription.skip,
+        keep_last: subscription.keep_last,
+        keep_days: subscription.keep_days,
         ...part,
       }),
     onSuccess: (saved) => client.setQueryData(keys.subscription(saved.id), saved),
@@ -237,7 +241,10 @@ function Settings({ subscription }: { subscription: Subscription }) {
           <QualityOptions libraryID={subscription.library_id} />
         </select>
       </div>
-      <p className="mt-2 text-[13px] text-mute">Videos that are already filed stay where they are.</p>
+      <Keeping subscription={subscription} save={save.mutateAsync} />
+      <p className="mt-2 text-[13px] text-mute">
+        A new library or quality is for new videos. Those already filed stay where they are.
+      </p>
     </div>
   );
 }
