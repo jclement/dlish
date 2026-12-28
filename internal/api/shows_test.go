@@ -132,8 +132,11 @@ func TestHolds(t *testing.T) {
 	untilHome("the rest", func() bool { return len(home.Arrived) == 5 && len(home.Holds) == 0 })
 }
 
+// All of a channel is added in one transaction, and whoever asked waits for it.
 func TestLongListing(t *testing.T) {
-	t.Parallel()
+	if isRace {
+		t.Skip("measures time; test:go runs it once more without the race detector")
+	}
 	w := newWorld(t)
 	b := w.signedIn()
 	b.want(http.StatusOK, "POST", "/queue/pause", nil, nil)
@@ -149,7 +152,13 @@ func TestLongListing(t *testing.T) {
 		t.Errorf("pages of %d and %d", len(found.Listing.Entries), len(last))
 	}
 	var added AddedShow
+	began := time.Now()
 	b.want(http.StatusOK, "POST", "/shows", AddShowRequest{LookupID: found.ID, Pick: Pick{What: "all"}}, &added)
+	took := time.Since(began)
+	t.Logf("adding took %v", took)
+	if took > 3*time.Second { // a laptop takes 0.3 s
+		t.Errorf("adding took %v", took)
+	}
 	var home Home
 	b.want(http.StatusOK, "GET", "/home", nil, &home)
 	if added.Counts.New != 2000 || home.QueuedCount != 2000 || len(home.Waiting) != homeQueued || home.Waiting[0].Media.Title != "Video v0" {
