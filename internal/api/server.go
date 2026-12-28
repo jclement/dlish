@@ -117,6 +117,7 @@ func (s *Server) routes() []route {
 
 		{method: "GET", path: "/watch", answer: s.getWatchFront},
 		{method: "GET", path: "/watch/cards", answer: s.getWatchCards},
+		{method: "GET", path: "/watch/search", answer: s.getSearch},
 		{method: "PUT", path: "/watch/watched", answer: s.putWatched},
 		{method: "GET", path: "/shows", answer: s.getShow},
 		{method: "GET", path: "/shows/artwork", raw: s.getArtwork},

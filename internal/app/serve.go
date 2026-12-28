@@ -15,6 +15,7 @@ import (
 	"github.com/jclement/dlish/internal/api"
 	"github.com/jclement/dlish/internal/egress"
 	"github.com/jclement/dlish/internal/filing"
+	"github.com/jclement/dlish/internal/indexer"
 	"github.com/jclement/dlish/internal/playback"
 	"github.com/jclement/dlish/internal/queue"
 	"github.com/jclement/dlish/internal/store"
@@ -75,8 +76,9 @@ func Serve(ctx context.Context, cfg Config, version string, web fs.FS, ready fun
 	if err != nil {
 		return err
 	}
+	tools := playback.Tools{FFmpeg: programs.ffmpeg, FFprobe: programs.ffprobe}
 	server, err := api.New(api.Config{Store: db, Queue: jobs, Versions: versions, Proxy: proxy, Web: web,
-		ConfigDir: cfg.ConfigDir, Player: playback.Tools{FFmpeg: programs.ffmpeg, FFprobe: programs.ffprobe}, Version: version, SuppressAuth: cfg.SuppressAuth})
+		ConfigDir: cfg.ConfigDir, Player: tools, Version: version, SuppressAuth: cfg.SuppressAuth})
 	if err != nil {
 		return err
 	}
@@ -91,7 +93,7 @@ func Serve(ctx context.Context, cfg Config, version string, web fs.FS, ready fun
 	if ready != nil {
 		ready(listener.Addr())
 	}
-	return run(ctx, jobs, server, listener)
+	return run(ctx, jobs, server, indexer.New(db, tools), listener)
 }
 
 // openStore opens the database and, on the first start only, creates the first libraries.
@@ -127,7 +129,7 @@ func prepareLibraries(ctx context.Context, db *store.Store, cfg Config) error {
 }
 
 // run works until ctx ends or a part fails, then stops everything.
-func run(ctx context.Context, jobs *queue.Queue, server *api.Server, listener net.Listener) error {
+func run(ctx context.Context, jobs *queue.Queue, server *api.Server, index *indexer.Indexer, listener net.Listener) error {
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	web := &http.Server{
@@ -144,6 +146,7 @@ func run(ctx context.Context, jobs *queue.Queue, server *api.Server, listener ne
 		jobsErr = jobs.Run(ctx)
 	})
 	parts.Go(func() { server.Run(ctx) })
+	parts.Go(func() { index.Run(ctx) })
 	parts.Go(func() {
 		defer stop()
 		if err := web.Serve(listener); !errors.Is(err, http.ErrServerClosed) {

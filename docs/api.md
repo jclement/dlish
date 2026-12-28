@@ -31,6 +31,7 @@ same-origin and carry `Content-Type: application/json`, also when they have no b
 | `GET /thumbnails/{id}?width=` | image | Lookup or item; fetched through the egress proxy. `width` may be 320, 640 or 1280 |
 | `GET /watch` | → `WatchFront` | What was begun, and what is new |
 | `GET /watch/cards?library=&unwatched=true&sort=&page=` | → `[WatchCard]` with `meta`: `Meta` | Shows and single videos on disk. `sort` is `newest`, `title` or `longest` |
+| `GET /watch/search?q=` | → `WatchFound` | Videos with all the words, and the lines that have them. The last word may be unfinished |
 | `PUT /watch/watched` | `WatchedMark` | |
 | `GET /shows?library=&key=` | → `WatchShow` | |
 | `GET /shows/artwork?library=&key=&kind=&width=` | image | `kind` is `poster` or `fanart` |

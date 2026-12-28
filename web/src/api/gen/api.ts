@@ -380,6 +380,36 @@ export interface WatchFront {
   newest: WatchCard[];
 }
 /**
+ * WatchFound is what a search found, best first.
+ */
+export interface WatchFound {
+  shows: WatchCard[];
+  videos: FoundVideo[];
+  unread: number /* int */; // videos whose chapters and subtitles are not searched yet
+}
+/**
+ * FoundVideo is a video that matches, with the lines in it that do.
+ */
+export interface FoundVideo {
+  video: WatchCard;
+  moments: Moment[];
+}
+/**
+ * Moment is a line that was found.
+ */
+export interface Moment {
+  kind: string; // chapter, subtitle or description
+  start_seconds: number /* float64 */; // when it is said; a description has no time
+  text: TextPart[];
+}
+/**
+ * TextPart is a piece of a line.
+ */
+export interface TextPart {
+  text: string;
+  is_match?: boolean; // it is a word that was asked for
+}
+/**
  * WatchShow is a show's page.
  */
 export interface WatchShow {

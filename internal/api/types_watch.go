@@ -30,6 +30,32 @@ type WatchFront struct {
 	Newest  []WatchCard `json:"newest"`
 }
 
+// WatchFound is what a search found, best first.
+type WatchFound struct {
+	Shows  []WatchCard  `json:"shows"`
+	Videos []FoundVideo `json:"videos"`
+	Unread int          `json:"unread"` // videos whose chapters and subtitles are not searched yet
+}
+
+// FoundVideo is a video that matches, with the lines in it that do.
+type FoundVideo struct {
+	Video   WatchCard `json:"video"`
+	Moments []Moment  `json:"moments"`
+}
+
+// Moment is a line that was found.
+type Moment struct {
+	Kind         string     `json:"kind"`          // chapter, subtitle or description
+	StartSeconds float64    `json:"start_seconds"` // when it is said; a description has no time
+	Text         []TextPart `json:"text"`
+}
+
+// TextPart is a piece of a line.
+type TextPart struct {
+	Text    string `json:"text"`
+	IsMatch bool   `json:"is_match,omitempty"` // it is a word that was asked for
+}
+
 // WatchShow is a show's page.
 type WatchShow struct {
 	LibraryID   int64       `json:"library_id"`

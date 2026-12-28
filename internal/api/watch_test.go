@@ -17,10 +17,11 @@ import (
 // watchable is a world with one video on disk that the real ffmpeg can read.
 type watchable struct {
 	*world
-	b    *browser
-	id   int64
-	base string // of the video's addresses
-	path string // of the file
+	b     *browser
+	id    int64
+	base  string // of the video's addresses
+	path  string // of the file
+	tools playback.Tools
 }
 
 func newWatchable(t *testing.T) *watchable {
@@ -41,7 +42,7 @@ func newWatchable(t *testing.T) *watchable {
 	b.want(http.StatusOK, "POST", "/lookup", LookupRequest{URL: w.fake.Video("example.test", "one", nil)}, &found)
 	b.want(http.StatusOK, "POST", "/items", AddRequest{LookupID: found.ID}, &item)
 	item = b.untilHave(item.ID)
-	watch := &watchable{world: w, b: b, id: item.ID, base: "/items/" + strconv.FormatInt(item.ID, 10)}
+	watch := &watchable{tools: tools, world: w, b: b, id: item.ID, base: "/items/" + strconv.FormatInt(item.ID, 10)}
 	for _, file := range item.Files {
 		if file.Kind == "media" {
 			watch.path = file.Path
