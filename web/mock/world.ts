@@ -10,6 +10,7 @@ import type {
   Cookies,
   Credentials,
   DeletedItem,
+  DeletePreview,
   Event,
   Hold,
   Item,
@@ -72,7 +73,7 @@ class Failure extends Error {
     readonly status: number,
     readonly code: string,
     message: string,
-    readonly extra: { class?: string; detail?: string } = {},
+    readonly extra: { class?: string; detail?: string; keep?: KeepPreview } = {},
   ) {
     super(message);
   }
@@ -208,7 +209,10 @@ export class World {
     if (isAway)
       this.status.ytdlp.problem =
         "The newest version could not download a test video, so dlish went back to the one before it.";
-    this.follow("Otter & Bean", 1, { skip: { ...NO_SKIP, shorts: true, members_only: true } });
+    this.follow("Otter & Bean", 1, {
+      skip: { ...NO_SKIP, shorts: true, members_only: true },
+      left_out: { members: 2, skipped: 14, no_room: 0 },
+    });
     this.follow("Kettle Physics", 1, { problem: "The site had a problem or could not be reached." });
     this.follow("Gravel Almanac", 5, { paused: true });
     for (const failure of FAILURES.slice(isAway ? 1 : 0, 2))
@@ -478,6 +482,7 @@ export class World {
       checked_at: new Date(this.now() - 20 * MINUTE).toISOString(),
       every_hours: 1,
       members_count: 0,
+      left_out: { members: 0, skipped: 0, no_room: 0 },
       skip: NO_SKIP,
       keep_last: 0,
       keep_days: 0,
@@ -596,8 +601,17 @@ export class World {
     if (request.url.endsWith("/keep-preview"))
       return { data: this.keepPreview(show, (await request.json()) as KeepRequest) };
     if (method === "PUT") {
-      const change = (await request.json()) as SubscriptionChange;
-      for (const item of this.beyond(show, change)) this.bury(item);
+      const { keep, ...change } = (await request.json()) as SubscriptionChange;
+      if (keep) {
+        const { agreed, ...limits } = keep;
+        const comes = this.keepPreview(show, limits);
+        if (comes.item_ids.some((item) => !agreed.includes(item)))
+          throw new Failure(409, "CONFLICT", "This would now delete other videos than you agreed to.", {
+            keep: comes,
+          });
+        for (const item of this.beyond(show, limits)) this.bury(item);
+        Object.assign(show, limits);
+      }
       Object.assign(show, change);
     }
     if (method === "POST") {
@@ -618,7 +632,11 @@ export class World {
 
   private keepPreview(show: Show, wanted: KeepRequest): KeepPreview {
     const items = this.beyond(show, wanted);
-    return { count: items.length, size_bytes: items.reduce((sum, item) => sum + item.media.size_bytes, 0) };
+    return {
+      count: items.length,
+      size_bytes: items.reduce((sum, item) => sum + item.media.size_bytes, 0),
+      item_ids: items.map((item) => item.id),
+    };
   }
 
   private bury(item: Item) {
@@ -628,12 +646,32 @@ export class World {
     this.send({ type: "item", item });
   }
 
+  /** Tests put files here that someone changed or moved, by their path. */
+  readonly changed = new Set<string>();
+  readonly moved = new Set<string>();
+  /** Tests say here that files cannot be deleted. */
+  isStuck = false;
+
+  private deletePreview(id: number): DeletePreview {
+    const files = (this.items.get(id) ?? fail(notFound("video"))).files;
+    const isThere = files.filter((file) => !this.moved.has(file.path));
+    return {
+      goes: isThere.filter((file) => !this.changed.has(file.path)),
+      stays: isThere.filter((file) => this.changed.has(file.path)),
+      missing: files.filter((file) => this.moved.has(file.path)),
+      is_unsure: false,
+    };
+  }
+
   private remove(id: number): DeletedItem {
     const item = this.items.get(id) ?? fail(notFound("video"));
     const problem = this.problemOf(item);
     if (problem) throw new Failure(409, "CONFLICT", `${problem} Nothing was deleted.`);
+    const { files } = item;
     this.bury(item);
-    return { item, left: [] };
+    if (!this.isStuck) return { item, left: [] };
+    item.files = files;
+    return { item, left: [], problem: "Permission denied. dlish tries again by itself." };
   }
 
   // ---- HTTP ----
@@ -698,6 +736,8 @@ export class World {
         return { data: this.add(await body()) };
       case "GET /items/#":
         return { data: this.items.get(id) ?? fail(notFound("video")) };
+      case "GET /items/#/delete-preview":
+        return { data: this.deletePreview(id) };
       case "DELETE /items/#":
         return { data: this.remove(id) };
       case "POST /jobs/#/retry":

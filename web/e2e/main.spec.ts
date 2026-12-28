@@ -142,6 +142,7 @@ test("a limit says what it deletes, and a video goes only after a yes, by keyboa
   const sheet = page.getByRole("dialog");
   await sheet.getByRole("button", { name: "Delete the video" }).press("Enter");
   await expect(sheet.getByRole("button", { name: "Keep it" })).toBeFocused();
+  await expect(sheet.getByText("These go:")).toBeVisible();
   expect(await problems(page)).toEqual([]);
   await sheet.getByRole("button", { name: "Delete", exact: true }).press("Enter");
   await expect(sheet.getByText("This was deleted.")).toBeVisible();

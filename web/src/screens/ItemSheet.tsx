@@ -2,9 +2,9 @@
 // it came from, and what can be done about it.
 import { Link, useNavigate } from "@tanstack/react-router";
 import { type ReactNode, useEffect, useRef, useState } from "react";
-import type { Item } from "../api/gen/api";
-import { useItem, useStatus } from "../api/queries";
-import { bytes, dayName, published, timeOfDay } from "../lib/format";
+import type { DeletePreview, File, Item } from "../api/gen/api";
+import { useDeletePreview, useItem, useStatus } from "../api/queries";
+import { bytes, count, dayName, published, timeOfDay } from "../lib/format";
 import { siteName } from "../lib/link";
 import { explainItem, JobActions, useDelete, useJobChange } from "../ui/jobs";
 import { Detail, Icon, LoadError, Loading, Tape, Thumb } from "../ui/parts";
@@ -160,38 +160,99 @@ function JobState({ item, isPaused }: { item: Item; isPaused: boolean }) {
 /** Deletes the video, after asking in place. */
 function Delete({ item }: { item: Item }) {
   const [isAsking, setAsking] = useState(false);
-  const remove = useDelete(item);
-  const first = useRef<HTMLButtonElement>(null);
-  const safe = useRef<HTMLButtonElement>(null);
-  const ask = (asking: boolean) => {
-    setAsking(asking);
-    // The other buttons are there only after this change is on screen.
-    setTimeout(() => (asking ? safe : first).current?.focus());
+  const opener = useRef<HTMLButtonElement>(null);
+  const close = () => {
+    setAsking(false);
+    // The button is back only after this change is on screen.
+    setTimeout(() => opener.current?.focus());
   };
-  if (!isAsking) {
-    return (
-      <div>
-        <button ref={first} type="button" className="btn btn-text -ml-2" onClick={() => ask(true)}>
-          Delete the video
-        </button>
-      </div>
-    );
-  }
-  const size = item.files.reduce((sum, file) => sum + file.size_bytes, 0);
+  if (isAsking) return <Question item={item} close={close} />;
+  return (
+    <div>
+      <button ref={opener} type="button" className="btn btn-text -ml-2" onClick={() => setAsking(true)}>
+        Delete the video
+      </button>
+    </div>
+  );
+}
+
+/** Says what would go and what would stay, and deletes after a yes. */
+function Question({ item, close }: { item: Item; close: () => void }) {
+  const remove = useDelete(item);
+  const preview = useDeletePreview(item.id);
+  const safe = useRef<HTMLButtonElement>(null);
+  const isKnown = !preview.isPending;
+  useEffect(() => {
+    if (isKnown) safe.current?.focus();
+  }, [isKnown]);
+  if (preview.isPending) return <Loading />;
+  const { goes, stays, missing, is_unsure: isUnsure } = preview.data ?? NOTHING;
+  const isPossible = preview.isSuccess && (goes.length > 0 || stays.length > 0 || missing.length === 0);
   return (
     <div role="alert" className="grid gap-3 bg-panel p-4.5">
-      <p>
-        <b>Delete this video and its files, {bytes(size)}?</b> It cannot be undone. dlish does not fetch the
-        video again unless you ask.
-      </p>
+      {preview.isError ? (
+        <p>{preview.error.message}</p>
+      ) : !isPossible ? (
+        <p>
+          <b>None of this video’s files are where dlish put them.</b> Someone may have moved them, or another
+          disk is in place of the right one. So there is nothing to delete, and dlish keeps its record of
+          them.
+        </p>
+      ) : (
+        <>
+          <p>
+            <b>
+              {goes.length
+                ? `Delete this video and ${count(goes.length, "file")}, ${bytes(total(goes))}?`
+                : "Delete this video from dlish? No file goes."}
+            </b>{" "}
+            It cannot be undone. dlish does not fetch the video again unless you ask.
+          </p>
+          <FileList title="These go:" files={goes} />
+          {isUnsure && (
+            <p>
+              This video is from before dlish noted which files it wrote itself. If one of these is your own,
+              move it away first.
+            </p>
+          )}
+          <FileList
+            title="These stay, because dlish did not write them or someone has changed them:"
+            files={stays}
+          />
+          <FileList title="These are not where dlish put them:" files={missing} />
+        </>
+      )}
       <p className="flex flex-wrap gap-2">
-        <button type="button" className="btn" disabled={remove.isPending} onClick={() => remove.mutate()}>
-          {remove.isPending ? "Deleting" : "Delete"}
-        </button>
-        <button ref={safe} type="button" className="btn btn-text" onClick={() => ask(false)}>
-          Keep it
+        {isPossible && (
+          <button type="button" className="btn" disabled={remove.isPending} onClick={() => remove.mutate()}>
+            {remove.isPending ? "Deleting" : "Delete"}
+          </button>
+        )}
+        <button ref={safe} type="button" className="btn btn-text" onClick={close}>
+          {isPossible ? "Keep it" : "Go back"}
         </button>
       </p>
+    </div>
+  );
+}
+
+const NOTHING: DeletePreview = { goes: [], stays: [], missing: [], is_unsure: false };
+
+const total = (files: File[]) => files.reduce((sum, file) => sum + file.size_bytes, 0);
+
+/** Names files without their folders, which the sheet has further down. */
+function FileList({ title, files }: { title: string; files: File[] }) {
+  if (!files.length) return null;
+  return (
+    <div>
+      <p>{title}</p>
+      <ul className="mt-1 grid gap-1 text-[13px]">
+        {files.map((file) => (
+          <li key={file.path}>
+            <code>{file.path.split("/").pop()}</code>
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }
@@ -205,6 +266,12 @@ const GONE_TEXT: Record<string, string> = {
 function Gone({ item }: { item: Item }) {
   return (
     <div className="grid gap-3">
+      {item.state === "deleted" && item.files.length > 0 && (
+        <p>
+          <span className="problem problem-mark">Its files could not all be deleted yet.</span> dlish tries
+          again by itself until they are gone. Its log says what is in the way.
+        </p>
+      )}
       <p>{GONE_TEXT[item.state]} dlish does not fetch it again unless you ask.</p>
       <div>
         <Link to="/add" search={{ url: item.media.url }} className="btn">

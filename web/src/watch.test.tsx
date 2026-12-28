@@ -51,7 +51,7 @@ it("forgets a video that is deleted", async () => {
   await user.click((await screen.findAllByRole("link", { name: title }))[0] as HTMLElement);
   const sheet = await screen.findByRole("dialog");
   await user.click(await within(sheet).findByRole("button", { name: "Delete the video" }));
-  await user.click(within(sheet).getByRole("button", { name: "Delete" }));
+  await user.click(await within(sheet).findByRole("button", { name: "Delete" }));
   await within(sheet).findByText(/^This was deleted\./);
   await act(() => router.navigate({ to: "/watch" }));
   await screen.findByRole("region", { name: "New" });

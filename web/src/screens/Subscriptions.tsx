@@ -3,7 +3,7 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { request } from "../api/client";
-import type { Subscription, SubscriptionChange } from "../api/gen/api";
+import type { LeftOut, Subscription, SubscriptionChange } from "../api/gen/api";
 import { keys, useLibraries, useSubscription, useSubscriptions } from "../api/queries";
 import { ago, bytes, count } from "../lib/format";
 import { siteName } from "../lib/link";
@@ -146,6 +146,7 @@ function Details({ id }: { id: number }) {
           and dlish tries again.
         </p>
       )}
+      <LeftOutNote leftOut={subscription.left_out} />
       <Actions subscription={subscription} />
       <h3 className="mt-7 mb-3">Latest videos</h3>
       {latest.length ? (
@@ -160,6 +161,26 @@ function Details({ id }: { id: number }) {
         <p className="text-mute">Nothing yet. New videos appear here once they are published.</p>
       )}
     </article>
+  );
+}
+
+/** How many listed videos the settings leave out, and why. */
+function LeftOutNote({ leftOut: { members, skipped, no_room: noRoom } }: { leftOut: LeftOut }) {
+  return (
+    <>
+      {members > 0 && (
+        <p className="mt-2">
+          {count(members, "video")} left out, because you skip members-only ones. dlish looks now and then
+          whether they are open to everyone, and downloads those that are.
+        </p>
+      )}
+      {skipped > 0 && (
+        <p className="mt-2">{count(skipped, "video")} left out, of the kinds this subscription skips.</p>
+      )}
+      {noRoom > 0 && (
+        <p className="mt-2">{count(noRoom, "video")} left out, older than the newest ones it keeps.</p>
+      )}
+    </>
   );
 }
 
@@ -188,7 +209,10 @@ function SignIn({ site }: { site: string }) {
   );
 }
 
-/** Saves a change and puts the answer on screen. */
+/**
+ * Saves a change and puts the answer on screen. It never sends the limits unless they are what is changed:
+ * this page may be old, and would bring back a limit that someone has lifted since.
+ */
 function useSave(subscription: Subscription) {
   const client = useQueryClient();
   return useMutation({
@@ -198,13 +222,10 @@ function useSave(subscription: Subscription) {
         profile_id: subscription.profile_id,
         paused: subscription.paused,
         skip: subscription.skip,
-        keep_last: subscription.keep_last,
-        keep_days: subscription.keep_days,
-        delete_unwatched: subscription.delete_unwatched,
         ...part,
       }),
     onSuccess: (saved) => client.setQueryData(keys.subscription(saved.id), saved),
-    onError: toastError,
+    onError: (error, part) => part.keep || toastError(error), // that form shows its own
     onSettled: () => client.invalidateQueries({ queryKey: keys.subscriptions }),
   });
 }
