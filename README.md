@@ -20,9 +20,10 @@ that Jellyfin reads without a plugin.
   The preview lists sidecars and show artwork too. Between libraries, leave room for a copy of
   the largest video and its sidecars. dlish compares the copies before removing originals and
   keeps earlier NFOs and show artwork with no new home in `.dlish`. Stop finishes videos in
-  progress. Paused moves retry automatically. Choose **Stop trying** to undo unfinished moves.
-  If the video already switched libraries, dlish leaves the new video and any remaining old files
-  in place. The report shows paths to check. dlish keeps your position.
+  progress. **Stop trying all paused moves** undoes unfinished moves when possible. If either
+  disk is away during a copy between libraries, dlish leaves all files alone, including partial
+  copies. The report names the video on record and any other paths to check. A local rename
+  may need to wait for its disk. dlish keeps your position.
   Other players may forget it.
 - **An archive that outlives the app.** Video, metadata, artwork and subtitles as ordinary files.
 - **Watch it here.** Shows and videos with pictures, a player that goes on where you stopped, on any

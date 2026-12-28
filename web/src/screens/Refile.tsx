@@ -247,7 +247,7 @@ export function Moving() {
           )}
           {!!moving.deferred && (
             <>
-              <span>{moving.deferred} paused. We’ll try again automatically.</span>
+              <span>{count(moving.deferred, "move")} on hold.</span>
               <button
                 type="button"
                 className="btn"
@@ -262,11 +262,12 @@ export function Moving() {
                 disabled={action.isPending}
                 onClick={() => action.mutate("give-up")}
               >
-                Stop trying
+                Stop trying all paused moves
               </button>
               <p className="basis-full">
-                Stop trying undoes unfinished moves. If the video has switched libraries, the new video stays
-                and we leave any old files alone.
+                We undo unfinished moves when we can. If a disk is away during a copy between libraries, dlish
+                leaves whole or partial copies alone. After a switch, the new video stays. A rename within one
+                library may need to wait for its disk.
               </p>
             </>
           )}

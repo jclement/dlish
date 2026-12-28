@@ -82,10 +82,11 @@ it("lets a person stop retrying paused moves", async () => {
     deferred: 1,
     problems: ["Check /library/.dlish/move-123-source-0"],
   });
-  const stop = await screen.findByRole("button", { name: "Stop trying" });
-  expect(screen.getByText(/leave any old files alone/)).toBeDefined();
+  const stop = await screen.findByRole("button", { name: "Stop trying all paused moves" });
+  expect(screen.getByText(/partial copies/)).toBeDefined();
   expect(screen.getByText(/move-123-source-0/)).toBeDefined();
   await user.click(stop);
   await waitFor(() => expect(requests).toContain("POST /api/v1/moves/give-up"));
   await screen.findByRole("button", { name: "Dismiss move report" });
+  expect(screen.queryByText(/try again automatically/i)).toBeNull();
 });

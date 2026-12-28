@@ -206,9 +206,11 @@ nobody wanted, because that is how a check knows what is new.
   discarding a complete copy. If a sidecar's old name is taken, leave both files.
 - **Paused moves.** An untouched failure releases its row. An interrupted move that cannot
   finish or undo keeps the plan, journal, phase, library references and reason in `refile`.
-  Retry after ten minutes or on request. Stop trying drops untouched work, persists a request
-  to undo an interrupted publication, or immediately releases a recorded video without
-  touching the old disk. The report includes possible paths even when a disk is away.
+  Retry after ten minutes or on request. Stop trying drops untouched work and undoes unfinished
+  publication when possible. Between libraries, if either disk is away before the switch, the old
+  names are still on record. Release the move and leave all files alone. Within one library the
+  only video may have a private name, so keep the undo request until that disk returns. After
+  the switch, release the recorded video without cleanup. Report possible paths from the journal.
 - **Whole shows.** Plan episodes first and check for remaining episodes before moving shared
   files and again at the switch. If an episode stayed behind, a new preview can finish the
   folder in another order. When leaving a show layout, save unchanged show files with no

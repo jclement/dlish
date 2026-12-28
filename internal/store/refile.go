@@ -75,7 +75,7 @@ func (s *Store) GiveUpMoves(ctx context.Context) error {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM refile WHERE retry_at>0 AND journal IS NULL"); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE refile SET outcome='moved',problem='Stopped trying. The new video stays. No further files will be removed. '||problem,source=NULL,target=NULL,started=0,retry_at=0,plan=x'',journal=NULL WHERE retry_at>0 AND recorded=1`); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE refile SET outcome='moved',problem='Stopped trying. dlish will not clean up any remaining files. '||replace(problem,'Move paused. ',''),source=NULL,target=NULL,started=0,retry_at=0,plan=x'',journal=NULL WHERE retry_at>0 AND recorded=1`); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, "UPDATE refile SET give_up=1,retry_at=0 WHERE retry_at>0")

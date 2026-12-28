@@ -400,64 +400,162 @@ func TestRefileReleaseSpace(t *testing.T) {
 }
 
 func TestRefileReleaseGiveUp(t *testing.T) {
-	for _, stage := range []string{"move filed", "move recorded", "move retired"} {
-		t.Run(stage, func(t *testing.T) {
-			w, n, v := copySetup(t)
-			ctx := t.Context()
-			if !w.crash(stage + " 1") {
-				t.Fatal("missed", stage)
-			}
-			n, e := w.store.MoveBySeq(ctx, n.Seq)
-			w.must(e)
-			marker := filepath.Join(w.library.Path, filing.MarkerName)
-			w.must(os.Rename(marker, marker+".away"))
-			if e = w.queue.moveOne(ctx, n); e == nil {
-				t.Fatal("expected disk away")
-			}
+	for _, stage := range []string{"move written", "move filed", "move recorded", "move retired"} {
+		for _, side := range []string{"old", "new"} {
+			t.Run(stage+"/"+side, func(t *testing.T) {
+				w, n, v := copySetup(t)
+				ctx := t.Context()
+				var p moveSpec
+				w.must(json.Unmarshal(n.Plan, &p))
+				if !w.crash(stage + " 1") {
+					t.Fatal("missed", stage)
+				}
+				n, e := w.store.MoveBySeq(ctx, n.Seq)
+				w.must(e)
+				var j struct{ Moves []filing.Move }
+				w.must(json.Unmarshal(n.Journal, &j))
+				first := j.Moves[0]
+				copyName := v.To
+				if stage == "move written" {
+					copyName = filepath.Join(p.To.Path, first.From)
+				}
+				original, e := os.ReadFile(v.From)
+				w.must(e)
+				copied, e := os.ReadFile(copyName)
+				w.must(e)
+				root := p.From.Path
+				if side == "new" {
+					root = p.To.Path
+				}
+				w.must(os.Rename(root, root+".away"))
+				if e = w.queue.moveOne(ctx, n); e == nil {
+					t.Fatal("expected disk away")
+				}
+				r, e := w.store.MoveReport(ctx)
+				w.must(e)
+				if r.Deferred != 1 {
+					t.Fatal(r)
+				}
+				w.must(w.store.GiveUpMoves(ctx))
+				w.open(w.dir)
+				if !n.Recorded {
+					work, e := w.store.NextMove(ctx)
+					w.must(e)
+					if !work.GiveUp {
+						t.Fatal("lost request")
+					}
+					w.must(w.queue.moveOne(ctx, work))
+				}
+				released(t, w, n.ID)
+				settledBatch(t, w)
+				r, e = w.store.MoveReport(ctx)
+				w.must(e)
+				msg := strings.Join(r.Problems, " ")
+				record := v.From
+				if n.Recorded {
+					record = v.To
+				}
+				if strings.Contains(msg, "Move paused") || !strings.Contains(msg, "Video on record\n"+record) || !strings.Contains(msg, "will not clean up") {
+					t.Fatal(msg)
+				}
+				if !n.Recorded && (!strings.Contains(msg, copyName) || !strings.Contains(msg, "partial")) {
+					t.Fatal(msg)
+				}
+				if strings.Contains(msg, first.Retire) != (stage == "move retired") || strings.Contains(msg, filepath.Join(p.To.Path, first.From)) != (stage == "move written") || strings.Contains(msg, v.To) == (stage == "move written") {
+					t.Fatal(msg)
+				}
+				// Bring the disks back under different names. Giving up must not
+				// have removed the partial file, the published copy or the original.
+				for _, lib := range []model.Library{p.From, p.To} {
+					old := lib.Path
+					if old == root {
+						old += ".away"
+					}
+					lib.Path += ".back"
+					w.must(os.Rename(old, lib.Path))
+					w.must(w.store.UpdateLibrary(ctx, lib))
+				}
+				for name, want := range map[string][]byte{v.From: original, copyName: copied} {
+					name = strings.Replace(strings.Replace(name, p.From.Path, p.From.Path+".back", 1), p.To.Path, p.To.Path+".back", 1)
+					got, e := os.ReadFile(name)
+					w.must(e)
+					if string(got) != string(want) {
+						t.Fatal("changed", name)
+					}
+				}
+				_, e = w.queue.Delete(ctx, n.ID)
+				w.must(e)
+				w.must(w.store.DeleteLibrary(ctx, p.From.ID))
+				w.must(w.store.DeleteLibrary(ctx, p.To.ID))
+			})
+		}
+	}
+}
+
+func TestRefileReleaseLocalUndo(t *testing.T) {
+	w, id, _, _ := filmMoves(t)
+	ctx := t.Context()
+	w.library.Template = "New/{title} [{id}]"
+	w.must(w.store.UpdateLibrary(ctx, w.library))
+	scope := MoveScope{Items: []int64{id}}
+	plan, e := w.queue.PlanMove(ctx, scope)
+	w.must(e)
+	w.must(w.queue.StartMove(ctx, scope, plan.Token))
+	if !w.crash("move filed 1") {
+		t.Fatal("missed publication")
+	}
+	marker := filepath.Join(w.library.Path, filing.MarkerName)
+	w.must(os.Rename(marker, marker+".away"))
+	for range 2 {
+		work, e := w.store.NextMove(ctx)
+		w.must(e)
+		if e = w.queue.moveOne(ctx, work); e == nil {
+			t.Fatal("released local rename")
+		}
+		if work.GiveUp {
 			r, e := w.store.MoveReport(ctx)
 			w.must(e)
-			if r.Deferred != 1 || !strings.Contains(fmt.Sprint(r.Problems), v.From) || !strings.Contains(fmt.Sprint(r.Problems), ".dlish") {
+			if r.Deferred != 1 || strings.Contains(fmt.Sprint(r.Problems), "Move paused") {
 				t.Fatal(r)
 			}
+		} else {
 			w.must(w.store.GiveUpMoves(ctx))
-			w.open(w.dir)
-			if !n.Recorded {
-				work, e := w.store.NextMove(ctx)
-				w.must(e)
-				if !work.GiveUp {
-					t.Fatal("lost request")
-				}
-				if e = w.queue.moveOne(ctx, work); e == nil {
-					t.Fatal("undid without original")
-				}
-				w.must(os.Rename(marker+".away", marker))
-				w.must(w.store.RetryMoves(ctx, true))
-				work, e = w.store.NextMove(ctx)
-				w.must(e)
-				w.must(w.queue.moveOne(ctx, work))
-				if _, e = os.Stat(v.To); !os.IsNotExist(e) {
-					t.Fatal("undo left new file", e)
-				}
-				_, e = os.Stat(v.From)
-				w.must(e)
-			} else {
-				_, e = os.Stat(v.To)
-				w.must(e)
-				if stage == "move recorded" {
-					_, e = os.Stat(v.From)
-					w.must(e)
-				}
-				busy, e := w.store.LibraryBusy(ctx, w.library.ID)
-				w.must(e)
-				if busy {
-					t.Fatal("dead library still busy")
-				}
-			}
-			released(t, w, n.ID)
-			settledBatch(t, w)
-			_, e = w.queue.Delete(ctx, n.ID)
-			w.must(e)
-		})
+		}
+	}
+	w.must(os.Rename(marker+".away", marker))
+	w.must(w.store.RetryMoves(ctx, true))
+	work, e := w.store.NextMove(ctx)
+	w.must(e)
+	w.must(w.queue.moveOne(ctx, work))
+	released(t, w, id)
+	_, e = os.Stat(plan.Videos[0].From)
+	w.must(e)
+}
+
+func TestRefileReleasePlayingDuringCopy(t *testing.T) {
+	w, n, v := copySetup(t)
+	ctx := t.Context()
+	var end func()
+	w.queue.crashAt = func(stage string) {
+		if stage == "move written" && end == nil {
+			end, _ = w.queue.Playing(n.ID)
+		}
+	}
+	w.must(w.queue.moveOne(ctx, n))
+	if end == nil {
+		t.Fatal("could not play")
+	}
+	end()
+	r, e := w.store.MoveReport(ctx)
+	w.must(e)
+	msg := strings.Join(r.Problems, " ")
+	if r.Moved != 0 || !strings.Contains(msg, "Nothing moved") || !strings.Contains(msg, "Preview again") {
+		t.Fatal(r)
+	}
+	_, e = os.Stat(v.From)
+	w.must(e)
+	if _, e = os.Stat(v.To); !os.IsNotExist(e) {
+		t.Fatal(e)
 	}
 }
 

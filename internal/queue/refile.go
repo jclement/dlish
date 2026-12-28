@@ -90,6 +90,8 @@ func (q *Queue) requestDeletion(id int64) func() {
 	}
 }
 
+var errPlaying = errors.New("this video is playing")
+
 func (q *Queue) canMove(ctx context.Context, id int64) error {
 	q.mu.Lock()
 	playing := q.viewers[id] > 0
@@ -99,7 +101,7 @@ func (q *Queue) canMove(ctx context.Context, id int64) error {
 		return errors.New("this video is waiting for deletion")
 	}
 	if playing {
-		return errors.New("this video is playing")
+		return errPlaying
 	}
 	busy, err := q.Store.MoveBusy(ctx, id)
 	if err != nil {
@@ -586,15 +588,19 @@ func (q *Queue) moveOne(ctx context.Context, w store.MoveWork) (err error) {
 		delete(q.switching, w.ID)
 		q.mu.Unlock()
 		if err != nil && ctx.Err() == nil {
-			saved, e := j.Load(ctx)
+			latest, e := q.Store.MoveBySeq(ctx, w.Seq)
 			if e != nil {
 				return
 			}
-			if saved == nil {
+			if latest.Journal == nil {
 				err = errors.Join(err, q.Store.FinishMove(ctx, w.Seq, Sentence(err)))
 				return
 			}
-			reason := "Move paused. " + Sentence(err) + " " + p.paths(saved)
+			reason := Sentence(err)
+			if w.GiveUp {
+				reason = "Waiting to restore the original names when the library is available."
+			}
+			reason += "\n" + p.paths(latest.Journal, latest.Recorded)
 			err = errors.Join(err, q.Store.DeferMove(ctx, w.Seq, reason))
 		}
 	}()
@@ -610,7 +616,7 @@ func (q *Queue) moveOne(ctx context.Context, w store.MoveWork) (err error) {
 		q.mu.Lock()
 		defer q.mu.Unlock()
 		if q.viewers[w.ID] > 0 {
-			return errors.New("this video is playing")
+			return errPlaying
 		}
 		if q.switching == nil {
 			q.switching = map[int64]bool{}
@@ -644,16 +650,33 @@ func (q *Queue) moveOne(ctx context.Context, w store.MoveWork) (err error) {
 				return why
 			}
 			if latest.Journal != nil {
-				if e = disk.FinishRefile(ctx, p.From, p.To, p.Transfers, j, false); e != nil {
-					// Giving up must never destroy a disputed copy. If the
-					// recorded original is present we can leave those names alone.
-					if w.GiveUp && !errors.Is(e, filing.ErrNotMounted) && p.originalPresent() {
-						return q.Store.FinishMove(ctx, w.Seq, "Stopped trying. "+p.paths(latest.Journal))
+				// FinishRefile opens the destination first. Check the source
+				// before it can clean up even a private probe there.
+				cross := p.From.ID != p.To.ID
+				if w.GiveUp && cross {
+					e = filing.CheckMounted(p.From.Path)
+				}
+				if e == nil {
+					e = disk.FinishRefile(ctx, p.From, p.To, p.Transfers, j, false)
+				}
+				if e != nil {
+					// Until the switch, a cross-library copy has never moved
+					// the original. A local rename may have only a private name.
+					away := errors.Is(e, filing.ErrNotMounted)
+					if w.GiveUp && (away && cross || !away && p.originalPresent()) {
+						return q.Store.FinishMove(ctx, w.Seq, "Stopped trying. dlish will not clean up remaining whole or partial copies.\n"+p.paths(latest.Journal, false))
 					}
 					return errors.Join(why, e)
 				}
 			}
-			return q.Store.FinishMove(ctx, w.Seq, strings.TrimSpace(Sentence(why)+" "+strings.Join(notes, " ")))
+			message := Sentence(why)
+			if errors.Is(why, errPlaying) {
+				message = "This video is playing. Nothing moved. Preview again when playback ends."
+			}
+			if w.GiveUp {
+				message += "\n" + p.paths(nil, false)
+			}
+			return q.Store.FinishMove(ctx, w.Seq, strings.TrimSpace(message+" "+strings.Join(notes, " ")))
 		}
 		q.mu.Lock()
 		delete(q.switching, w.ID)
@@ -689,7 +712,7 @@ func (q *Queue) moveOne(ctx context.Context, w store.MoveWork) (err error) {
 			if e != nil {
 				return e
 			}
-			notes = append(notes, "Left a sidecar alone. "+Sentence(cleanup)+" "+p.paths(saved))
+			notes = append(notes, "Left a sidecar alone. "+Sentence(cleanup)+" "+p.paths(saved, true))
 		}
 		q.prune(ctx, p.From, f.Path)
 		q.crashAt("move removed")
@@ -719,40 +742,66 @@ func (p moveSpec) originalPresent() bool {
 	return false
 }
 
-// Include private names without probing a disk which may be offline.
-func (p moveSpec) paths(saved []byte) string {
+// Use the durable cursor, since either library may be offline. Only a
+// pending rename can have both ends in doubt.
+func (p moveSpec) paths(saved []byte, recorded bool) string {
 	var j struct {
-		Moves   []filing.Move
-		Staging string
+		Moves         []filing.Move
+		Step          int
+		Pending, Undo bool
 	}
 	_ = json.Unmarshal(saved, &j)
+	if len(p.Transfers) == 0 {
+		return ""
+	}
+	video := p.Transfers[len(p.Transfers)-1]
+	record := filepath.Join(p.From.Path, video.Source.Path)
+	if recorded {
+		record = filepath.Join(p.To.Path, video.To)
+	}
 	var names []string
 	add := func(lib model.Library, name string) {
 		full := filepath.Join(lib.Path, name)
-		if name != "" && !slices.Contains(names, full) {
+		if name != "" && full != record && !slices.Contains(names, full) {
 			names = append(names, full)
 		}
 	}
-	for _, f := range slices.Concat(p.Files, p.Shared, p.Stay) {
-		add(p.From, f.Path)
+	for i, m := range j.Moves {
+		if m.Index < 0 || m.Index >= len(p.Transfers) {
+			continue
+		}
+		t := p.Transfers[m.Index]
+		if recorded {
+			switch {
+			case m.Removed:
+				continue
+			case m.Retired:
+				add(p.From, m.Retire)
+			case m.Retire != "":
+				add(p.From, t.Source.Path)
+			case t.Backup != "":
+				add(p.From, t.Backup)
+			}
+			continue
+		}
+		pending := j.Pending && (i == j.Step && !j.Undo || i == j.Step-1 && j.Undo)
+		if (i < j.Step || pending) && (!m.Temporary || t.Backup != "" || i+1 >= j.Step) {
+			add(p.To, m.To)
+		}
+		if m.Copy && (pending || i == j.Step || j.Undo && i > j.Step && !m.Incomplete) {
+			add(p.To, m.From)
+		}
 	}
-	if p.To.Layout != model.LayoutShow {
+	if recorded && p.To.Layout != model.LayoutShow {
 		for _, f := range p.Shared {
 			add(p.From, filing.SavedPath(asFiled(f)))
 		}
 	}
-	for _, m := range j.Moves {
-		add(p.To, m.From)
-		add(p.To, m.To)
-		if !m.Removed {
-			add(p.From, m.Retire)
-		}
+	msg := "Video on record\n" + record
+	if len(names) > 0 {
+		msg += "\nOther files may remain here\n" + strings.Join(names, "\n")
 	}
-	for _, t := range p.Transfers {
-		add(p.From, t.Backup)
-	}
-	add(p.To, j.Staging)
-	return "Files may remain at these paths.\n" + strings.Join(names, "\n")
+	return msg
 }
 
 func (q *Queue) publish(ctx context.Context, w store.MoveWork, p moveSpec, j store.MoveJournal, disk filing.MoveFS) error {
