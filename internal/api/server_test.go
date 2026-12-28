@@ -64,7 +64,11 @@ func newWorld(t *testing.T, change ...func(*Config)) *world {
 		Runner: ytdlp.Runner{ProxyURL: proxy.URL()}, Gap: func() time.Duration { return time.Millisecond }})
 	w.must(err)
 	cfg := Config{Store: w.store, Queue: jobs, Versions: versions, Proxy: proxy, ConfigDir: w.config, Version: "test",
-		Web: fstest.MapFS{"index.html": {Data: []byte("<title>dlish</title>")}, "assets/app-1.js": {Data: []byte("app")}}}
+		Web: fstest.MapFS{
+			"index.html":           {Data: []byte("<title>dlish</title>")},
+			"assets/app-1.js":      {Data: []byte("app")},
+			"manifest.webmanifest": {Data: []byte("{}")},
+		}}
 	for _, change := range change {
 		change(&cfg)
 	}
@@ -339,6 +343,12 @@ func TestSearch(t *testing.T) {
 func TestHeadersAndWebApp(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
+	manifest, err := http.Get(w.http.URL + "/manifest.webmanifest")
+	w.must(err)
+	_ = manifest.Body.Close()
+	if got := manifest.Header.Get("Content-Type"); got != "application/manifest+json" {
+		t.Errorf("manifest content type %q", got)
+	}
 	for path, want := range map[string]struct {
 		status      int
 		body, cache string

@@ -61,7 +61,7 @@ function TestProblem({ url, error }: { url: string; error: Error }) {
   return (
     <span>
       <span className="problem problem-mark">{text}.</span>{" "}
-      <Link to="/add" search={{ url }}>
+      <Link to="/add" search={{ url }} state={{ lookup: url }}>
         See why
       </Link>
     </span>

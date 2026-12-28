@@ -29,3 +29,15 @@ const names: Record<string, string> = {
 
 /** "YouTube" for the best known sites, and the host for the rest. */
 export const siteName = (site: string) => names[site] ?? (site || "The site");
+
+/** Some apps share a title and link together, leaving the URL field empty. */
+export function sharedLink(url: string, text: string): string {
+  const direct = url.trim();
+  if (/^https?:\/\/[^/\s?#]\S*$/i.test(direct) && URL.canParse(direct)) return direct;
+  for (const match of text.matchAll(/(?:^|[\s(<"'“])((?:https?):\/\/[^\s<>"”]+)/gi)) {
+    let candidate = match[1]?.replace(/[.,;!?'’]+$/, "") ?? "";
+    if (candidate.endsWith(")") && !candidate.includes("(")) candidate = candidate.slice(0, -1);
+    if (URL.canParse(candidate)) return candidate;
+  }
+  return "";
+}

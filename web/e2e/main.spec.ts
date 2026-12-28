@@ -115,6 +115,7 @@ test("every name in the navigation fits, also on a small phone", async ({ page, 
 
 test("a channel is subscribed to with the keyboard alone", async ({ page }) => {
   await page.goto(add("https://www.youtube.com/playlist?list=PLMOCK"));
+  await page.getByRole("button", { name: "Look it up" }).click();
   // The button has the focus as soon as the preview is there.
   const subscribe = page.getByRole("button", { name: /^Subscribe and download \d+$/ });
   await expect(subscribe).toBeFocused();
@@ -175,6 +176,55 @@ test("asks which subtitles to get, by keyboard", async ({ page }) => {
   await expect(page.getByRole("button", { name: "Get missing subtitles" })).toBeFocused();
 });
 
+test("sharing fills Add only once, including on a phone", async ({ page }) => {
+  const lookups: string[] = [];
+  page.on("request", (request) => {
+    if (request.url().endsWith("/lookup")) lookups.push(request.url());
+  });
+  await page.goto("/settings?mock=normal");
+  const bookmark = page.getByRole("link", { name: "Send to dlish" });
+  await expect(bookmark).toHaveAttribute("href", /^javascript:void\(window.open/);
+  await bookmark.click();
+  await expect(page).toHaveURL(/\/settings\?/);
+  const address = `/add?text=${encodeURIComponent(`On stage ${DEPOT} another https://example.com`)}`;
+  await page.goto(address);
+  const field = page.getByLabel("Link to a video, playlist or channel");
+  await expect(field).toHaveValue(DEPOT);
+  await expect(page).toHaveURL(/\/add$/);
+  expect(await problems(page)).toEqual([]);
+  await page.reload();
+  await expect(field).toHaveValue("");
+  expect(lookups).toEqual([]);
+  await page.goto("/settings");
+  await page.goto(address);
+  await expect(field).toHaveValue(DEPOT);
+  await page.getByRole("button", { name: "Look it up" }).click();
+  await expect(page.getByRole("heading", { name: "Full set at the Eastgate depot" })).toBeVisible();
+  expect(lookups).toHaveLength(1);
+  await page.goBack();
+  await expect(page).toHaveURL(/\/settings$/);
+  await page.goForward();
+  await expect(page).toHaveURL(/\/add$/);
+});
+
+test("the installed app accepts shared links and text", async ({ page }) => {
+  await page.goto("/?mock=normal");
+  const src = await page.locator('link[rel="manifest"]').getAttribute("href");
+  const manifest = await (await page.request.get(src ?? "")).json();
+  expect(manifest.share_target).toEqual({
+    action: "/add",
+    method: "GET",
+    params: { url: "url", text: "text" },
+  });
+  for (const size of [192, 512]) {
+    const icon = manifest.icons.find((entry: { sizes: string }) => entry.sizes === `${size}x${size}`);
+    const png = await page.request.get(icon.src);
+    expect(png.headers()["content-type"]).toContain("image/png");
+    const data = await png.body();
+    expect([data.readUInt32BE(16), data.readUInt32BE(20)]).toEqual([size, size]);
+  }
+});
+
 const SCREENS: Record<string, string> = {
   home: "/?mock=normal",
   failures: "/?mock=failures",
@@ -215,6 +265,7 @@ for (const [name, path] of Object.entries(SCREENS)) {
   test(`${name} is accessible in light and dark, and fits its width`, async ({ page }) => {
     await page.emulateMedia({ colorScheme: "light", reducedMotion: "reduce" });
     await page.goto(path);
+    if (path.startsWith("/add?")) await page.getByRole("button", { name: "Look it up" }).click();
     await expect(page.getByRole("heading").first()).toBeVisible();
     await page.waitForLoadState("load");
     await expect(page.getByText("Loading", { exact: true })).toHaveCount(0);

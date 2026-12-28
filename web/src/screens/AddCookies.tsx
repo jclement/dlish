@@ -37,7 +37,7 @@ export function AddCookies({ site: knownSite = "", item, url }: CookiesFor) {
       client.invalidateQueries({ queryKey: keys.home });
       client.removeQueries({ queryKey: keys.lookup });
       toast(item ? `Cookies saved. Trying ${name} again now.` : "Cookies saved.");
-      if (url) navigate({ to: "/add", search: { url } });
+      if (url) navigate({ to: "/add", state: { lookup: url } });
       else navigate({ to: item ? "/" : "/settings" });
     },
   });

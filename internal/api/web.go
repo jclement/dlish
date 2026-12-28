@@ -38,6 +38,10 @@ func webApp(files fs.FS) http.Handler {
 		if strings.HasPrefix(name, assets) {
 			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		}
+		// Minimal installations may have no MIME database.
+		if name == "manifest.webmanifest" {
+			w.Header().Set("Content-Type", "application/manifest+json")
+		}
 		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(content))
 	})
 }

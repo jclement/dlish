@@ -476,6 +476,7 @@ function Entries({ lookup, listing, choice, change }: ChoiceProps & { lookup: Lo
               <Link
                 to="/add"
                 search={{ url: entry.url }}
+                state={{ lookup: entry.url }}
                 className="flex min-h-11 items-center justify-between gap-4 py-2 no-underline hover:underline"
               >
                 <EntryText entry={entry} />
