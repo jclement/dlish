@@ -194,6 +194,7 @@ export interface PickCount {
  * Lookup is the answer. Exactly one of Media and Listing is set.
  */
 export interface Lookup {
+  recording?: boolean;
   /**
    * ID identifies this answer for a few minutes, so adding it needs no second probe.
    */
@@ -218,6 +219,9 @@ export interface Lookup {
  * Media is one video or track.
  */
 export interface Media {
+  starts_at?: string;
+  late?: boolean;
+  partial?: boolean;
   extractor: string;
   video_id: string;
   url: string;
@@ -297,6 +301,7 @@ export interface Destination {
  * AddRequest downloads a lookup.
  */
 export interface AddRequest {
+  record?: boolean;
   lookup_id: string;
   library_id?: number /* int64 */; // zero follows the rules
   profile_id?: number /* int64 */; // zero uses the library's
@@ -612,9 +617,10 @@ export interface File {
  * Job is a download in progress, waiting or stuck.
  */
 export interface Job {
+  recorded_bytes?: number /* int64 */;
   id: number /* int64 */;
   item_id: number /* int64 */;
-  kind: string; // download, or subtitles for a video that is on disk already
+  kind: string; // download, recording, or subtitles for a video that is on disk already
   state: model.JobState;
   attempt: number /* int */;
   run_after?: string;
@@ -653,6 +659,8 @@ export interface Hold {
  * Progress is live. It is not stored.
  */
 export interface Progress {
+  live_seconds?: number /* int64 */;
+  elapsed_seconds?: number /* int64 */;
   stage: string; // download, merge or file; or subtitles, which has no percentage
   downloaded_bytes: number /* int64 */;
   total_bytes: number /* int64 */; // zero when unknown

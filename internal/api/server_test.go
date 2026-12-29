@@ -287,8 +287,15 @@ func TestLinksThatCannotBeAdded(t *testing.T) {
 	}
 	live := w.fake.Video("example.test", "live", map[string]any{"live_status": "is_live"})
 	b.want(http.StatusOK, "POST", "/lookup", LookupRequest{URL: live}, &found)
-	if failed := b.want(http.StatusBadRequest, "POST", "/items", AddRequest{LookupID: found.ID}, nil); !strings.Contains(failed.Message, "later version") {
+	if failed := b.want(http.StatusBadRequest, "POST", "/items", AddRequest{LookupID: found.ID}, nil); !strings.Contains(failed.Message, "Choose Record") {
 		t.Errorf("adding a live stream: %+v", failed)
+	}
+	upcoming := w.fake.Video("example.test", "premiere", map[string]any{"live_status": "is_upcoming", "release_timestamp": time.Now().Add(time.Hour).Unix()})
+	b.want(http.StatusOK, "POST", "/lookup", LookupRequest{URL: upcoming}, &found)
+	var scheduled Item
+	b.want(http.StatusOK, "POST", "/items", AddRequest{LookupID: found.ID, Record: true}, &scheduled)
+	if scheduled.Job == nil || scheduled.Job.Kind != "recording" || scheduled.Media.StartsAt == nil || !strings.Contains(found.Destination.Root, "shows") {
+		t.Fatalf("scheduled: %+v, %+v", scheduled, found.Destination)
 	}
 }
 
@@ -381,4 +388,52 @@ func TestBodyLimit(t *testing.T) {
 	b := newWorld(t).browser()
 	b.want(http.StatusRequestEntityTooLarge, "POST", "/session", Credentials{Username: strings.Repeat("x", maxBody)}, nil)
 	b.want(http.StatusBadRequest, "POST", "/session", []int{1}, nil)
+}
+
+func TestRecordingDiscard(t *testing.T) {
+	w := newWorld(t)
+	b := w.signedIn()
+	link := w.fake.Video("example.test", "live", map[string]any{"live_status": "is_upcoming", "release_timestamp": time.Now().Add(time.Hour).Unix()})
+	var found Lookup
+	b.want(http.StatusOK, "POST", "/lookup", LookupRequest{URL: link}, &found)
+	var added Item
+	b.want(http.StatusOK, "POST", "/items", AddRequest{LookupID: found.ID, Record: true}, &added)
+	item, err := w.store.GetItem(t.Context(), added.ID)
+	w.must(err)
+	lib, err := w.store.GetLibrary(t.Context(), item.Route.LibraryID)
+	w.must(err)
+	dir, err := filing.PrepareStaging(lib, added.Job.ID, item.Media)
+	w.must(err)
+	parts := filepath.Join(dir, "tracks")
+	w.must(os.Mkdir(parts, 0700))
+	w.must(os.WriteFile(filepath.Join(parts, "formats"), []byte(`{"Video":"134","Audio":"140"}`), 0600))
+	w.must(os.WriteFile(filepath.Join(parts, "media.f134.mp4.part"), []byte("film"), 0600))
+	item.Media.Recording.HasParts = true
+	item.Media.Recording.Until = time.Now().Add(time.Hour)
+	w.must(w.store.UpdateItemMedia(t.Context(), item.ID, item.Media))
+	var home Home
+	b.want(http.StatusOK, "GET", "/home", nil, &home)
+	if len(home.Waiting) != 1 || home.Waiting[0].Job.RecordedBytes != 4 {
+		t.Fatal(home.Waiting)
+	}
+	v, err := w.server.newView(t.Context())
+	w.must(err)
+	j, err := w.store.GetJob(t.Context(), added.Job.ID)
+	w.must(err)
+	if shown := v.job(j, item); shown.Held != "" {
+		t.Fatal(shown)
+	}
+	other := j
+	other.ID++
+	if shown := v.job(other, item); shown.Held != "Another recording is in progress. This one starts after it." {
+		t.Fatal(shown)
+	}
+	v.health[lib.ID] = queue.LibraryHealth{Problem: "The disk is not answering."}
+	if shown := v.job(j, item); shown.RecordedBytes != 0 || shown.Held == "" {
+		t.Fatal(shown)
+	}
+	path := "/jobs/" + strconv.FormatInt(added.Job.ID, 10) + "/cancel"
+	b.want(http.StatusBadRequest, "POST", path, nil, nil)
+	b.want(http.StatusBadRequest, "POST", path+"?discard_bytes=3", nil, nil)
+	b.want(http.StatusOK, "POST", path+"?discard_bytes=4", nil, nil)
 }

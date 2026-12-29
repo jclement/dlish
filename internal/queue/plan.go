@@ -71,7 +71,7 @@ func (q *Queue) preview(ctx context.Context, media model.Media, listing *model.L
 // expectedFiles names what a download will leave. Video is always put into mkv.
 func expectedFiles(media model.Media, profile model.Profile) []string {
 	extension := "mkv"
-	if profile.AudioOnly {
+	if profile.AudioOnly && !unfinished(media.LiveStatus) {
 		extension = cmp.Or(media.AudioExt, "m4a")
 	}
 	return []string{"media.info.json", "media.jpg", "media." + extension}
@@ -111,31 +111,56 @@ func usesSiteNumbers(listing *model.Listing) bool {
 // that waits behind others, because it came with a show, moves to the front and keeps its place in the
 // show. One that was about to be deleted stays, and is not fetched. A *Refusal explains why not.
 func (q *Queue) Add(ctx context.Context, media model.Media, route store.Route, profileID int64, again bool) (store.Item, error) {
-	if unfinished(media.LiveStatus) {
-		return store.Item{}, &Refusal{Text: "This is a live stream that has not ended. Recording live streams comes in a later version. Add it again once the replay is up."}
+	return q.add(ctx, media, route, profileID, again, false)
+}
+
+// Record is an explicit request. Subscriptions still wait for a replay.
+func (q *Queue) Record(ctx context.Context, media model.Media, route store.Route, profileID int64, again bool) (store.Item, error) {
+	return q.add(ctx, media, route, profileID, again, true)
+}
+
+func (q *Queue) add(ctx context.Context, media model.Media, route store.Route, profileID int64, again, record bool) (store.Item, error) {
+	if unfinished(media.LiveStatus) != record {
+		return store.Item{}, &Refusal{Text: "Check the link again. Choose Record for a live stream or Download for a replay."}
+	}
+	if record && media.LiveStatus == model.LiveNow {
+		if err := checkStart(media); err != nil {
+			return store.Item{}, &Refusal{Text: err.Error()}
+		}
 	}
 	library, err := q.Store.GetLibrary(ctx, route.LibraryID)
 	if err != nil {
 		return store.Item{}, err
+	}
+	if record {
+		media.Recording = &model.Recording{Site: siteKey(media.Site)}
+		if media.LiveStatus == model.LiveUpcoming {
+			media.Recording.Scheduled = media.StartsAt
+		}
 	}
 	item, created, err := q.Store.AddItem(ctx, media, route)
 	if err != nil {
 		return item, err
 	}
 	if !created {
-		if isMoved, err := q.moveUp(ctx, item.ID); err != nil {
-			return item, err
-		} else if isMoved {
-			return q.Store.GetItem(ctx, item.ID)
+		if !record {
+			if isMoved, err := q.moveUp(ctx, item.ID); err != nil {
+				return item, err
+			} else if isMoved {
+				return q.Store.GetItem(ctx, item.ID)
+			}
 		}
 		if item, err = q.wantAgain(ctx, item, media, route, again); err != nil || item.State == model.ItemHave {
 			return item, err
 		}
 	}
-	if _, err := q.reserve(ctx, item, library); err != nil {
+	site := siteKey(media.Site)
+	if record {
+		site = store.RecordingSite
+	} else if _, err := q.reserve(ctx, item, library); err != nil {
 		return item, err
 	}
-	if _, _, err := q.Store.EnqueueJob(ctx, store.NewJob{ItemID: item.ID, Site: siteKey(media.Site), ProfileID: profileID}); err != nil {
+	if _, _, err := q.Store.EnqueueJob(ctx, store.NewJob{ItemID: item.ID, Site: site, ProfileID: profileID}); err != nil {
 		return item, err
 	}
 	q.Changes.Item(item.ID)

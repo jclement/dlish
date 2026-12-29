@@ -117,17 +117,30 @@ This changes often: rely on yt-dlp's defaults and never hard-code a `player_clie
 ### Live
 
 - **Scheduled**: store the start time and wait in our scheduler, not with `--wait-for-video`,
-  which ties up a process and dies with the container.
-- **From the start**: `--live-from-start` is
-  [experimental and covers YouTube, Twitch and three others](https://github.com/yt-dlp/yt-dlp#general-options),
-  with [breakages this year](https://github.com/yt-dlp/yt-dlp/issues/16237). Use it where
-  supported, else record from now and label the file as partial.
-- **Restart mid-stream**: keep what was captured and start a new part. Join parts only if their
-  codecs match; otherwise file them separately. Whether from-start resumes cleanly is **[U]**:
-  prototype it first.
-- **Afterwards**: if a complete VOD appears, offer it as the replacement. Never delete the
-  recording first.
-- Live jobs take no download slot. Document `stop_grace_period: 60s` so finalising completes.
+  which ties up a process and dies with the container. Give up three days after the announced start.
+- **From the start** uses yt-dlp’s experimental `--live-from-start` only for a pair of native
+  generated DASH tracks. A stream needs a known start less than 12 hours ago. Other formats
+  wait for someone to add the replay. Subscriptions still fetch replays.
+- **Restart** keeps the format IDs, fragmented MP4 parts and yt-dlp checkpoints together in
+  staging. Check the site after a clean exit too. Resume from saved positions while live.
+  Retry after 5 seconds, 15 seconds, a minute, then every two minutes. Progress resets the
+  wait. A 429 pauses the actual site as requested or for ten minutes. Restart a track pair
+  after five minutes without progress on either track. After repeated failures over five
+  minutes, skip one missing YouTube fragment only if the next one answers. Mark gaps.
+  Network and library errors keep the parts and wait. Only answers from the site count.
+  With parts, six odd answers spanning an hour of active checks allow a join.
+  Warn if a track is behind. Local read errors need attention after a day or at the recording limit.
+  Without parts, scheduled streams and the first 15 minutes of live streams allow time for
+  formats to appear. Three private, deleted or cancelled answers over half an hour end
+  an empty recording. The three-day deadline applies only with a known start and no pieces.
+  Resume matching post-live DASH until both tracks finish. Warn if a track is behind
+  at the end or the disk or time limit cuts the recording short. Waiting parts can be kept or discarded after confirmation.
+- **Stop and keep** leaves a marker before stopping capture. Retry a failed join locally.
+  Stop at 12 hours or when less than 5 GB or the space for joining remains. One recording
+  has its own slot alongside downloads. Keep it between retries when there are pieces,
+  until capture is sealed, cancelled, needs attention or reaches its limit. A stream still live after waiting past the
+  limit gets up to 12 hours of its own and a warning that the beginning may be missing. Compose allows 60 seconds for shutdown.
+- **Afterwards** the recording keeps the video ID. A later upload never replaces it by itself.
 
 ## 4. Keeping yt-dlp fresh
 

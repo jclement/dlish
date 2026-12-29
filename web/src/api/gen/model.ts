@@ -65,7 +65,7 @@ export interface Media {
   PublishedAt: string; // UTC; zero when the site gives no date
   Kind: Kind;
   LiveStatus: LiveStatus;
-  StartsAt: string; // scheduled start of an upcoming stream; zero otherwise
+  StartsAt: string; // announced or actual stream start
   Thumbnail: string;
   SizeBytes: number /* int64 */; // estimate; zero when unknown
   IsShort: boolean; // one of YouTube's Shorts
@@ -73,6 +73,8 @@ export interface Media {
    * IsMembersOnly is set for a video only paying members may watch, whether or not dlish may.
    */
   IsMembersOnly: boolean;
+  Partial: boolean; // a gap was found in the recording
+  Recording?: Recording;
   /**
    * AudioExt is the file type an audio-only download would have, such as "opus". Empty when unknown.
    */
@@ -256,6 +258,32 @@ export interface Progress {
   Total: number /* int64 */; // zero when unknown
   Speed: number /* float64 */; // bytes per second
   ETA: number;
+}
+/**
+ * Recording survives a restart with the rest of the item's metadata.
+ */
+export interface Recording {
+  Site: string;
+  Until: string;
+  Scheduled: string;
+  LocalSince: string; // first consecutive failure on the library disk
+  HasParts: boolean; // holds the recording slot across retries
+  LastOdd: string;
+  GoneSince: string;
+  OddFor: number;
+  OddCount: number /* int */;
+  GoneCount: number /* int */;
+  Late: boolean;
+  Finish: boolean;
+  Stalled: Fragment[];
+}
+/**
+ * Fragment counts consecutive interruptions at the same track position.
+ */
+export interface Fragment {
+  Index: number /* int64 */;
+  Since: string;
+  Tries: number /* int */;
 }
 
 //////////

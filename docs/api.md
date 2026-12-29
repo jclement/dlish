@@ -45,13 +45,14 @@ same-origin and carry `Content-Type: application/json`, also when they have no b
 | `POST /subscriptions/{id}/check` | → `Subscription` | `CONFLICT` while it is paused, its site wants calm or its library has a problem |
 | `GET /home` | → `Home` | Of a long queue only the start; `queued_count` counts all. `holds` says what keeps downloads from starting: a library whose disk is away, or a site that wants someone signed in |
 | `GET /items?q=&state=&library=&page=` | → `[Item]` with `meta`: `Meta` | Search. `page` counts from 1; `state` may be a comma-separated list |
-| `POST /items` | `AddRequest` → `Item` | One that waits with a show moves to the front and stays in its library. `CONFLICT` if it is among the pasted ones already, if dlish still has the file, or if it was removed and `again` is false |
+| `POST /items` | `AddRequest` → `Item` | Set `record: true` for a live or scheduled recording. One that waits with a show moves to the front and stays in its library. `CONFLICT` if it is among the pasted ones already, if dlish still has the file, or if it was removed and `again` is false |
 | `GET /items/{id}` | → `Item` | |
 | `GET /items/{id}/delete-preview` | → `DeletePreview` | Which files would go, which would stay, and which are not there. Changes nothing |
 | `POST /items/{id}/missing` | → `Item` | Takes a video whose files are all gone off the list of what is on disk. `CONFLICT` if one of them is there |
 | `POST /items/{id}/subtitles` | `SubtitlesRequest` → `Item` | Queues a search for the subtitles of a video on disk, also if an earlier one found none. The item stays `have`, and its `job` has the `kind` `subtitles`. `CONFLICT` if it is not on disk |
 | `POST /subscriptions/{id}/subtitles`, `POST /libraries/{id}/subtitles` | `SubtitlesRequest` → `AskedSubtitles` | The same for every video there that has no subtitles and no unfinished job, and for languages that did not come before (`Item.lost_subtitles`). `known_count` were passed over, as their site had none in these languages before |
 | `DELETE /items/{id}` | → `DeletedItem` | Deletes the files that dlish wrote and leaves a tombstone. `CONFLICT`, with nothing deleted, if none of its files would go, it is being downloaded again, or its library is away. A deleted item that still has `files` waits for them to be deleted |
+| `POST /jobs/{id}/stop` | → `Item` | Stop and keep a running recording. Its job has `kind=recording` and reports bytes, estimated playable `elapsed_seconds` when known and stream age in `live_seconds`. A gap sets `media.partial` |
 | `POST /jobs/{id}/retry`, `POST /jobs/{id}/cancel` | → `Item` | |
 | `POST /sites/{site}/retry` | | Tries again what stopped because the site wants someone signed in, and lets the shows go on that wait for it |
 | `POST /queue/pause`, `POST /queue/resume` | → `Status` | Running downloads stop and resume |

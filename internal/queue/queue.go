@@ -113,7 +113,9 @@ type Queue struct {
 	health      health
 	sameFile    filing.SameFile
 	crashAt     func(stage string) // replaced in tests, to die at a chosen moment
+	space       func(string) (int64, int64, error)
 	schedule    schedule
+	started     time.Time
 }
 
 // New prepares a queue and reads whether it is paused. Call Run to start it.
@@ -125,7 +127,7 @@ func New(ctx context.Context, cfg Config) (*Queue, error) {
 		Config: cfg, Changes: newChanges(), wake: make(chan struct{}, 1), wakeChecks: make(chan struct{}, 1), wakeTidy: make(chan struct{}, 1),
 		wakeDelete: make(chan struct{}, 1),
 		refusals:   map[refuser]int{}, runs: map[int64]*run{}, siteFree: map[string]time.Time{}, searchFree: map[string]time.Time{},
-		sameFile: os.SameFile, crashAt: func(string) {}, schedule: defaultSchedule,
+		space: filing.DiskSpace, sameFile: os.SameFile, crashAt: func(string) {}, schedule: defaultSchedule, started: time.Now(),
 	}
 	feeds, err := feed.New(cfg.Runner.ProxyURL)
 	if err != nil {
@@ -215,11 +217,13 @@ func (q *Queue) fill(ctx context.Context) time.Duration {
 		}
 		limit := q.maxDownloads(ctx)
 		busy, searched, next, running := q.busySites()
-		if running >= limit {
-			return next
+		skip := store.Skip{Sites: busy, Searches: searched, Libraries: q.troubledLibraries(), RecordingsOnly: true}
+		version := q.Versions.Status().Current
+		job, err := q.Store.ClaimJob(ctx, lease, version, skip)
+		if errors.Is(err, store.ErrNoJob) && running < limit {
+			skip.RecordingsOnly = false
+			job, err = q.Store.ClaimJob(ctx, lease, version, skip)
 		}
-		job, err := q.Store.ClaimJob(ctx, lease, q.Versions.Status().Current,
-			store.Skip{Sites: busy, Searches: searched, Libraries: q.troubledLibraries()})
 		if errors.Is(err, store.ErrNoJob) {
 			return next
 		}
@@ -239,6 +243,10 @@ func (q *Queue) begin(job store.Job) {
 	// Not a child of Run's context: stopping goes through interrupt, which says why.
 	ctx, cancel := context.WithCancelCause(context.Background())
 	r := &run{job: job, ctx: ctx, cancel: cancel}
+	if job.Site == store.RecordingSite {
+		r.capture, r.stopCapture = context.WithCancel(ctx)
+		r.stopped = make(chan struct{})
+	}
 	q.mu.Lock()
 	q.runs[job.ID] = r
 	q.mu.Unlock()
@@ -268,6 +276,9 @@ func (q *Queue) busySites() (sites, searched []string, next time.Duration, runni
 	next = q.schedule.poll
 	for _, r := range q.runs {
 		sites = append(sites, r.job.Site)
+		if r.job.Site != store.RecordingSite {
+			running++
+		}
 	}
 	resting := func(gaps map[string]time.Time) (sites []string) {
 		for site, free := range gaps {
@@ -280,7 +291,7 @@ func (q *Queue) busySites() (sites, searched []string, next time.Duration, runni
 		}
 		return sites
 	}
-	return append(sites, resting(q.siteFree)...), resting(q.searchFree), next, len(q.runs)
+	return append(sites, resting(q.siteFree)...), resting(q.searchFree), next, running
 }
 
 func (q *Queue) isHeld(ctx context.Context) bool {
@@ -376,6 +387,13 @@ func (q *Queue) RetrySignIn(ctx context.Context, site string, hasCookies bool) e
 	}
 	for _, job := range stuck {
 		signIn := job.ErrorClass == model.ErrNeedsLogin || hasCookies && job.ErrorClass == model.ErrMembersOnly
+		if signIn && job.Site == store.RecordingSite {
+			item, err := q.Store.GetItem(ctx, job.ItemID)
+			if err != nil {
+				return err
+			}
+			job.Site = siteKey(item.Media.Site)
+		}
 		if signIn && job.Site == site {
 			if err := q.Retry(ctx, job.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
 				return err
@@ -397,11 +415,81 @@ func (q *Queue) RetrySignIn(ctx context.Context, site string, hasCookies bool) e
 // takes back what this job placed in the library, and nothing else. Once the video itself is in
 // the library it returns filing.ErrFiled, and while filing runs store.ErrFiling.
 func (q *Queue) Cancel(ctx context.Context, jobID int64) error {
+	return q.Discard(ctx, jobID, 0)
+}
+
+// Discard requires confirmation of the current amount before losing parts.
+func (q *Queue) Discard(ctx context.Context, jobID, confirmed int64) error {
 	q.control.Lock()
 	defer q.control.Unlock()
 	job, err := q.Store.GetJob(ctx, jobID)
 	if err != nil {
 		return err
+	}
+	if job.Site == store.RecordingSite {
+		item, err := q.Store.GetItem(ctx, job.ItemID)
+		if err != nil {
+			return err
+		}
+		lib, err := q.library(ctx, item)
+		if err != nil {
+			return err
+		}
+		// A blocked filesystem call cannot be interrupted. Only inspect in
+		// the background, never authorize a discard after the caller timed out.
+		bounded, cancel := context.WithTimeout(ctx, q.schedule.discard)
+		defer cancel()
+		timeout := &Refusal{Text: "The recording did not stop in time. Try again."}
+		check := func() error {
+			type snapshot struct {
+				size int64
+				err  error
+			}
+			done := make(chan snapshot, 1)
+			go func() {
+				if e := filing.CheckLibrary(lib.Path); e != nil {
+					done <- snapshot{err: e}
+					return
+				}
+				n, e := RecordedBytes(lib, jobID, item.Media)
+				done <- snapshot{n, e}
+			}()
+			var got snapshot
+			select {
+			case got = <-done:
+			case <-bounded.Done():
+				return timeout
+			}
+			n, err := got.size, got.err
+			if err != nil {
+				return err
+			}
+			if n != confirmed || n > 0 && job.State == model.JobRunning {
+				return &Refusal{Text: "The recording has changed. Check how much is recorded before discarding it."}
+			}
+			return nil
+		}
+		if err = check(); err != nil {
+			return err
+		}
+		if job.State == model.JobRunning {
+			q.mu.Lock()
+			active := q.runs[jobID]
+			q.mu.Unlock()
+			if active == nil {
+				return store.ErrFiling
+			}
+			active.cancel(errPaused)
+			// Check again after the last write, while fill and record are excluded.
+			select {
+			case <-active.stopped:
+			case <-bounded.Done():
+				return timeout
+			}
+			if err = check(); err != nil {
+				return err
+			}
+		}
 	}
 	if job.State == model.JobNeedsUser || job.Kind == store.JobSubtitles && job.State != model.JobRunning {
 		if err := q.undoFiling(ctx, job); err != nil {
@@ -417,7 +505,7 @@ func (q *Queue) Cancel(ctx context.Context, jobID int64) error {
 		r.cancel(errCancelled) // the run discards its staging folder once yt-dlp has stopped
 	}
 	q.mu.Unlock()
-	if r == nil {
+	if r == nil || job.Site == store.RecordingSite {
 		q.discard(ctx, job)
 	}
 	q.changed(ctx, jobID)

@@ -2,7 +2,7 @@
 import { Link } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import type { Item } from "../api/gen/api";
-import { bytes, timeLeft } from "../lib/format";
+import { bytes, recordingProgress, timeLeft } from "../lib/format";
 import { Tape, Thumb } from "./parts";
 
 /** Opens a video's sheet over whatever page this is on. */
@@ -115,9 +115,8 @@ export const isGettingSubtitles = ({ job }: Item) => job?.kind === "subtitles";
 
 /** How far a download is, in whole percent, or undefined for a live recording and a job not begun. */
 export function percentOf(item: Item): number | undefined {
-  const { job, media } = item;
-  if (!job?.progress || isGettingSubtitles(item) || (media.kind === "live" && !job.progress.total_bytes))
-    return undefined;
+  const { job } = item;
+  if (!job?.progress || isGettingSubtitles(item) || job.kind === "recording") return undefined;
   return Math.floor(job.progress.percent);
 }
 
@@ -137,11 +136,15 @@ export function ProgressLine({ item, isPaused }: { item: Item; isPaused: boolean
     );
   } else if (isGettingSubtitles(item)) {
     parts = <b>Getting subtitles</b>;
-  } else if (percent === undefined && item.media.kind === "live") {
+  } else if (item.job?.kind === "recording") {
     parts = (
       <>
-        <b className="rec">Recording live</b>
-        {progress && <span>{bytes(progress.downloaded_bytes)} so far</span>}
+        <b className="rec">{(progress && STAGES[progress.stage]) || "Recording"}</b>
+        {progress?.stage === "recording" && (
+          <span>
+            {recordingProgress(progress.downloaded_bytes, progress.elapsed_seconds, progress.live_seconds)}
+          </span>
+        )}
       </>
     );
   } else if (!progress || percent === undefined) {

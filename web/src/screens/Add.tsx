@@ -6,7 +6,7 @@ import { ApiError, request } from "../api/client";
 import type { AddRequest, Item, Lookup, Media, Rule } from "../api/gen/api";
 import { keys, lookupOptions, useLibraries, useStatus } from "../api/queries";
 import { ACTION_TEXT, type Action, explainLookup } from "../lib/failures";
-import { bytes, published } from "../lib/format";
+import { bytes, published, timeOfDay } from "../lib/format";
 import { siteOf } from "../lib/link";
 import { placedBefore } from "../lib/rules";
 import { FolderTree } from "../ui/FolderTree";
@@ -72,6 +72,8 @@ interface Choice {
   always: boolean;
 }
 
+const canRecord = (media: Media) => media.live_status === "is_live" || media.live_status === "is_upcoming";
+
 function MediaPreview({ lookup, media, url }: { lookup: Lookup; media: Media; url: string }) {
   const [choice, setChoice] = useState<Choice>({
     libraryID: lookup.decision.library_id,
@@ -87,11 +89,19 @@ function MediaPreview({ lookup, media, url }: { lookup: Lookup; media: Media; ur
         <Thumb src={media.thumbnail} seconds={media.duration_seconds} className="-mx-4 md:mx-0" />
         <h1 className="mt-4">{media.title}</h1>
         <p className="mt-2.5 flex flex-wrap items-center gap-x-3.5 gap-y-1">
-          {media.kind === "live" && <b className="rec">Live now</b>}
+          {media.live_status === "is_live" && <b className="rec">Live now</b>}
+          {media.live_status === "is_upcoming" && (
+            <b>{media.starts_at ? `Starts ${timeOfDay(media.starts_at)}` : "Starts later"}</b>
+          )}
           {media.channel && <b>{media.channel}</b>}
-          {media.published_at && <span className="text-mute">{published(media.published_at)}</span>}
+          {!canRecord(media) && media.published_at && (
+            <span className="text-mute">{published(media.published_at)}</span>
+          )}
           <span className="text-mute">{media.site}</span>
         </p>
+        {canRecord(media) && lookup.recording && !isHere && (
+          <p>Another recording is in progress. This one starts after it. The beginning may be missing.</p>
+        )}
         {media.description && (
           <p className="mt-3 line-clamp-4 max-w-[60ch] whitespace-pre-line text-mute">{media.description}</p>
         )}
@@ -173,6 +183,7 @@ function useDownload({ lookup, media, choice }: ChoiceProps, url: string) {
     const isOwnChoice = choice.libraryID !== lookup.decision.library_id;
     const wanted: AddRequest = {
       lookup_id: lookup.id,
+      ...(canRecord(media) && { record: true }),
       ...(isOwnChoice && { library_id: choice.libraryID }),
       ...(choice.profileID && { profile_id: choice.profileID }),
       ...(lookup.existing && { again: true }),
@@ -183,6 +194,12 @@ function useDownload({ lookup, media, choice }: ChoiceProps, url: string) {
       if (!(error instanceof ApiError && error.code === "NOT_FOUND")) throw error;
     }
     const fresh = await client.fetchQuery({ ...lookupOptions(url), staleTime: 0 });
+    if (
+      fresh.media?.video_id !== media.video_id ||
+      fresh.media.extractor !== media.extractor ||
+      canRecord(fresh.media) !== canRecord(media)
+    )
+      throw new Error("The stream has changed. Look up the link again.");
     if (fresh.decision.library_id !== lookup.decision.library_id) {
       throw new Error("The rules have changed since you looked. Check where it goes, then download.");
     }
@@ -200,7 +217,11 @@ function useDownload({ lookup, media, choice }: ChoiceProps, url: string) {
     },
     onSuccess: () => {
       toast(
-        choice.always ? "Added, and the new rule is saved." : "Added. It starts as soon as there is room.",
+        media.live_status === "is_upcoming"
+          ? "Recording scheduled."
+          : choice.always
+            ? "Added, and the new rule is saved."
+            : "Added. It starts as soon as there is room.",
       );
       navigate({ to: "/" });
     },
@@ -227,15 +248,21 @@ function DownloadBar(props: ChoiceProps & { url: string }) {
   const { existing } = lookup;
 
   const size =
-    choice.profileID || !media.size_bytes ? "Size not known yet" : `About ${bytes(media.size_bytes)}`;
+    canRecord(media) || choice.profileID || !media.size_bytes
+      ? "Size not known yet"
+      : `About ${bytes(media.size_bytes)}`;
   return (
     <>
       <div className="grid grid-cols-2 gap-4 border-b border-line py-4.5">
-        <QualityChoice
-          libraryID={choice.libraryID}
-          value={choice.profileID}
-          onChange={(profileID) => change({ profileID })}
-        />
+        {canRecord(media) ? (
+          <p>From the beginning, up to 12 hours. You can stop and keep it sooner.</p>
+        ) : (
+          <QualityChoice
+            libraryID={choice.libraryID}
+            value={choice.profileID}
+            onChange={(profileID) => change({ profileID })}
+          />
+        )}
         <div>
           <span className="mb-1.5 block font-[650]">Size</span>
           <p className="flex min-h-11 items-center">
@@ -252,7 +279,17 @@ function DownloadBar(props: ChoiceProps & { url: string }) {
         </p>
       )}
       <ActionBar
-        label={download.isPending ? "Adding" : existing ? "Download again" : "Download"}
+        label={
+          download.isPending
+            ? "Adding"
+            : canRecord(media)
+              ? media.live_status === "is_live"
+                ? "Record it"
+                : "Schedule recording"
+              : existing
+                ? "Download again"
+                : "Download"
+        }
         isDisabled={download.isPending}
         onPress={() => download.mutate()}
       />

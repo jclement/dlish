@@ -238,7 +238,15 @@ export class World {
     const active = this.scenario === "paused" ? "queued" : "running";
     this.start("dovetail", active, 62);
     this.start("float", active, 18);
-    if (this.scenario !== "paused") this.start("harbour", "running", 0);
+    if (this.scenario !== "paused") this.start("harbour", "running", 1);
+    else
+      this.put(this.videoNamed("harbour"), "wanted", 5, {
+        state: "waiting",
+        kind: "recording",
+        recorded_bytes: 123000000,
+        error_class: "network",
+        error: "The connection stopped.",
+      });
     for (const key of ["steam", "sneeze", "shoe", "box"]) this.start(key, "queued");
     const isAway = this.scenario === "unmounted";
     if (isAway) this.start("tram", "queued"); // for the library that is away
@@ -291,6 +299,12 @@ export class World {
           }
         : {}),
     };
+    if (media.live_status === "is_live" && item.job?.progress) {
+      item.job.kind = "recording";
+      item.job.progress.stage = "recording";
+      item.job.progress.elapsed_seconds = 300;
+      item.job.progress.live_seconds = 900;
+    }
     this.items.set(id, item);
     return item;
   }
@@ -381,8 +395,10 @@ export class World {
         this.finishSubtitles(item);
         continue;
       }
-      if (item.media.kind === "live") progress.downloaded_bytes += 3e6;
-      else if (progress.percent >= 100) this.finish(item);
+      if (item.job.kind === "recording") {
+        progress.downloaded_bytes += 3e6;
+        progress.elapsed_seconds = (progress.elapsed_seconds ?? 0) + 1;
+      } else if (progress.percent >= 100) this.finish(item);
       else item.job.progress = progressAt(item.media.size_bytes, Math.min(100, progress.percent + 1.5));
       this.send({ type: "item", item });
     }
@@ -500,6 +516,13 @@ export class World {
       site,
     };
     const media = mediaOf(video, this.now());
+    if (key === "broadcast") Object.assign(media, { kind: "live", live_status: "is_live" });
+    if (key === "scheduled")
+      Object.assign(media, {
+        kind: "live",
+        live_status: "is_upcoming",
+        starts_at: new Date(this.now() + 60 * MINUTE).toISOString(),
+      });
     return { video, subject: { media, channelID: media.channel_id } };
   }
 
@@ -516,6 +539,7 @@ export class World {
     const existing = media && [...this.items.values()].find((item) => item.media.video_id === media.video_id);
     return {
       id,
+      recording: this.unfinished("running").some((item) => item.job?.kind === "recording"),
       decision,
       ...(media ? { media, destination: destinationOf(this.library(decision.library_id), media) } : {}),
       ...(listing
@@ -565,6 +589,10 @@ export class World {
       progress: progressAt(media.size_bytes, 0),
     });
     item.media = media;
+    if (request.record && item.job?.progress) {
+      item.job.kind = "recording";
+      item.job.progress = { ...progressAt(0, 0), stage: "recording", elapsed_seconds: 30 };
+    }
     item.library_id = decision.library_id;
     item.route_reason = decision.text;
     if (existing) this.items.delete(existing.id);
@@ -1087,6 +1115,16 @@ export class World {
         };
       case "DELETE /items/#":
         return { data: this.remove(id) };
+      case "POST /jobs/#/stop": {
+        const item =
+          this.unfinished("running", "waiting", "queued", "needs_user").find(
+            (it) => it.job?.id === id && it.job.kind === "recording",
+          ) ?? fail(notFound("recording"));
+        this.finish(item);
+        item.media.live_status = "was_live";
+        this.send({ type: "item", item });
+        return { data: item };
+      }
       case "POST /jobs/#/retry":
       case "POST /jobs/#/cancel":
         return { data: this.changeJob(id, path.endsWith("retry")) };

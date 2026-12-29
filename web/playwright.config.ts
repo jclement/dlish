@@ -17,7 +17,7 @@ export default defineConfig({
     command: "bun run --bun preview",
     env: { DLISH_MOCK: "1" },
     url: baseURL,
-    reuseExistingServer: !process.env.CI,
+    reuseExistingServer: false,
   },
   projects: [
     { name: "desk", use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 900 } } },

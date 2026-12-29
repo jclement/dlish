@@ -25,10 +25,14 @@ const progressEvery = time.Second
 
 // run is one job at work.
 type run struct {
-	job    store.Job
-	ctx    context.Context // ends early on pause, shutdown, cancel or a lost lease; the cause says which
-	cancel context.CancelCauseFunc
-	meter  meter
+	live        *verdict
+	stopped     chan struct{}
+	capture     context.Context
+	stopCapture context.CancelFunc
+	job         store.Job
+	ctx         context.Context // ends early on pause, shutdown, cancel or a lost lease; the cause says which
+	cancel      context.CancelCauseFunc
+	meter       meter
 
 	item    store.Item
 	version string // yt-dlp used; empty if none ran
@@ -47,6 +51,9 @@ func (q *Queue) work(r *run) {
 	q.Changes.Item(r.job.ItemID)
 
 	err := q.process(r)
+	if r.stopped != nil {
+		close(r.stopped)
+	}
 	stopRenewing()
 	<-renewed
 	// Someone who cancels meanwhile finds the job either running or settled, never between the two.
@@ -86,7 +93,7 @@ func (q *Queue) process(r *run) (err error) {
 	if r.item, err = q.Store.GetItem(r.ctx, r.job.ItemID); err != nil {
 		return err
 	}
-	if r.job.Attempt >= maxAttempts {
+	if r.capture == nil && r.job.Attempt >= maxAttempts {
 		return errGaveUp
 	}
 	library, err := q.library(r.ctx, r.item)
@@ -101,7 +108,11 @@ func (q *Queue) process(r *run) (err error) {
 		return q.subtitles(r, library, begun != nil)
 	}
 	if begun == nil {
-		if err := q.download(r, library); err != nil {
+		download := q.download
+		if r.capture != nil {
+			download = q.recordStream
+		}
+		if err := download(r, library); err != nil {
 			return err
 		}
 		q.crashAt("downloaded")
@@ -158,7 +169,7 @@ func (q *Queue) download(r *run, library model.Library) error {
 // already failed on this video. See trial, which is about downloads only.
 func (q *Queue) runnerFor(r *run) (ytdlp.Runner, func()) {
 	bin, release := q.Versions.Use()
-	if r.job.Kind == store.JobDownload && q.trial.wantsSecondOpinion(bin.Version, r.item.ID) {
+	if r.capture == nil && r.job.Kind == store.JobDownload && q.trial.wantsSecondOpinion(bin.Version, r.item.ID) {
 		if previous, releasePrevious, ok := q.Versions.UsePrevious(); ok {
 			release()
 			bin, release, r.secondOpinion = previous, releasePrevious, true
@@ -215,6 +226,9 @@ func (q *Queue) file(r *run, library model.Library) error {
 	result, err := filing.Apply(ctx, r.job.ID, request, journal)
 	var already *filing.AlreadyFiledError
 	if errors.As(err, &already) {
+		if r.capture != nil {
+			return filing.ErrCollision
+		}
 		// The library has this very video, perhaps from before the database was lost. Keep that one.
 		if err := q.complete(ctx, r, library, already.Files); err != nil {
 			return err
@@ -366,6 +380,11 @@ func (q *Queue) record(ctx context.Context, r *run, err error) {
 		slog.Warn("a download was taken over by another worker", "job", r.job.ID)
 		return
 	case errors.Is(cause, errPaused), errors.Is(cause, errStopping):
+		if r.capture != nil {
+			if job, e := q.Store.GetJob(ctx, r.job.ID); e == nil && job.State == model.JobCancelled {
+				return
+			}
+		}
 		// A refusal that came before the stop still sets the next turn, even after a restart.
 		if failure := explain(err); failure.class == model.ErrRateLimited {
 			q.fail(ctx, r, failure)
@@ -391,7 +410,7 @@ func (q *Queue) succeeded(ctx context.Context, r *run) {
 	if r.item.ShowID != 0 || q.hasOld(ctx, r.item.ID) {
 		q.Tidy() // it may have taken the place of an older one, or of a deleted copy of itself
 	}
-	if r.version == "" {
+	if r.version == "" || r.capture != nil {
 		return // filing only
 	}
 	if bad, reason := q.trial.succeeded(ctx, r.version, r.job.Site, r.item.ID, r.secondOpinion); bad != "" {
@@ -413,8 +432,13 @@ func (q *Queue) fail(ctx context.Context, r *run, failure failed) {
 			slog.Error("judging a refusal", "error", err)
 		}
 	}
-	verdict := q.schedule.decide(failure, r.job, r.item, time.Now())
-	if failure.class == model.ErrExtractor && r.job.Kind == store.JobDownload {
+	var verdict verdict
+	if r.live != nil {
+		verdict = *r.live
+	} else {
+		verdict = q.schedule.decide(failure, r.job, r.item, time.Now())
+	}
+	if failure.class == model.ErrExtractor && r.capture == nil && r.job.Kind == store.JobDownload {
 		_, release, hasPrevious := q.Versions.UsePrevious()
 		if hasPrevious {
 			release()
@@ -423,7 +447,9 @@ func (q *Queue) fail(ctx context.Context, r *run, failure failed) {
 	}
 	if verdict.freshen && !q.updateIsDue(ctx) {
 		verdict.freshen = false
-		verdict.RunAfter = time.Now().Add(q.schedule.soon)
+		if r.live == nil {
+			verdict.RunAfter = time.Now().Add(q.schedule.soon)
+		}
 	}
 	if verdict.holdForDisk && !q.holdFor(ctx, r.item) {
 		// The library has room, so another disk is full. Nothing here can tell when that ends.
@@ -433,7 +459,11 @@ func (q *Queue) fail(ctx context.Context, r *run, failure failed) {
 		}
 	}
 	if !verdict.pauseSite.IsZero() {
-		if err := q.Store.PauseSite(ctx, r.job.Site, verdict.pauseSite); err != nil {
+		site := r.job.Site
+		if r.capture != nil {
+			site = siteKey(r.item.Media.Site)
+		}
+		if err := q.Store.PauseSite(ctx, site, verdict.pauseSite); err != nil {
 			slog.Error("pausing a site", "error", err)
 		}
 	}

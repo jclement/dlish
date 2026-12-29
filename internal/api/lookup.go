@@ -233,6 +233,13 @@ func (s *Server) describe(ctx context.Context, found *lookup, libraryID int64) (
 		return s.describeListing(ctx, answer, *found.probe.Listing, thumbnail, library)
 	}
 	media := *found.probe.Media
+	if media.LiveStatus == model.LiveNow || media.LiveStatus == model.LiveUpcoming {
+		owner, err := s.Store.RecordingSlot(ctx)
+		if err != nil {
+			return answer, err
+		}
+		answer.Recording = owner != 0
+	}
 	shown := showMedia(media, thumbnail)
 	answer.Media = &shown
 
@@ -280,6 +287,10 @@ func (s *Server) decide(ctx context.Context, probe model.Probe, libraryID int64)
 		source = probe.Listing.Source
 	}
 	routed := routing.Evaluate(probe.Media, source, probe.Listing, rules, fallback)
+	// A specific rule for the pasted video wins. Otherwise use its channel’s library.
+	if m := probe.Media; routed.RuleID == 0 && m != nil && (m.LiveStatus == model.LiveNow || m.LiveStatus == model.LiveUpcoming) {
+		routed = routing.Evaluate(m, model.SourceChannel, nil, rules, fallback)
+	}
 	decision := Decision{LibraryID: routed.LibraryID, RuleID: routed.RuleID, Text: routed.Text, Verdicts: []Verdict{}}
 	for _, verdict := range routed.Verdicts {
 		decision.Verdicts = append(decision.Verdicts, Verdict{

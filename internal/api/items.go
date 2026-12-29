@@ -27,6 +27,7 @@ const (
 
 // view turns stored items into what the interface shows, with the facts they share read once.
 type view struct {
+	recording int64
 	server    *Server
 	libraries map[int64]model.Library
 	pauses    map[string]time.Time
@@ -52,7 +53,11 @@ func (s *Server) newView(ctx context.Context) (*view, error) {
 	if err != nil {
 		return nil, err
 	}
-	v := &view{server: s, libraries: map[int64]model.Library{}, pauses: pauses, subPauses: subPauses, health: s.Queue.Health(), held: held}
+	owner, err := s.Store.RecordingSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	v := &view{server: s, recording: owner, libraries: map[int64]model.Library{}, pauses: pauses, subPauses: subPauses, health: s.Queue.Health(), held: held}
 	for _, library := range libraries {
 		v.libraries[library.ID] = library
 	}
@@ -95,12 +100,25 @@ func (v *view) job(job store.Job, item store.Item) *Job {
 	shown := &Job{ID: job.ID, ItemID: job.ItemID, Kind: job.Kind, State: job.State, Attempt: job.Attempt,
 		Class: job.ErrorClass, Error: job.ErrorText, Detail: job.ErrorDetail,
 		Site: job.Site, Behind: job.Priority < store.PriorityPasted, Noted: job.IsNoted}
+	if job.Site == store.RecordingSite {
+		shown.Kind = "recording"
+		shown.Site = item.Media.Site
+		if rec := item.Media.Recording; rec != nil {
+			shown.Site = rec.Site
+		}
+		if job.State != model.JobRunning && v.health[item.Route.LibraryID].Problem == "" {
+			shown.RecordedBytes, _ = queue.RecordedBytes(v.libraries[item.Route.LibraryID], job.ID, item.Media)
+		}
+	}
 	if job.State == model.JobQueued || job.State == model.JobWaiting {
 		if shown.Held = v.health[item.Route.LibraryID].Problem; shown.Held == "" && shown.Behind && v.held[item.ShowID] == job.Site {
 			shown.Held = job.Site + " shows the videos of this list only to people who are signed in."
 		}
+		if job.Site == store.RecordingSite && shown.Held == "" && v.recording != 0 && v.recording != job.ID {
+			shown.Held = "Another recording is in progress. This one starts after it."
+		}
 		next := job.RunAfter
-		if pause := v.pauses[job.Site]; pause.After(next) {
+		if pause := v.pauses[shown.Site]; pause.After(next) && (item.Media.Recording == nil || !item.Media.Recording.Finish) {
 			next = pause
 		}
 		if pause := v.subPauses[job.Site]; job.Kind == store.JobSubtitles && pause.After(next) {
@@ -112,7 +130,7 @@ func (v *view) job(job store.Job, item store.Item) *Job {
 	}
 	if progress, running := v.server.Queue.Progress(job.ID); running && job.State == model.JobRunning {
 		shown.Progress = &Progress{
-			Stage: progress.Stage, DownloadedBytes: progress.Downloaded, TotalBytes: progress.Total, Percent: progress.Percent,
+			LiveSeconds: int64(progress.LiveAge.Seconds()), ElapsedSeconds: int64(progress.Elapsed.Seconds()), Stage: progress.Stage, DownloadedBytes: progress.Downloaded, TotalBytes: progress.Total, Percent: progress.Percent,
 			BytesPerSecond: progress.BytesPerSecond, ETASeconds: int64(progress.ETA.Seconds()),
 		}
 	}
@@ -140,6 +158,11 @@ func showMedia(media model.Media, thumbnail string) Media {
 		Extractor: media.Extractor, VideoID: media.ID, URL: media.URL, Site: media.Site, Title: media.Title,
 		Description: media.Description, Channel: media.Channel, ChannelID: media.ChannelID,
 		DurationSeconds: int64(media.Duration.Seconds()), Kind: media.Kind, LiveStatus: media.LiveStatus, SizeBytes: media.SizeBytes,
+	}
+	shown.Partial = media.Partial
+	shown.Late = media.Recording != nil && media.Recording.Late
+	if !media.StartsAt.IsZero() {
+		shown.StartsAt = &media.StartsAt
 	}
 	if !media.PublishedAt.IsZero() {
 		shown.PublishedAt = &media.PublishedAt
@@ -372,7 +395,11 @@ func (s *Server) postItem(_ http.ResponseWriter, r *http.Request) (any, error) {
 		return nil, err
 	}
 	route := store.Route{LibraryID: decision.LibraryID, RuleID: decision.RuleID, Reason: decision.Text}
-	item, err := s.Queue.Add(r.Context(), *found.probe.Media, route, wanted.ProfileID, wanted.Again)
+	add := s.Queue.Add
+	if wanted.Record {
+		add = s.Queue.Record
+	}
+	item, err := add(r.Context(), *found.probe.Media, route, wanted.ProfileID, wanted.Again)
 	if err != nil {
 		return nil, err
 	}
@@ -402,7 +429,14 @@ func (s *Server) postSignInRetry(_ http.ResponseWriter, r *http.Request) (any, e
 	return nil, s.Queue.RetrySignIn(context.WithoutCancel(r.Context()), site, false)
 }
 
+func (s *Server) postStop(_ http.ResponseWriter, r *http.Request) (any, error) {
+	return s.changeJob(r, s.Queue.StopAndKeep)
+}
+
 func (s *Server) postCancel(_ http.ResponseWriter, r *http.Request) (any, error) {
+	if n, err := strconv.ParseInt(r.URL.Query().Get("discard_bytes"), 10, 64); err == nil && n > 0 {
+		return s.changeJob(r, func(ctx context.Context, id int64) error { return s.Queue.Discard(ctx, id, n) })
+	}
 	return s.changeJob(r, s.Queue.Cancel)
 }
 

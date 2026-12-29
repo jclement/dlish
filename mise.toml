@@ -68,9 +68,18 @@ depends = ["test:go", "test:web"]
 
 [tasks."test:go"]
 description = "Go tests, with the race detector"
+depends = ["test:go:most", "test:go:queue"]
+
+[tasks."test:go:queue"]
+description = "Go tests of the queue, the slowest. DLISH_PART=2/3 runs the second third"
+env = { CGO_ENABLED = "1" }
+run = "scripts/test-queue.sh"
+
+[tasks."test:go:most"]
+description = "Go tests of everything but the queue"
 env = { CGO_ENABLED = "1" }
 run = [
-  "go test -race ./...",
+  "go test -race $(go list ./... | grep -v '/internal/queue$')",
   # Their speed says nothing under the race detector.
   "go test -run '^(TestSearchingManyVideos|TestLongListing|TestImportScale)$' ./internal/store ./internal/api",
 ]

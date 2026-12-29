@@ -5,9 +5,20 @@
 that Jellyfin reads without a plugin.
 
 > **Status: early development.** Videos, playlists and channels work from paste to filed, once or as a
-> subscription. Live recording comes later. Until version 0.1.0, an update may ask you to start with a fresh database.
+> subscription. Until version 0.1.0, an update may ask you to start with a fresh database.
 
 - **Paste and go.** See what a link is and exactly where it will be filed before it downloads.
+- **Record a live stream.** Paste its link and choose Record it or Schedule recording. dlish
+  records one stream alongside normal downloads, from the beginning where yt-dlp offers
+  native DASH picture and sound. A second stream waits its turn and may miss the beginning.
+  The usual limit is 12 hours from the stream’s start. If the slot only opens after that,
+  dlish tries for up to 12 hours from then. It stops sooner when free
+  space falls below 5 GB or the space needed to join the tracks. Choose Stop and keep to
+  finish sooner. While catching up, the queue estimates how much has both picture and
+  sound. After an interruption dlish resumes automatically. You can keep a waiting or failed
+  recording, or confirm how much to discard. The saved video ends with the shorter track.
+  dlish warns if pieces are missing or a time or space limit cuts the recording short.
+  Subscriptions still wait for the replay.
 - **Whole shows.** Paste a channel or playlist and take all of it, the newest few, everything since a
   date, or the ones you tick. Subscribe, and dlish checks it for new videos. A subscription can skip
   Shorts, replays, members-only videos, words in the title or lengths, and keep only the newest.

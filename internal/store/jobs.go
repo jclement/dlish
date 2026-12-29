@@ -29,8 +29,11 @@ var (
 
 // Kinds of job.
 const (
-	JobDownload  = "download"
-	JobSubtitles = "subtitles" // for a video that is filed already: see AskSubtitles
+	// RecordingSite reserves the existing one-per-site slot across all streams.
+	// It cannot be a web host. The actual host stays on the item.
+	RecordingSite = ":recording"
+	JobDownload   = "download"
+	JobSubtitles  = "subtitles" // for a video that is filed already: see AskSubtitles
 )
 
 // Priorities. Whatever a person pasted goes first, and nothing waits for an old channel to be fetched.
@@ -141,6 +144,12 @@ func (s *Store) EnqueueJob(ctx context.Context, request NewJob) (job Job, create
 		id, err := insertJob(ctx, tx, request, runAfter.UnixMilli(), now.UnixMilli())
 		if err != nil {
 			return err
+		}
+		if request.Site == RecordingSite && item.Media.LiveStatus == model.LiveUpcoming && item.Media.StartsAt.After(now) {
+			if err := execOne(ctx, tx, `UPDATE job SET state='waiting',run_after=?,error_class=?,error_text=? WHERE id=?`,
+				item.Media.StartsAt.UnixMilli(), model.ErrNotLiveYet, "Waiting for the stream to start.", id); err != nil {
+				return err
+			}
 		}
 		created = true
 		job, err = getJob(ctx, tx, id)
@@ -260,8 +269,9 @@ func (s *Store) CountWaiting(ctx context.Context) ([]Queued, error) {
 
 // Skip names jobs that must not start now.
 type Skip struct {
-	Sites     []string
-	Libraries []int64 // such as those whose disk is not there
+	RecordingsOnly bool
+	Sites          []string
+	Libraries      []int64 // such as those whose disk is not there
 	// Searches are sites where no search for subtitles that is one of many may start.
 	Searches []string
 }
@@ -270,6 +280,27 @@ type Skip struct {
 // held.
 const isHeld = `(job.priority < 0 AND EXISTS (SELECT 1 FROM item JOIN show ON show.id = item.show_id
 	WHERE item.id = job.item_id AND show.login_site = job.site))`
+
+// RecordingSlot returns the job that is capturing or waiting to resume.
+// A site pause may outlast the recording, so test Until independently
+// of when the site may next be asked.
+func (s *Store) RecordingSlot(ctx context.Context) (int64, error) {
+	return recordingSlot(ctx, s.db, s.now())
+}
+
+func recordingSlot(ctx context.Context, q querier, now time.Time) (int64, error) {
+	var id int64
+	err := q.QueryRowContext(ctx, `SELECT job.id FROM job JOIN item ON item.id=job.item_id
+		WHERE job.site = ? AND job.state IN ('running', 'queued', 'waiting')
+			AND (job.state = 'running' OR (json_extract(media_json,'$.Recording.HasParts')
+				AND NOT json_extract(media_json,'$.Recording.Finish')
+				AND unixepoch(json_extract(media_json,'$.Recording.Until'),'subsec') * 1000 > ?))
+		ORDER BY job.state = 'running' DESC, job.id LIMIT 1`, RecordingSite, now.UnixMilli()).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return id, err
+}
 
 // ClaimJob takes the next job that may run: the first inTurn, whose time has come, whose
 // site has nothing running and is not paused, also not for its kind, and that is neither held nor in skip. It first returns
@@ -283,7 +314,7 @@ func (s *Store) ClaimJob(ctx context.Context, lease time.Duration, ytdlpVersion 
 			return err
 		}
 		var id int64
-		args := []any{now.UnixMilli(), now.UnixMilli(), now.UnixMilli()}
+		args := []any{now.UnixMilli(), RecordingSite, skip.RecordingsOnly, now.UnixMilli(), now.UnixMilli()}
 		for _, site := range skip.Sites {
 			args = append(args, site)
 		}
@@ -294,15 +325,26 @@ func (s *Store) ClaimJob(ctx context.Context, lease time.Duration, ytdlpVersion 
 		for _, library := range skip.Libraries {
 			args = append(args, library)
 		}
+		slot := ""
+		if skip.RecordingsOnly {
+			owner, err := recordingSlot(ctx, tx, now)
+			if err != nil {
+				return err
+			}
+			if owner != 0 {
+				slot = " AND id = ? "
+				args = append(args, owner)
+			}
+		}
 		err := tx.QueryRowContext(ctx, `SELECT id FROM job
-			WHERE state IN ('queued', 'waiting') AND run_after <= ?
+			WHERE state IN ('queued', 'waiting') AND run_after <= ? AND (site = ?) = ?
 				AND site NOT IN (SELECT site FROM job WHERE state = 'running')
-				AND site NOT IN (SELECT site FROM site_pause WHERE until > ?)
+				AND `+pauseKey+` NOT IN (SELECT site FROM site_pause WHERE until > ?)
 				AND NOT (kind = 'subtitles' AND site IN (SELECT site FROM subtitles_pause WHERE until > ?))
 				AND site NOT IN (`+placeholders(len(skip.Sites))+`)
 				AND NOT (kind = 'subtitles' AND priority <= ? AND site IN (`+placeholders(len(skip.Searches))+`))
 				AND NOT EXISTS (SELECT 1 FROM item WHERE item.id = job.item_id AND library_id IN (`+placeholders(len(skip.Libraries))+`))
-				AND NOT `+isHeld+`
+				AND NOT `+isHeld+slot+`
 			ORDER BY `+inTurn+` LIMIT 1`, args...).Scan(&id)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil // commit, to keep any recovery
@@ -370,8 +412,8 @@ func (s *Store) SetJobVersion(ctx context.Context, job Job, ytdlpVersion string)
 // recoverJobs counts the lost run as an attempt, so a download that crashes dlish every time
 // stops being retried by whoever reads Attempt.
 func recoverJobs(ctx context.Context, tx *sql.Tx, now time.Time) (int, error) {
-	result, err := tx.ExecContext(ctx, `UPDATE job SET state = 'queued', attempt = attempt + 1, lease_token = NULL, lease_until = NULL,
-		updated_at = ? WHERE state = 'running' AND lease_until <= ?`, now.UnixMilli(), now.UnixMilli())
+	result, err := tx.ExecContext(ctx, `UPDATE job SET state = 'queued', attempt = attempt + (site <> ?), lease_token = NULL, lease_until = NULL,
+		updated_at = ? WHERE state = 'running' AND lease_until <= ?`, RecordingSite, now.UnixMilli(), now.UnixMilli())
 	if err != nil {
 		return 0, err
 	}
@@ -398,7 +440,8 @@ type Failure struct {
 	RunAfter time.Time
 	// KeepAttempts leaves the attempt count alone, for waits that are nobody's failure: a disk that is
 	// away, or a stream that has not started.
-	KeepAttempts bool
+	KeepAttempts  bool
+	ResetAttempts bool
 	// IsRefusal counts it among Job.Refusals, and IsOwn among Job.OwnRefusals.
 	IsRefusal, IsOwn bool
 }
@@ -428,6 +471,9 @@ func (s *Store) FailJob(ctx context.Context, job Job, failure Failure) error {
 	counted := 1
 	if failure.KeepAttempts {
 		counted = 0
+	}
+	if failure.ResetAttempts {
+		counted = -job.Attempt
 	}
 	refusedAt := job.refusedAt
 	if failure.IsRefusal {
@@ -545,6 +591,13 @@ func (s *Store) MoveUp(ctx context.Context, itemID int64) error {
 	return nil
 }
 
+// The single recording slot is independent of a site's request limit.
+// Local joins need no access to the site.
+const pauseKey = `CASE WHEN job.site = '` + RecordingSite + `' THEN
+ (SELECT CASE WHEN json_extract(media_json,'$.Recording.Finish') THEN ''
+ ELSE coalesce(json_extract(media_json,'$.Recording.Site'),json_extract(media_json,'$.Site')) END
+ FROM item WHERE id = job.item_id) ELSE job.site END`
+
 // RetryJob runs a waiting or stopped job as soon as possible, with its attempts and last error
 // forgotten. Someone asked for it, so it also ends a pause of the job's site, and for a search for
 // subtitles what holds those back.
@@ -555,7 +608,7 @@ func (s *Store) RetryJob(ctx context.Context, id int64) error {
 			WHERE id = ? AND state IN ('queued', 'waiting', 'needs_user')`, now, now, id); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, "DELETE FROM site_pause WHERE site = (SELECT site FROM job WHERE id = ?)", id); err != nil {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM site_pause WHERE site = (SELECT "+pauseKey+" FROM job WHERE id = ?)", id); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `DELETE FROM subtitles_pause
