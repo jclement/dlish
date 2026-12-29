@@ -281,6 +281,27 @@ type Skip struct {
 const isHeld = `(job.priority < 0 AND EXISTS (SELECT 1 FROM item JOIN show ON show.id = item.show_id
 	WHERE item.id = job.item_id AND show.login_site = job.site))`
 
+// RecordingSlot returns the job that is capturing or waiting to resume.
+// A site pause may outlast the recording, so test Until independently
+// of when the site may next be asked.
+func (s *Store) RecordingSlot(ctx context.Context) (int64, error) {
+	return recordingSlot(ctx, s.db, s.now())
+}
+
+func recordingSlot(ctx context.Context, q querier, now time.Time) (int64, error) {
+	var id int64
+	err := q.QueryRowContext(ctx, `SELECT job.id FROM job JOIN item ON item.id=job.item_id
+		WHERE job.site = ? AND job.state IN ('running', 'queued', 'waiting')
+			AND (job.state = 'running' OR (json_extract(media_json,'$.Recording.HasParts')
+				AND NOT json_extract(media_json,'$.Recording.Finish')
+				AND unixepoch(json_extract(media_json,'$.Recording.Until'),'subsec') * 1000 > ?))
+		ORDER BY job.state = 'running' DESC, job.id LIMIT 1`, RecordingSite, now.UnixMilli()).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return id, err
+}
+
 // ClaimJob takes the next job that may run: the first inTurn, whose time has come, whose
 // site has nothing running and is not paused, also not for its kind, and that is neither held nor in skip. It first returns
 // expired leases to the queue. It returns ErrNoJob when there is nothing to do.
@@ -304,6 +325,17 @@ func (s *Store) ClaimJob(ctx context.Context, lease time.Duration, ytdlpVersion 
 		for _, library := range skip.Libraries {
 			args = append(args, library)
 		}
+		slot := ""
+		if skip.RecordingsOnly {
+			owner, err := recordingSlot(ctx, tx, now)
+			if err != nil {
+				return err
+			}
+			if owner != 0 {
+				slot = " AND id = ? "
+				args = append(args, owner)
+			}
+		}
 		err := tx.QueryRowContext(ctx, `SELECT id FROM job
 			WHERE state IN ('queued', 'waiting') AND run_after <= ? AND (site = ?) = ?
 				AND site NOT IN (SELECT site FROM job WHERE state = 'running')
@@ -312,7 +344,7 @@ func (s *Store) ClaimJob(ctx context.Context, lease time.Duration, ytdlpVersion 
 				AND site NOT IN (`+placeholders(len(skip.Sites))+`)
 				AND NOT (kind = 'subtitles' AND priority <= ? AND site IN (`+placeholders(len(skip.Searches))+`))
 				AND NOT EXISTS (SELECT 1 FROM item WHERE item.id = job.item_id AND library_id IN (`+placeholders(len(skip.Libraries))+`))
-				AND NOT `+isHeld+`
+				AND NOT `+isHeld+slot+`
 			ORDER BY `+inTurn+` LIMIT 1`, args...).Scan(&id)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil // commit, to keep any recovery

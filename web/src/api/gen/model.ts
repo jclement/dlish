@@ -266,6 +266,8 @@ export interface Recording {
   Site: string;
   Until: string;
   Scheduled: string;
+  LocalSince: string; // first consecutive failure on the library disk
+  HasParts: boolean; // holds the recording slot across retries
   LastOdd: string;
   GoneSince: string;
   OddFor: number;

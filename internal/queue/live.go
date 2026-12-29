@@ -162,17 +162,28 @@ func (q *Queue) recordStream(r *run, lib model.Library) (err error) {
 	}
 	if m.LiveStatus == model.LiveUpcoming && m.Recording.Scheduled.IsZero() {
 		m.Recording.Scheduled = m.StartsAt
-		if m.StartsAt.IsZero() {
-			m.Recording.Scheduled = r.job.CreatedAt
-		}
 	}
-	// Before the join starts, even a failure to read the
-	// staging directory must leave the recording eligible for another try.
+	// The finish marker outlives the run. A full disk after that point
+	// belongs to the ordinary join policy, never to capture retries.
 	joining := false
 	defer func() {
-		if err != nil && r.live == nil && r.ctx.Err() == nil && (!joining || errors.Is(err, syscall.EIO) || errors.Is(err, syscall.ESTALE)) {
-			p := q.schedule.decideLive(liveInput{event: noAnswer, now: time.Now(), failure: explain(err), attempt: r.job.Attempt})
-			r.live = &p.verdict
+		if err == nil || r.live != nil || r.ctx.Err() != nil {
+			return
+		}
+		failure := explain(err)
+		if m.Recording.Finish && failure.class == model.ErrDiskFull {
+			return
+		}
+		if joining && !errors.Is(err, syscall.EIO) && !errors.Is(err, syscall.ESTALE) {
+			return
+		}
+		p := q.schedule.decideLive(liveInput{event: localFailure, now: time.Now(), failure: failure, attempt: r.job.Attempt, recording: *m.Recording, recorded: m.Recording.HasParts})
+		r.live = &p.verdict
+		if *m.Recording != p.recording {
+			*m.Recording = p.recording
+			if e := q.Store.UpdateItemMedia(r.ctx, r.item.ID, *m); e != nil {
+				err = e
+			}
 		}
 	}()
 
@@ -216,6 +227,12 @@ func (q *Queue) recordStream(r *run, lib model.Library) (err error) {
 		}
 	} else if err != nil {
 		return err
+	}
+	if !m.Recording.Finish {
+		m.Recording.Finish = true
+		if err = q.Store.UpdateItemMedia(r.ctx, r.item.ID, *m); err != nil {
+			return err
+		}
 	}
 	// A failed reservation or a crash before the filing journal can leave
 	// the checked output in place. Do not require room for another copy.
@@ -301,6 +318,9 @@ func (q *Queue) collectLive(r *run, lib model.Library, runner ytdlp.Runner, dir 
 		if r.capture.Err() != nil {
 			in.event = stopLive
 		}
+		if size > 0 {
+			m.Recording.HasParts = true
+		}
 		in.recording = *m.Recording
 		in.now = time.Now()
 		in.recorded, in.grew = size > 0, size > initial
@@ -368,6 +388,10 @@ func (q *Queue) collectLive(r *run, lib model.Library, runner ytdlp.Runner, dir 
 			in.event, in.status, in.failure = captureEnded, fresh.LiveStatus, failed{}
 			if err != nil {
 				in.failure = explain(err)
+				var engine *ytdlp.Error
+				if !errors.As(err, &engine) && in.failure.class != model.ErrDiskFull {
+					in.event = localFailure
+				}
 				tracks.Interrupted(dir, m.Recording)
 			}
 			size, err = tracks.Size(dir)
@@ -482,6 +506,14 @@ func (q *Queue) captureTracks(r *run, runner ytdlp.Runner, req ytdlp.Request, fr
 }
 
 func (q *Queue) liveProgress(r *run, dir string, size int64, tracks ytdlp.Tracks) error {
+	// Persist the first pieces before a pause or restart can put this
+	// recording back among the queued jobs.
+	if size > 0 && !r.item.Media.Recording.HasParts {
+		r.item.Media.Recording.HasParts = true
+		if err := q.Store.UpdateItemMedia(r.ctx, r.item.ID, r.item.Media); err != nil {
+			return err
+		}
+	}
 	free, _, err := q.space(dir)
 	if err != nil {
 		return err

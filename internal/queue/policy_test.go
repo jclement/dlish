@@ -58,6 +58,8 @@ func TestDecide(t *testing.T) {
 		"unknown, again":           {failure: failed{class: model.ErrUnknown}, job: store.Job{Attempt: 1}},
 		"not mounted":              {failure: failed{class: model.ErrUnknown, waitOnly: true}, job: store.Job{Attempt: 5}, wait: 5 * time.Minute, keep: true},
 		"gave up":                  {failure: failed{class: model.ErrUnknown, final: true}},
+		"disk full, sealed": {failure: failed{class: model.ErrDiskFull}, job: store.Job{Site: store.RecordingSite},
+			media: model.Media{Recording: &model.Recording{Finish: true}}, wait: 5 * time.Minute, keep: true, hold: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			got := defaultSchedule.decide(test.failure, test.job, store.Item{Media: test.media, ShowID: test.show}, now)

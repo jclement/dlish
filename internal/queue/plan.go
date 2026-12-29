@@ -136,9 +136,6 @@ func (q *Queue) add(ctx context.Context, media model.Media, route store.Route, p
 		media.Recording = &model.Recording{Site: siteKey(media.Site)}
 		if media.LiveStatus == model.LiveUpcoming {
 			media.Recording.Scheduled = media.StartsAt
-			if media.Recording.Scheduled.IsZero() {
-				media.Recording.Scheduled = time.Now()
-			}
 		}
 	}
 	item, created, err := q.Store.AddItem(ctx, media, route)

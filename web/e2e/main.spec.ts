@@ -287,7 +287,7 @@ test("a live link offers recording, and a running recording can be kept", async 
   await page.getByRole("button", { name: "Look it up" }).click();
   await expect(page.getByText("Live now")).toBeVisible();
   await expect(page.getByRole("button", { name: "Record it" })).toBeVisible();
-  await expect(page.getByText(/Another recording is running/)).toBeVisible();
+  await expect(page.getByText(/Another recording is in progress/)).toBeVisible();
   await page.goto("/?mock=normal");
   await page.getByRole("link", { name: "Harbour, east wall, all day" }).first().click();
   const sheet = page.getByRole("dialog");

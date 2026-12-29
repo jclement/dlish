@@ -355,3 +355,27 @@ func TestCompletingOverAPathOfAnotherItem(t *testing.T) {
 		}
 	}
 }
+
+func TestRecordingSlotDuringSitePause(t *testing.T) {
+	s, clock := openTest(t)
+	ctx := t.Context()
+	a := addItem(t, s, "a", boxingDay)
+	a.Media.Recording = &model.Recording{Site: "a.test", HasParts: true, Until: boxingDay.Add(time.Minute)}
+	must(t, s.UpdateItemMedia(ctx, a.ID, a.Media))
+	enqueue(t, s, a.ID, RecordingSite)
+	next := func() (Job, error) { return s.ClaimJob(ctx, lease, "", Skip{RecordingsOnly: true}) }
+	first, err := next()
+	must(t, err)
+	must(t, s.FailJob(ctx, first, Failure{Class: model.ErrRateLimited, RunAfter: boxingDay.Add(5 * time.Second)}))
+	must(t, s.PauseSite(ctx, "a.test", boxingDay.Add(time.Hour)))
+	b := enqueue(t, s, addItem(t, s, "b", boxingDay).ID, RecordingSite)
+	clock.advance(30 * time.Second)
+	_, err = next()
+	wantErr(t, err, ErrNoJob)
+	clock.advance(30 * time.Second)
+	got, err := next()
+	must(t, err)
+	if got.ID != b.ID {
+		t.Fatal(got)
+	}
+}

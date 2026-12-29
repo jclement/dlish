@@ -267,6 +267,8 @@ func VideoID(extractor, id, page string) string {
 type Recording struct {
 	Site                string
 	Until, Scheduled    time.Time
+	LocalSince          time.Time // first consecutive failure on the library disk
+	HasParts            bool      // holds the recording slot across retries
 	LastOdd, GoneSince  time.Time
 	OddFor              time.Duration
 	OddCount, GoneCount int

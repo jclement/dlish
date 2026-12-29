@@ -100,7 +100,7 @@ function MediaPreview({ lookup, media, url }: { lookup: Lookup; media: Media; ur
           <span className="text-mute">{media.site}</span>
         </p>
         {canRecord(media) && lookup.recording && !isHere && (
-          <p>Another recording is running. This one starts after it. The beginning may be missing.</p>
+          <p>Another recording is in progress. This one starts after it. The beginning may be missing.</p>
         )}
         {media.description && (
           <p className="mt-3 line-clamp-4 max-w-[60ch] whitespace-pre-line text-mute">{media.description}</p>

@@ -128,15 +128,17 @@ This changes often: rely on yt-dlp's defaults and never hard-code a `player_clie
   after five minutes without progress on either track. After repeated failures over five
   minutes, skip one missing YouTube fragment only if the next one answers. Mark gaps.
   Network and library errors keep the parts and wait. Only answers from the site count.
-  With parts, six odd answers spanning an hour of active checks allow a partial join.
+  With parts, six odd answers spanning an hour of active checks allow a join.
+  Warn if a track is behind. Local read errors need attention after a day or at the recording limit.
   Without parts, scheduled streams and the first 15 minutes of live streams allow time for
   formats to appear. Three private, deleted or cancelled answers over half an hour end
-  an empty recording. The three-day deadline covers all scheduled jobs still empty.
+  an empty recording. The three-day deadline applies only with a known start and no pieces.
   Resume matching post-live DASH until both tracks finish. Warn if a track is behind
   at the end or the disk or time limit cuts the recording short. Waiting parts can be kept or discarded after confirmation.
 - **Stop and keep** leaves a marker before stopping capture. Retry a failed join locally.
   Stop at 12 hours or when less than 5 GB or the space for joining remains. One recording
-  has its own slot alongside downloads. A stream still live after waiting past the
+  has its own slot alongside downloads. Keep it between retries when there are pieces,
+  until capture is sealed, cancelled, needs attention or reaches its limit. A stream still live after waiting past the
   limit gets up to 12 hours of its own and a warning that the beginning may be missing. Compose allows 60 seconds for shutdown.
 - **Afterwards** the recording keeps the video ID. A later upload never replaces it by itself.
 

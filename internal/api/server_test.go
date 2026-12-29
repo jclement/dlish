@@ -408,6 +408,9 @@ func TestRecordingDiscard(t *testing.T) {
 	w.must(os.Mkdir(parts, 0700))
 	w.must(os.WriteFile(filepath.Join(parts, "formats"), []byte(`{"Video":"134","Audio":"140"}`), 0600))
 	w.must(os.WriteFile(filepath.Join(parts, "media.f134.mp4.part"), []byte("film"), 0600))
+	item.Media.Recording.HasParts = true
+	item.Media.Recording.Until = time.Now().Add(time.Hour)
+	w.must(w.store.UpdateItemMedia(t.Context(), item.ID, item.Media))
 	var home Home
 	b.want(http.StatusOK, "GET", "/home", nil, &home)
 	if len(home.Waiting) != 1 || home.Waiting[0].Job.RecordedBytes != 4 {
@@ -415,9 +418,17 @@ func TestRecordingDiscard(t *testing.T) {
 	}
 	v, err := w.server.newView(t.Context())
 	w.must(err)
-	v.health[lib.ID] = queue.LibraryHealth{Problem: "The disk is not answering."}
 	j, err := w.store.GetJob(t.Context(), added.Job.ID)
 	w.must(err)
+	if shown := v.job(j, item); shown.Held != "" {
+		t.Fatal(shown)
+	}
+	other := j
+	other.ID++
+	if shown := v.job(other, item); shown.Held != "Another recording is in progress. This one starts after it." {
+		t.Fatal(shown)
+	}
+	v.health[lib.ID] = queue.LibraryHealth{Problem: "The disk is not answering."}
 	if shown := v.job(j, item); shown.RecordedBytes != 0 || shown.Held == "" {
 		t.Fatal(shown)
 	}

@@ -222,7 +222,7 @@ func (s *Server) recall(id string) (*lookup, error) {
 
 // describe answers what a link is and where it would go now, by today's rules and names.
 func (s *Server) describe(ctx context.Context, found *lookup, libraryID int64) (Lookup, error) {
-	answer := Lookup{ID: found.id, Recording: s.Queue.Recording()}
+	answer := Lookup{ID: found.id}
 	decision, library, err := s.decide(ctx, found.probe, libraryID)
 	if err != nil {
 		return answer, err
@@ -233,6 +233,13 @@ func (s *Server) describe(ctx context.Context, found *lookup, libraryID int64) (
 		return s.describeListing(ctx, answer, *found.probe.Listing, thumbnail, library)
 	}
 	media := *found.probe.Media
+	if media.LiveStatus == model.LiveNow || media.LiveStatus == model.LiveUpcoming {
+		owner, err := s.Store.RecordingSlot(ctx)
+		if err != nil {
+			return answer, err
+		}
+		answer.Recording = owner != 0
+	}
 	shown := showMedia(media, thumbnail)
 	answer.Media = &shown
 

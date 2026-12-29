@@ -166,7 +166,7 @@ func (s schedule) decide(failure failed, job store.Job, item store.Item, now tim
 		result.KeepAttempts = true
 	case model.ErrDiskFull:
 		wait(s.notMounted)
-		result.KeepAttempts, result.holdForDisk = true, job.Site != store.RecordingSite
+		result.KeepAttempts, result.holdForDisk = true, job.Site != store.RecordingSite || item.Media.Recording != nil && item.Media.Recording.Finish
 	case model.ErrNetwork:
 		if job.Attempt < len(s.network) {
 			wait(s.network[job.Attempt])

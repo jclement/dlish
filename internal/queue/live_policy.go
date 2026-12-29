@@ -15,6 +15,7 @@ const (
 	siteAnswer
 	captureEnded
 	noAnswer
+	localFailure
 	stopLive
 )
 
@@ -78,16 +79,6 @@ func (s schedule) decideLive(in liveInput) livePlan {
 			deadline = cutoff
 		}
 	}
-	if !deadline.IsZero() && !now.Before(deadline) {
-		if in.recorded {
-			return result(sealPartial)
-		}
-		return end("The recording reached its time limit without receiving any video.")
-	}
-	if in.event == beginLive {
-		return result(askSite)
-	}
-
 	wait := func() livePlan {
 		if f.class == "" {
 			f = failed{class: model.ErrNetwork, text: "The recording was interrupted. dlish will check again."}
@@ -104,6 +95,35 @@ func (s schedule) decideLive(in liveInput) livePlan {
 		p.verdict.Failure = store.Failure{Class: f.class, Text: f.text, Detail: f.detail}
 		return p
 	}
+	// A local failure can prevent reading even the formats or the finish
+	// marker. At the limit we need help, not another attempt to seal.
+	if in.event == localFailure {
+		rec.LastOdd = time.Time{}
+		if rec.LocalSince.IsZero() {
+			rec.LocalSince = now
+		}
+		limit := rec.LocalSince.Add(24 * time.Hour)
+		if deadline.IsZero() || limit.Before(deadline) {
+			deadline = limit
+		}
+		if !now.Before(deadline) {
+			return person()
+		}
+		return wait()
+	}
+	if in.event == captureEnded || in.event == noAnswer {
+		rec.LocalSince = time.Time{}
+	}
+	if !deadline.IsZero() && !now.Before(deadline) {
+		if in.recorded {
+			return result(sealPartial)
+		}
+		return end("The recording reached its time limit without receiving any video.")
+	}
+	if in.event == beginLive {
+		return result(askSite)
+	}
+
 	// A gap between questions is not evidence. In particular a restart,
 	// sleep, a site pause or a network outage earns no time.
 	previous := rec.LastOdd
@@ -193,6 +213,9 @@ func (s schedule) decideLive(in liveInput) livePlan {
 	}
 	if in.recorded {
 		if rec.OddCount >= 6 && rec.OddFor >= time.Hour {
+			if !in.behind {
+				return result(sealTracks)
+			}
 			return result(sealPartial)
 		}
 		return wait()
@@ -208,7 +231,7 @@ func (s schedule) decideLive(in liveInput) livePlan {
 		return wait()
 	}
 	rec.GoneCount, rec.GoneSince = 0, time.Time{}
-	if !rec.Scheduled.IsZero() || now.Sub(in.start) < 15*time.Minute {
+	if in.start.IsZero() || !rec.Scheduled.IsZero() || now.Sub(in.start) < 15*time.Minute {
 		return wait()
 	}
 	if f.class == model.ErrUnsupported {

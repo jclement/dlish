@@ -27,6 +27,7 @@ const (
 
 // view turns stored items into what the interface shows, with the facts they share read once.
 type view struct {
+	recording int64
 	server    *Server
 	libraries map[int64]model.Library
 	pauses    map[string]time.Time
@@ -52,7 +53,11 @@ func (s *Server) newView(ctx context.Context) (*view, error) {
 	if err != nil {
 		return nil, err
 	}
-	v := &view{server: s, libraries: map[int64]model.Library{}, pauses: pauses, subPauses: subPauses, health: s.Queue.Health(), held: held}
+	owner, err := s.Store.RecordingSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	v := &view{server: s, recording: owner, libraries: map[int64]model.Library{}, pauses: pauses, subPauses: subPauses, health: s.Queue.Health(), held: held}
 	for _, library := range libraries {
 		v.libraries[library.ID] = library
 	}
@@ -109,8 +114,8 @@ func (v *view) job(job store.Job, item store.Item) *Job {
 		if shown.Held = v.health[item.Route.LibraryID].Problem; shown.Held == "" && shown.Behind && v.held[item.ShowID] == job.Site {
 			shown.Held = job.Site + " shows the videos of this list only to people who are signed in."
 		}
-		if job.Site == store.RecordingSite && shown.Held == "" && v.server.Queue.Recording() {
-			shown.Held = "Another recording is running. This one starts after it."
+		if job.Site == store.RecordingSite && shown.Held == "" && v.recording != 0 && v.recording != job.ID {
+			shown.Held = "Another recording is in progress. This one starts after it."
 		}
 		next := job.RunAfter
 		if pause := v.pauses[shown.Site]; pause.After(next) && (item.Media.Recording == nil || !item.Media.Recording.Finish) {
