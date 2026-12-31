@@ -38,6 +38,8 @@ test("the bar is under the thumb, and the next press there deletes nothing", asy
   }
   expect(await problems(page)).toEqual([]);
 
+  const more = bar.getByRole("button", { name: "More", exact: true });
+  if (await more.isVisible()) await more.click();
   const remove = await boxOf(bar.getByRole("button", { name: "Delete" }));
   const [x, y] = [remove.x + remove.width / 2, remove.y + remove.height / 2];
   await page.mouse.click(x, y);

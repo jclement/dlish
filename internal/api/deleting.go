@@ -138,7 +138,7 @@ func plannedVideos(videos []queue.DoomedVideo) []PlannedVideo {
 
 func plannedVideo(video store.Candidate) PlannedVideo {
 	shown := PlannedVideo{ItemID: video.ItemID, Key: video.Key, Title: video.Title, SizeBytes: video.Bytes, IsWaiting: video.IsQueued,
-		WantedBy: orEmpty(video.WantedBy), IsAsked: video.IsAsked}
+		WantedBy: orEmpty(video.WantedBy), IsAsked: video.IsAsked, Archived: video.Archived}
 	if !video.PublishedAt.IsZero() {
 		shown.PublishedAt = &video.PublishedAt
 	}

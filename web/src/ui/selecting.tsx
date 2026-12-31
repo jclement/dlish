@@ -137,11 +137,14 @@ export function SelectionBar<T>({
   selection,
   remove,
   move,
+  actions,
 }: {
   selection: Selection<T>;
   remove: () => void;
   move: ReactNode;
+  actions?: ReactNode;
 }) {
+  const [more, expand] = useState(false);
   const { picked, shown, isOn, stop, toggleAll } = selection;
   if (!isOn) return null;
   return (
@@ -161,10 +164,28 @@ export function SelectionBar<T>({
             ? "None"
             : `All ${shown.length.toLocaleString("en")}`}
         </button>
-        {move}
-        <button type="button" className="btn btn-go" disabled={!picked.length} onClick={remove}>
-          Delete
-        </button>
+        {actions && (
+          <button
+            type="button"
+            aria-expanded={more}
+            className="btn order-1 md:hidden"
+            onClick={() => expand(!more)}
+          >
+            More
+          </button>
+        )}
+        <div className={actions && !more ? "contents compact-actions" : "contents"}>
+          {actions}
+          {move}
+          <button
+            type="button"
+            className="btn btn-go order-2 max-md:ml-auto"
+            disabled={!picked.length}
+            onClick={remove}
+          >
+            Delete
+          </button>
+        </div>
       </div>
     </section>
   );

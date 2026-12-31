@@ -18,6 +18,7 @@ import { bytes, count, published } from "../lib/format";
 import { toast } from "../ui/messages";
 import { FormError, Loading } from "../ui/parts";
 import { type Selection, SelectionBar } from "../ui/selecting";
+import { SortActions } from "../ui/sorting";
 import { Refile } from "./Refile";
 
 /** A press meant for what was here before must not delete anything. */
@@ -28,7 +29,9 @@ export function DeleteSelected<T>({
   selection,
   scopeOf,
   nameOf,
+  sort,
 }: {
+  sort?: { watched: boolean; archived?: boolean; insideShow?: boolean };
   selection: Selection<T>;
   scopeOf: (picked: T[]) => DeleteScope;
   nameOf: (picked: T[]) => string;
@@ -38,6 +41,7 @@ export function DeleteSelected<T>({
   return (
     <>
       <SelectionBar
+        actions={sort && <SortActions scope={scopeOf(picked)} {...sort} done={selection.stop} />}
         move={
           <Refile
             compact
@@ -331,9 +335,12 @@ function Choices({
               <span>
                 {video.title}
                 <span className="block text-[13px] text-mute">
+                  {video.archived && <b>Archived </b>}
                   {video.wanted_by.length > 0
                     ? `Also wanted by ${listed(video.wanted_by)}`
-                    : "Someone added it by its own link"}
+                    : video.is_asked
+                      ? "Someone added it by its own link"
+                      : null}
                 </span>
               </span>
             </label>

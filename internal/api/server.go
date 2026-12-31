@@ -135,6 +135,12 @@ func (s *Server) routes() []route {
 		{method: "POST", path: "/queue/resume", answer: s.postResume},
 
 		{method: "GET", path: "/watch", answer: s.getWatchFront},
+		{method: "GET", path: "/groups", answer: s.getGroups},
+		{method: "POST", path: "/groups", answer: s.saveGroup},
+		{method: "PUT", path: "/groups/{id}", answer: s.saveGroup},
+		{method: "PUT", path: "/groups/order", answer: s.orderGroups},
+		{method: "DELETE", path: "/groups/{id}", answer: s.deleteGroup},
+		{method: "PUT", path: "/watch/sort", answer: s.sortWatch},
 		{method: "GET", path: "/watch/cards", answer: s.getWatchCards},
 		{method: "GET", path: "/watch/search", answer: s.getSearch},
 		{method: "PUT", path: "/watch/watched", answer: s.putWatched},
@@ -241,7 +247,11 @@ func (s *Server) protect(next http.Handler) http.Handler {
 		setDeadlines(w, writeLimit)
 		if r.Body != nil && r.Body != http.NoBody {
 			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(readLimit))
-			r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+			limit := int64(maxBody)
+			if r.URL.Path == prefix+"/watch/sort" {
+				limit = 8 << 20
+			} // Undo for a whole show includes the former times.
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
 		}
 		// Without sign-in, a page elsewhere could point its own name at 127.0.0.1 and use dlish as if
 		// it were its own site. The name gives it away.

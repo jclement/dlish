@@ -30,6 +30,9 @@ func (s *Server) getSearch(_ http.ResponseWriter, r *http.Request) (any, error) 
 		return nil, err
 	}
 	answer := WatchFound{Shows: showCards(found.Shows), Videos: []FoundVideo{}, Unread: found.Unread, Unreadable: found.Unreadable, More: found.More}
+	for i, show := range found.Shows {
+		answer.Shows[i].Episodes, answer.Shows[i].Unwatched = show.Count, show.Unwatched
+	}
 	for _, video := range found.Videos {
 		moments := []Moment{}
 		for _, moment := range video.Moments {

@@ -1,8 +1,7 @@
 // Reads and changes for browsing and playing. See queries.ts for how the cache is used.
 import { keepPreviousData, useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { type Page, request, requestPage } from "./client";
-import type { Playback, WatchCard, WatchedMark, WatchFound, WatchFront, WatchShow } from "./gen/api";
-import { useChange } from "./queries";
+import type { Playback, WatchCard, WatchFound, WatchFront, WatchShow } from "./gen/api";
 
 /** Everything about watching lives under one key, as one mark changes most of it. */
 export const watchKey = ["watch"] as const;
@@ -14,24 +13,31 @@ export const isBrowsing = ({ queryKey }: { queryKey: readonly unknown[] }) =>
 export interface CardSearch {
   library?: number;
   unwatched?: boolean;
+  watched?: "yes" | "no";
+  group?: number | "none";
+  archived?: boolean;
   sort?: string;
 }
 
 export const useWatchFront = () =>
   useQuery({ queryKey: [...watchKey, "front"], queryFn: () => request<WatchFront>("GET", "/watch") });
 
-export function useWatchCards({ library, unwatched, sort }: CardSearch) {
+export function useWatchCards({ library, unwatched, watched, group, archived, sort }: CardSearch) {
   const query = new URLSearchParams();
   if (library) query.set("library", String(library));
-  if (unwatched) query.set("unwatched", "true");
+  if (group) query.set("group", String(group));
+  if (archived) query.set("archived", "true");
+  if (watched) query.set("watched", watched);
+  else if (unwatched) query.set("unwatched", "true");
+  const filters = query.toString();
   if (sort) query.set("sort", sort);
   return useInfiniteQuery({
-    queryKey: [...watchKey, "cards", query.toString()],
+    queryKey: [...watchKey, "cards", filters, sort],
+    placeholderData: (previous, last) => (last?.queryKey[2] === filters ? previous : undefined),
     queryFn: ({ pageParam }) => requestPage<WatchCard[]>(`/watch/cards?${query}&page=${pageParam}`),
     initialPageParam: 1,
     getNextPageParam: ({ meta }: Page<WatchCard[]>) =>
       meta.page * meta.per_page < meta.total ? meta.page + 1 : undefined,
-    placeholderData: keepPreviousData,
   });
 }
 
@@ -64,6 +70,3 @@ export const usePlayback = (id: number) =>
     // The old video stays until the next one is known, so that full screen survives.
     placeholderData: keepPreviousData,
   });
-
-export const useWatchedMark = () =>
-  useChange((mark: WatchedMark) => request("PUT", "/watch/watched", mark), watchKey);

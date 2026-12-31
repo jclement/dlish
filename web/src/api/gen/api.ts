@@ -487,6 +487,7 @@ export interface DeletePlan {
  * PlannedVideo is one video of a DeletePlan.
  */
 export interface PlannedVideo {
+  archived?: boolean;
   item_id: number /* int64 */;
   key: string; // tells it from another video that has its ID by the time of the answer
   title: string;
@@ -853,6 +854,10 @@ The part of the contract that is about watching. See types.go.
  * WatchCard is one picture to choose: a video, or a show when ShowKey is set and Episodes is above zero.
  */
 export interface WatchCard {
+  channel_key?: string; // for the same-channel offer while sorting
+  group_id?: number /* int64 */;
+  archived?: boolean;
+  show_archived?: boolean;
   item_id: number /* int64 */; // the video, or a show's newest episode
   library_id: number /* int64 */;
   show_key?: string; // with LibraryID, names the show it belongs to
@@ -915,6 +920,8 @@ export interface TextPart {
  * WatchShow is a show's page.
  */
 export interface WatchShow {
+  group_id?: number /* int64 */;
+  archived?: boolean;
   library_id: number /* int64 */;
   key: string;
   title: string;
@@ -988,4 +995,35 @@ export interface ProgressSaved {
 export interface WatchedMark {
   item_ids: number /* int64 */[];
   watched: boolean;
+}
+export interface VideoGroup {
+  id: number /* int64 */;
+  name: string;
+  count: number /* int */;
+  unwatched: number /* int */;
+}
+export interface VideoGroups {
+  groups: VideoGroup[];
+  ungrouped: VideoGroup;
+  archive: VideoGroup;
+}
+export interface SortRequest {
+  scope?: DeleteScope;
+  group_id?: number /* int64 */;
+  archived?: boolean;
+  watched?: boolean;
+  restore?: SortState[];
+}
+/**
+ * Times in milliseconds preserve the exact order in Continue watching.
+ */
+export interface SortState {
+  item_id?: number /* int64 */;
+  library_id?: number /* int64 */;
+  key?: string;
+  group_id?: number /* int64 */;
+  archived_at?: number /* int64 */;
+  updated_at?: number /* int64 */;
+  position_ms?: number /* int64 */;
+  watched_at?: number /* int64 */;
 }

@@ -9,6 +9,7 @@ const LOG_LENGTH = 5;
 interface Message {
   text: string;
   isProblem?: boolean;
+  undo?: () => void;
 }
 
 function createChannel<T>(initial: T) {
@@ -33,10 +34,10 @@ let lastID = 0;
 let timer: ReturnType<typeof setTimeout> | undefined;
 
 /** Shows a sentence for a few seconds. */
-export function toast(text: string, isProblem = false) {
-  toasts.set({ text, isProblem });
+export function toast(text: string, isProblem = false, undo?: () => void) {
+  toasts.set({ text, isProblem, undo });
   clearTimeout(timer);
-  timer = setTimeout(() => toasts.set({ text: "" }), TOAST_MS);
+  timer = setTimeout(() => toasts.set({ text: "" }), undo ? 15000 : TOAST_MS);
 }
 
 /** Shows why something failed. Made to be passed as `onError`. */
@@ -60,6 +61,18 @@ export function Messages() {
         {message.text && (
           <p className={`bg-ink px-4.5 py-3 text-bg ${message.isProblem ? "problem-mark" : ""}`}>
             {message.text}
+            {message.undo && (
+              <button
+                type="button"
+                className="pointer-events-auto ml-3 min-h-11 font-bold underline"
+                onClick={() => {
+                  toasts.set({ text: "" });
+                  message.undo?.();
+                }}
+              >
+                Undo
+              </button>
+            )}
           </p>
         )}
       </div>

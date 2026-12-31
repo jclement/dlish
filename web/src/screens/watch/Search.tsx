@@ -7,6 +7,7 @@ import { clock, count } from "../../lib/format";
 import { SEARCH_BOX } from "../../lib/keys";
 import { Card, CardLink, CardPicture } from "../../ui/cards";
 import { LoadError, Loading } from "../../ui/parts";
+import { CardMenu } from "../../ui/sorting";
 
 /** Long enough to skip the letters of a word, short enough not to notice. */
 const TYPING_MS = 180;
@@ -106,6 +107,9 @@ function Result({ found: { video, moments } }: { found: FoundVideo }) {
         <span className="sr-only">{video.title}</span>
       </CardLink>
       <div className="min-w-0">
+        <div className="float-right">
+          <CardMenu card={video} />
+        </div>
         <h2 className="text-[17px] md:text-[19px]">
           <CardLink card={video}>{video.title}</CardLink>
         </h2>

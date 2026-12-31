@@ -1,13 +1,14 @@
 // What has arrived, to choose from: what was begun, what is new, and everything.
 import { Link, useNavigate } from "@tanstack/react-router";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { DeleteScope, WatchCard } from "../../api/gen/api";
 import { useLibraries } from "../../api/queries";
 import { type CardSearch, useWatchCards, useWatchFront } from "../../api/watch";
 import { count } from "../../lib/format";
 import { Card, CardLink, CardPicture, isShow } from "../../ui/cards";
-import { Field, LoadError, Loading, Tick, useTitle } from "../../ui/parts";
+import { Field, LoadError, Loading, useTitle } from "../../ui/parts";
 import { Selectable, SelectButton, useSelection } from "../../ui/selecting";
+import { CardMenu, GroupSheet, useGroups, WatchSwitch } from "../../ui/sorting";
 import { DeleteSelected } from "../DeleteQuestion";
 import { Results, SearchBox } from "./Search";
 
@@ -33,21 +34,29 @@ export function Watch({ words, search }: { words: string; search: CardSearch }) 
 
 function Front({ search }: { search: CardSearch }) {
   const front = useWatchFront();
+  const groups = useGroups();
+  const filtered = search.group || search.archived || search.watched;
   const [last, ...started] = front.data?.started ?? [];
   const newest = front.data?.newest ?? [];
   if (front.isPending) return <Loading />;
   if (front.isError) return <LoadError error={front.error} retry={front.refetch} />;
   return (
     <>
-      {!newest.length && (
-        <p className="max-w-[60ch]">
-          Nothing has arrived yet. <Link to="/">Paste a link on Home</Link>, and once it is downloaded you can
-          watch it here.
-        </p>
-      )}
-      {last && <GoOn card={last} others={started} />}
-      {newest.length > 0 && <Strip title="New" cards={newest} />}
-      {newest.length > 0 && <Everything search={search} />}
+      <Groups search={search} />
+      {!filtered &&
+        !newest.length &&
+        groups.data &&
+        (groups.data.archive.count ? (
+          <p>Everything is in the Archive.</p>
+        ) : (
+          <p className="max-w-[60ch]">
+            Nothing has arrived yet. <Link to="/">Paste a link on Home</Link>, and once it is downloaded you
+            can watch it here.
+          </p>
+        ))}
+      {!filtered && last && <GoOn card={last} others={started} />}
+      {!filtered && newest.length > 0 && <Strip title="New" cards={newest} />}
+      <Everything search={search} />
     </>
   );
 }
@@ -57,9 +66,10 @@ function GoOn({ card, others }: { card: WatchCard; others: WatchCard[] }) {
   const left = Math.max(1, Math.round((card.duration_seconds - card.position_seconds) / 60));
   return (
     <section aria-labelledby="go-on" className="mb-9">
-      <h2 id="go-on" className="mb-3">
-        Continue watching
-      </h2>
+      <div className="mb-3 flex items-center justify-between">
+        <h2 id="go-on">Continue watching</h2>
+        <CardMenu card={card} />
+      </div>
       <CardLink card={card} className="grid gap-3 md:grid-cols-[2fr_1fr] md:items-end md:gap-6">
         <CardPicture card={card} sizes="(min-width: 761px) 66vw, 100vw" className="-mx-4 md:mx-0" />
         <span className="block md:pb-1">
@@ -141,13 +151,11 @@ function Everything({ search }: { search: CardSearch }) {
       ) : found.isError ? (
         <LoadError error={found.error} retry={found.refetch} />
       ) : total === 0 ? (
-        <p className="py-6">
-          {search.unwatched ? "You have watched everything here." : "This library has nothing to watch yet."}
-        </p>
+        <p className="py-6">Nothing matches these filters.</p>
       ) : (
         <ul className="grid grid-cols-2 gap-x-3 gap-y-5 md:grid-cols-3 md:gap-x-5 md:gap-y-7 lg:grid-cols-4">
           {cards.map((card) => (
-            <li key={card.item_id}>
+            <li key={cardKey(card)} className="min-w-0">
               <Selectable selection={selection} one={card} name={card.title}>
                 <Card card={card} sizes={GRID_SIZES} />
               </Selectable>
@@ -156,7 +164,12 @@ function Everything({ search }: { search: CardSearch }) {
         </ul>
       )}
       {found.hasNextPage && <More isLoading={found.isFetchingNextPage} load={found.fetchNextPage} />}
-      <DeleteSelected selection={selection} scopeOf={scopeOf} nameOf={nameOf} />
+      <DeleteSelected
+        sort={{ archived: search.archived, watched: selection.picked.every((c) => c.watched) }}
+        selection={selection}
+        scopeOf={scopeOf}
+        nameOf={nameOf}
+      />
     </section>
   );
 }
@@ -168,11 +181,6 @@ function Filters({ search }: { search: CardSearch }) {
     navigate({ to: "/watch", search: { ...search, ...part }, replace: true, resetScroll: false });
   return (
     <>
-      <Tick
-        label="Not watched yet"
-        checked={search.unwatched ?? false}
-        onChange={(isOn) => change({ unwatched: isOn || undefined })}
-      />
       <Field label="Library" className="w-[calc(50%-10px)] md:w-44">
         {(ids) => (
           <select
@@ -229,5 +237,71 @@ function More({ isLoading, load }: { isLoading: boolean; load: () => void }) {
         {isLoading ? "Loading" : "Show more"}
       </button>
     </p>
+  );
+}
+
+function Groups({ search }: { search: CardSearch }) {
+  const { data, error, refetch } = useGroups(search.library);
+  const navigate = useNavigate();
+  const [manage, setManage] = useState(false);
+  const change = (part: CardSearch) =>
+    navigate({ to: "/watch", search: { ...search, ...part }, resetScroll: false });
+  const chip = (label: string, id?: CardSearch["group"], archived = false, n?: number) => (
+    <button
+      type="button"
+      key={label + String(id)}
+      aria-pressed={search.group === id && !!search.archived === archived}
+      onClick={() => change({ group: id, archived: archived || undefined })}
+      className="btn shrink-0 rounded-full aria-pressed:bg-ink aria-pressed:text-bg"
+    >
+      <bdi className="max-w-[60vw] truncate">{label}</bdi>
+      {n !== undefined && n > 0 && (
+        <span className="text-sm tabular-nums">
+          {n}
+          <span className="sr-only">
+            {typeof id === "number" ? " unwatched" : n === 1 ? " card" : " cards"}
+          </span>
+        </span>
+      )}
+    </button>
+  );
+  if (error) return <LoadError error={error} retry={refetch} />;
+  if (!data) return <Loading />;
+  const { groups, ungrouped, archive } = data;
+  return (
+    <div className="mb-4 grid min-w-0 gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        {/* "relative" holds the chips' hidden words, which would widen the page of a phone. */}
+        <fieldset
+          aria-label="Groups"
+          className="relative flex min-w-0 flex-[1_1_24rem] gap-2 overflow-x-auto py-1"
+        >
+          {chip("All")}
+          {groups.map((g) => chip(g.name, g.id, false, g.unwatched))}
+          {chip("Not in a group", "none", false, ungrouped.count)}
+          {chip("Archive", undefined, true, archive.count)}
+        </fieldset>
+        <WatchSwitch value={search.watched} change={(watched) => change({ watched })} />
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        {!groups.length && (
+          <span className="text-mute">Group videos and shows together without moving files.</span>
+        )}
+        <button type="button" className="btn btn-text" onClick={() => setManage(true)}>
+          {groups.length ? "Manage groups" : "New group"}
+        </button>
+        {ungrouped.count > 0 && (
+          <Link
+            to="/watch/sort"
+            search={{ library: search.library }}
+            className="btn"
+          >{`Sort ${count(ungrouped.count, "video")}`}</Link>
+        )}
+      </div>
+      {typeof search.group === "number" && !groups.some((g) => g.id === search.group) && (
+        <p role="status">That group is no longer here. Choose All to see your videos.</p>
+      )}
+      {manage && <GroupSheet create={!groups.length} close={() => setManage(false)} />}
+    </div>
   );
 }

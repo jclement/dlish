@@ -295,6 +295,12 @@ func TestBrowsingManyVideos(t *testing.T) {
 	} else {
 		t.Logf("one page took %v", took)
 	}
+	begun = time.Now()
+	groups, err := s.Groups(ctx, 0)
+	must(t, err)
+	if time.Since(begun) > time.Second || groups.Ungrouped.Count != total || groups.Ungrouped.Unwatched != 5000 {
+		t.Errorf("group counts took %v: %+v", time.Since(begun), groups)
+	}
 	if len(cards) != 48 || total != 2500+20 {
 		t.Errorf("%d cards of %d", len(cards), total)
 	}

@@ -8,6 +8,7 @@ import { clock, published } from "../../lib/format";
 import { Player } from "../../player/Player";
 import { Card, episodeName } from "../../ui/cards";
 import { LoadError, Loading, Tape, useTitle } from "../../ui/parts";
+import { cardScope, SortActions } from "../../ui/sorting";
 import { Description, WatchedButton } from "./Show";
 
 export function Playing({ id, at }: { id: number; at?: number }) {
@@ -86,6 +87,12 @@ function About({ playback: { video, show_title: show, description } }: { playbac
       </p>
       <div className="flex flex-wrap gap-2">
         <WatchedButton card={video} isWide />
+        <SortActions
+          scope={cardScope(video)}
+          archived={video.archived}
+          insideShow={video.show_archived}
+          group={video.group_id}
+        />
         <Link to="." search={(old) => ({ ...old, item: video.item_id })} resetScroll={false} className="btn">
           File and source
         </Link>

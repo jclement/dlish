@@ -13,6 +13,7 @@ import {
 import { createContext, useContext, useEffect, useState } from "react";
 import { useLiveUpdates } from "./api/events";
 import { useSession } from "./api/queries";
+import type { CardSearch } from "./api/watch";
 import { sharedLink } from "./lib/link";
 import { Add } from "./screens/Add";
 import { AddCookies } from "./screens/AddCookies";
@@ -25,6 +26,7 @@ import { Subscriptions } from "./screens/Subscriptions";
 import { Videos } from "./screens/Videos";
 import { Playing } from "./screens/watch/Playing";
 import { ShowPage } from "./screens/watch/Show";
+import { SortPage } from "./screens/watch/Sort";
 import { SORTS, Watch } from "./screens/watch/Watch";
 import { Frame } from "./ui/Frame";
 import { Messages } from "./ui/messages";
@@ -186,13 +188,24 @@ const settingsRoute = createRoute({
   component: Settings,
 });
 
+const watchedFilter = (v: unknown): CardSearch["watched"] => (v === "yes" || v === "no" ? v : undefined);
+const sortRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/watch/sort",
+  validateSearch: (s: Search): { library?: number } => ({ library: id(s.library) }),
+  component: function SortRoute() {
+    return <SortPage library={sortRoute.useSearch().library} />;
+  },
+});
 const watchRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/watch",
-  validateSearch: (search: Search): { q?: string; library?: number; unwatched?: boolean; sort?: string } => ({
+  validateSearch: (search: Search): CardSearch & { q?: string } => ({
     q: text(search.q),
     library: id(search.library),
-    unwatched: search.unwatched === true || undefined,
+    watched: watchedFilter(search.watched) ?? (search.unwatched === true ? "no" : undefined),
+    group: search.group === "none" ? "none" : id(search.group),
+    archived: search.archived === true || undefined,
     sort: SORTS.some(([sort]) => sort && sort === search.sort) ? text(search.sort) : undefined,
   }),
   component: function WatchRoute() {
@@ -205,13 +218,21 @@ const showRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/watch/show",
   // A show's key comes from its site and may hold anything, so it is not part of the path.
-  validateSearch: (search: Search): { library?: number; key?: string } => ({
+  validateSearch: (
+    search: Search,
+  ): { library?: number; key?: string; watched?: CardSearch["watched"]; archived?: boolean } => ({
     library: id(search.library),
     key: text(search.key),
+    watched: watchedFilter(search.watched),
+    archived: search.archived === true || undefined,
   }),
   component: function ShowRoute() {
-    const { library, key } = showRoute.useSearch();
-    return library && key ? <ShowPage library={library} showKey={key} /> : <NotFound />;
+    const { library, key, watched, archived } = showRoute.useSearch();
+    return library && key ? (
+      <ShowPage library={library} showKey={key} watched={watched} archived={archived} />
+    ) : (
+      <NotFound />
+    );
   },
 });
 
@@ -234,6 +255,7 @@ const routeTree = rootRoute.addChildren([
   addRoute,
   videosRoute,
   watchRoute,
+  sortRoute,
   showRoute,
   playingRoute,
   subscriptionsRoute,

@@ -153,7 +153,9 @@ it("says what to do while there is nothing to watch", async () => {
 
 it("marks an episode as watched, and offers the next one", async () => {
   const { user } = openApp("/watch/show?library=1&key=youtube:channel:UC-otterbean");
-  const [first] = await screen.findAllByRole("button", { name: /^Mark as/ });
+  const [first] = within(await screen.findByRole("region", { name: "Episodes" })).getAllByRole("button", {
+    name: /^Mark as/,
+  });
   const label = first?.getAttribute("aria-label") ?? "";
   await user.click(first as HTMLElement);
   await waitFor(() => expect(first?.getAttribute("aria-label")).not.toBe(label));

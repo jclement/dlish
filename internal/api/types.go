@@ -386,6 +386,7 @@ type DeletePlan struct {
 
 // PlannedVideo is one video of a DeletePlan.
 type PlannedVideo struct {
+	Archived    bool       `json:"archived,omitempty"`
 	ItemID      int64      `json:"item_id"`
 	Key         string     `json:"key"` // tells it from another video that has its ID by the time of the answer
 	Title       string     `json:"title"`

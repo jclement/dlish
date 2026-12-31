@@ -176,6 +176,11 @@ func (s *Store) RecordMove(ctx context.Context, r Replacement) error {
 		if err = execOne(ctx, tx, "UPDATE item SET library_id=?,rule_id=?,route_reason=? WHERE id=? AND state='have'", r.Route.LibraryID, nullID(r.Route.RuleID), r.Route.Reason, id); err != nil {
 			return err
 		}
+		if r.Folder != "" && r.Before[0].LibraryID != r.Route.LibraryID {
+			if err = moveShelf(ctx, tx, r.Key, r.Before[0].LibraryID, r.Route.LibraryID); err != nil {
+				return err
+			}
+		}
 		return execOne(ctx, tx, "UPDATE refile SET recorded=1 WHERE seq=? AND outcome='' AND journal IS NOT NULL", r.Work.Seq)
 	})
 }
