@@ -42,6 +42,9 @@ for (const keys of [false, true]) {
         .first()
         .tap();
       await page.getByRole("dialog").getByRole("button", { name: "Archive", exact: true }).tap();
+      // The hidden words of a new number once made the page wider than the phone.
+      await expect(page.getByRole("button", { name: /^Archive 1/ })).toBeAttached();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
       await page.getByRole("button", { name: /^Archive 1/ }).tap();
       await cards
         .getByRole("button", { name: /More actions/ })

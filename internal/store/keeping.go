@@ -67,8 +67,9 @@ const (
 // An arrival from before the subscription, or before the video itself, was noted by a wrong clock.
 func listHeld(ctx context.Context, q querier, show Show, now time.Time, away []int64, use limitUse) ([]held, error) {
 	// When bringing things back, judge them as if they had been watched
-	// and the grace period were over. Keep the real clock for age limits.
-	args := []any{show.Keep.Unwatched || use == returningVideos, use == returningVideos, now.Add(-justWatched).UnixMilli()}
+	// and the grace period and any work on them were over. Keep the real clock for age limits.
+	args := []any{show.Keep.Unwatched || use == returningVideos, use == returningVideos, now.Add(-justWatched).UnixMilli(),
+		use == returningVideos, use == returningVideos}
 	for _, id := range away {
 		args = append(args, id)
 	}
@@ -79,9 +80,9 @@ func listHeld(ctx context.Context, q querier, show Show, now time.Time, away []i
 				AND (? OR EXISTS (SELECT 1 FROM watch WHERE item_id = item.id AND watched_at IS NOT NULL))
 				AND (? OR NOT EXISTS (SELECT 1 FROM watch WHERE item_id = item.id AND updated_at > ?))
 				AND NOT EXISTS (SELECT 1 FROM show_entry WHERE item_id = item.id AND show_id <> show.id AND wanted = 1)
-                AND NOT EXISTS (SELECT 1 FROM refile WHERE item_id=item.id AND started=1 AND outcome='')
-				AND NOT EXISTS (SELECT 1 FROM job WHERE item_id = item.id AND state IN ('queued', 'running', 'waiting', 'needs_user')
-					AND (kind = 'download' OR state = 'running' OR EXISTS (SELECT 1 FROM filing_journal WHERE job_id = job.id)))
+				AND (? OR NOT EXISTS (SELECT 1 FROM refile WHERE item_id=item.id AND started=1 AND outcome=''))
+				AND (? OR NOT EXISTS (SELECT 1 FROM job WHERE item_id = item.id AND state IN ('queued', 'running', 'waiting', 'needs_user')
+					AND (kind = 'download' OR state = 'running' OR EXISTS (SELECT 1 FROM filing_journal WHERE job_id = job.id))))
 				AND NOT EXISTS (SELECT 1 FROM file WHERE item_id = item.id AND kind <> 'old'
 					AND (found IN (1, 2) AND kind = 'media' OR modified_at IS NULL OR library_id IN (`+placeholders(len(away))+`))),
 			COALESCE(? > 0 AND item.arrived_at < ?

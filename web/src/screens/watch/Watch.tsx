@@ -271,7 +271,11 @@ function Groups({ search }: { search: CardSearch }) {
   return (
     <div className="mb-4 grid min-w-0 gap-2">
       <div className="flex flex-wrap items-center gap-2">
-        <fieldset aria-label="Groups" className="flex min-w-0 flex-[1_1_24rem] gap-2 overflow-x-auto py-1">
+        {/* "relative" holds the chips' hidden words, which would widen the page of a phone. */}
+        <fieldset
+          aria-label="Groups"
+          className="relative flex min-w-0 flex-[1_1_24rem] gap-2 overflow-x-auto py-1"
+        >
           {chip("All")}
           {groups.map((g) => chip(g.name, g.id, false, g.unwatched))}
           {chip("Not in a group", "none", false, ungrouped.count)}

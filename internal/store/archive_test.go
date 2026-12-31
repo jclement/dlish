@@ -137,3 +137,19 @@ func TestArchiveDisplaced(t *testing.T) {
 		t.Fatal(gone)
 	}
 }
+
+// Fetching its subtitles keeps a video for that moment only.
+func TestArchiveReturnDuringWork(t *testing.T) {
+	s, c := openTest(t)
+	show, ids := keeping(t, s, Keep{Last: 2, Unwatched: true})
+	old := ids[4]
+	shelve(t, s, true, old)
+	change(t, s, `INSERT INTO job(item_id,kind,state,priority,site,attempt,run_after,error_class,error_text,error_detail,ytdlp_version,created_at,updated_at,lease_token,lease_until)
+		VALUES(?,'subtitles','running',0,'x',0,1,'','','','',1,1,'t',1)`, old)
+	shelve(t, s, false, old)
+	change(t, s, "UPDATE job SET state='done',lease_token=NULL,lease_until=NULL WHERE kind='subtitles'")
+	c.advance(25 * time.Hour)
+	if gone := expire(t, s, show.ID, nil, true); slices.Contains(gone, old) {
+		t.Fatal("lost a video that came back while its subtitles were fetched")
+	}
+}

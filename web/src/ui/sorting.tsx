@@ -271,7 +271,7 @@ export function GroupSheet({
               Not in a group
             </button>
           )}
-          <button type="button" className="btn btn-go" onClick={() => add(true)}>
+          <button type="button" className="btn" onClick={() => add(true)}>
             New group
           </button>
           {children}
