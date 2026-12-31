@@ -50,7 +50,12 @@ export function ShowPage({
 }
 
 function Head({ show }: { show: WatchShow }) {
-  const next = show.episodes.find((episode) => episode.item_id === show.next_id);
+  // Explicit playback here never adds archived episodes to autoplay.
+  const next = show.archived
+    ? (show.episodes.find((e) => e.position_seconds > 0) ??
+      show.episodes.find((e) => !e.watched) ??
+      show.episodes[0])
+    : show.episodes.find((episode) => episode.item_id === show.next_id);
   const visible = show.episodes.filter((e) => !e.archived);
   const unwatched = visible.filter((episode) => !episode.watched).length;
   const picture = show.fanart ?? next?.thumbnail ?? show.episodes[0]?.thumbnail;

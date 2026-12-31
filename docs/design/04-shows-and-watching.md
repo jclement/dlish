@@ -58,8 +58,10 @@ things and see what needs you. Watch is for what has arrived:
   A to archive, W to mark watched, S or right arrow to skip and U to undo. Putting the rest of
   a channel in that group takes a separate press.
 - **Archive** keeps a video or show out of the way, including future episodes of an archived
-  show. Subscriptions keep fetching. Limits skip archived videos, including when counting the
-  newest. Bringing them back protects what would otherwise be deleted at once. Search labels
+  show. Subscriptions still fetch new episodes. Archiving frees no slots for older downloads.
+  Limits ignore archived videos when deciding what to delete. Bringing them back protects
+  videos now over the limit even after the viewing grace period ends. When deleting a show,
+  archived episodes stay unless you tick them. Search labels
   archived results, and they still play. On a show, reveal archived episodes with a button.
 - Select several cards or use one card’s menu to group, archive, bring back or mark watched.
   Undo restores the earlier marks and playback position.

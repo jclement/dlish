@@ -487,6 +487,7 @@ export interface DeletePlan {
  * PlannedVideo is one video of a DeletePlan.
  */
 export interface PlannedVideo {
+  archived?: boolean;
   item_id: number /* int64 */;
   key: string; // tells it from another video that has its ID by the time of the answer
   title: string;

@@ -34,19 +34,26 @@ export function Watch({ words, search }: { words: string; search: CardSearch }) 
 
 function Front({ search }: { search: CardSearch }) {
   const front = useWatchFront();
-  const filtered = search.group || search.archived;
+  const groups = useGroups();
+  const filtered = search.group || search.archived || search.watched;
   const [last, ...started] = front.data?.started ?? [];
   const newest = front.data?.newest ?? [];
   if (front.isPending) return <Loading />;
   if (front.isError) return <LoadError error={front.error} retry={front.refetch} />;
   return (
     <>
-      {!filtered && !newest.length && (
-        <p className="max-w-[60ch]">
-          Nothing has arrived yet. <Link to="/">Paste a link on Home</Link>, and once it is downloaded you can
-          watch it here.
-        </p>
-      )}
+      <Groups search={search} />
+      {!filtered &&
+        !newest.length &&
+        groups.data &&
+        (groups.data.archive.count ? (
+          <p>Everything is in the Archive.</p>
+        ) : (
+          <p className="max-w-[60ch]">
+            Nothing has arrived yet. <Link to="/">Paste a link on Home</Link>, and once it is downloaded you
+            can watch it here.
+          </p>
+        ))}
       {!filtered && last && <GoOn card={last} others={started} />}
       {!filtered && newest.length > 0 && <Strip title="New" cards={newest} />}
       <Everything search={search} />
@@ -59,12 +66,10 @@ function GoOn({ card, others }: { card: WatchCard; others: WatchCard[] }) {
   const left = Math.max(1, Math.round((card.duration_seconds - card.position_seconds) / 60));
   return (
     <section aria-labelledby="go-on" className="mb-9">
-      <div className="float-right">
+      <div className="mb-3 flex items-center justify-between">
+        <h2 id="go-on">Continue watching</h2>
         <CardMenu card={card} />
       </div>
-      <h2 id="go-on" className="mb-3">
-        Continue watching
-      </h2>
       <CardLink card={card} className="grid gap-3 md:grid-cols-[2fr_1fr] md:items-end md:gap-6">
         <CardPicture card={card} sizes="(min-width: 761px) 66vw, 100vw" className="-mx-4 md:mx-0" />
         <span className="block md:pb-1">
@@ -131,7 +136,6 @@ function Everything({ search }: { search: CardSearch }) {
   const selection = useSelection(cards, cardKey);
   return (
     <section aria-labelledby="everything">
-      <Groups search={search} />
       <div className="mb-4 flex flex-wrap items-end gap-x-5 gap-y-3 border-t-2 border-ink pt-4">
         <div className="mr-auto">
           <h2 id="everything">Everything</h2>
@@ -147,9 +151,7 @@ function Everything({ search }: { search: CardSearch }) {
       ) : found.isError ? (
         <LoadError error={found.error} retry={found.refetch} />
       ) : total === 0 ? (
-        <p className="py-6">
-          {search.watched === "no" ? "You have watched everything here." : "Nothing matches these filters."}
-        </p>
+        <p className="py-6">Nothing matches these filters.</p>
       ) : (
         <ul className="grid grid-cols-2 gap-x-3 gap-y-5 md:grid-cols-3 md:gap-x-5 md:gap-y-7 lg:grid-cols-4">
           {cards.map((card) => (
@@ -253,10 +255,12 @@ function Groups({ search }: { search: CardSearch }) {
       className="btn shrink-0 rounded-full aria-pressed:bg-ink aria-pressed:text-bg"
     >
       <bdi className="max-w-[60vw] truncate">{label}</bdi>
-      {n !== undefined && (
+      {n !== undefined && n > 0 && (
         <span className="text-sm tabular-nums">
           {n}
-          <span className="sr-only">{archived ? " archived" : " unwatched"}</span>
+          <span className="sr-only">
+            {typeof id === "number" ? " unwatched" : n === 1 ? " card" : " cards"}
+          </span>
         </span>
       )}
     </button>
@@ -270,7 +274,7 @@ function Groups({ search }: { search: CardSearch }) {
         <fieldset aria-label="Groups" className="flex min-w-0 flex-[1_1_24rem] gap-2 overflow-x-auto py-1">
           {chip("All")}
           {groups.map((g) => chip(g.name, g.id, false, g.unwatched))}
-          {chip("Not in a group", "none", false, ungrouped.unwatched)}
+          {chip("Not in a group", "none", false, ungrouped.count)}
           {chip("Archive", undefined, true, archive.count)}
         </fieldset>
         <WatchSwitch value={search.watched} change={(watched) => change({ watched })} />

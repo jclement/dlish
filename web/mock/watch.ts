@@ -69,7 +69,16 @@ export class Watching {
         id,
         name,
         count: meta.total,
-        unwatched: data.reduce((n, c) => n + (c.unwatched ?? Number(!c.watched)), 0),
+        unwatched: data.reduce(
+          (n, c) =>
+            id > 0 &&
+            !c.episodes &&
+            c.show_key &&
+            this.shelves.get(`${c.library_id}:${c.show_key}`)?.group_id === id
+              ? n
+              : n + (c.unwatched ?? Number(!c.watched)),
+          0,
+        ),
       };
     };
     return {

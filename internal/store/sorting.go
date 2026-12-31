@@ -28,7 +28,7 @@ type Groups struct {
 func (s *Store) Groups(ctx context.Context, library int64) (Groups, error) {
 	var out Groups
 	rows, err := s.db.QueryContext(ctx, browseCards+`
- , totals AS (SELECT IIF(archived,-1,group_id) AS bucket, COUNT(*) AS n, SUM(unwatched) AS left
+ , totals AS (SELECT IIF(archived,-1,group_id) AS bucket, COUNT(*) AS n, SUM(IIF(counted_in_show,0,unwatched)) AS left
  FROM card GROUP BY bucket),
  names AS (SELECT id,name,place FROM video_group UNION ALL SELECT 0,'',0 UNION ALL SELECT -1,'',0)
  SELECT id,name,COALESCE(n,0),COALESCE(left,0) FROM names LEFT JOIN totals ON bucket=id ORDER BY place,id`, library, true)
@@ -113,7 +113,7 @@ func (s *Store) Sort(ctx context.Context, c SortChange) ([]SortState, error) {
 		if err != nil {
 			return err
 		}
-		returned := map[int64]bool{}
+		returned := returns{}
 		for _, next := range changes {
 			old, err := applySort(ctx, tx, next, returned)
 			if err != nil {
@@ -201,7 +201,7 @@ func sortTargets(ctx context.Context, tx *sql.Tx, c SortChange, now int64) ([]So
 	return changes, nil
 }
 
-func applySort(ctx context.Context, tx *sql.Tx, next SortState, returned map[int64]bool) (SortState, error) {
+func applySort(ctx context.Context, tx *sql.Tx, next SortState, returned returns) (SortState, error) {
 	old := SortState{ItemID: next.ItemID, LibraryID: next.LibraryID, Key: next.Key}
 	if next.GroupID == nil && next.ArchivedAt == nil && next.UpdatedAt == nil {
 		return old, ErrSort
@@ -253,13 +253,20 @@ func applySort(ctx context.Context, tx *sql.Tx, next SortState, returned map[int
 	if next.ItemID > 0 {
 		_, err = tx.ExecContext(ctx, `INSERT INTO shelf VALUES(?,?,?) ON CONFLICT(item_id) DO UPDATE SET group_id=excluded.group_id,archived_at=excluded.archived_at`, next.ItemID, nullID(newGroup), nullID(newArchive))
 		if archive != 0 && newArchive == 0 && subscription != 0 {
-			returned[subscription] = true
+			returned.note(subscription, next.ItemID)
 		}
 	} else {
 		_, err = tx.ExecContext(ctx, `INSERT INTO show_shelf VALUES(?,?,?,?) ON CONFLICT(library_id,series_key) DO UPDATE SET group_id=excluded.group_id,archived_at=excluded.archived_at`, next.LibraryID, next.Key, nullID(newGroup), nullID(newArchive))
 		if err == nil && archive != 0 && newArchive == 0 {
-			rows, e := tx.QueryContext(ctx, "SELECT DISTINCT show_id FROM item WHERE library_id=? AND series_key=? AND state='have' AND show_id IS NOT NULL", next.LibraryID, next.Key)
-			_, err = collect(rows, e, func(row scanner) (id int64, err error) { err = row.Scan(&id); returned[id] = true; return })
+			rows, e := tx.QueryContext(ctx, "SELECT show_id,id FROM item WHERE library_id=? AND series_key=? AND state='have' AND show_id IS NOT NULL", next.LibraryID, next.Key)
+			_, err = collect(rows, e, func(row scanner) (id int64, err error) {
+				var item int64
+				err = row.Scan(&id, &item)
+				if err == nil {
+					returned.note(id, item)
+				}
+				return
+			})
 		}
 	}
 	if errors.Is(translate(err), ErrInUse) {
@@ -268,21 +275,44 @@ func applySort(ctx context.Context, tx *sql.Tx, next SortState, returned map[int
 	return old, err
 }
 
-// A returned video may displace another one. Protect everything the
-// affected subscription would drop now, in the same transaction.
-func protectReturned(ctx context.Context, tx *sql.Tx, shows map[int64]bool, now time.Time) error {
-	for id := range shows {
+// returns lists the videos brought back, by subscription.
+type returns map[int64]map[int64]bool
+
+func (r returns) note(show, item int64) {
+	if r[show] == nil {
+		r[show] = map[int64]bool{}
+	}
+	r[show][item] = true
+}
+
+// Protect the videos coming back and any that they displace. Don't
+// claim unrelated videos that were already beyond the limit.
+func protectReturned(ctx context.Context, tx *sql.Tx, shows returns, now time.Time) error {
+	for id, returned := range shows {
 		show, err := scanShow(tx.QueryRowContext(ctx, "SELECT "+showColumns+" FROM show WHERE id=?", id))
 		if err != nil {
 			return err
 		}
-		spare, _, err := findSpare(ctx, tx, show, now, nil)
+		if show.Keep.IsZero() {
+			continue
+		}
+		videos, err := listHeld(ctx, tx, show, now, nil, returningVideos)
 		if err != nil {
 			return err
 		}
-		for _, one := range spare {
-			if err := execOne(ctx, tx, "UPDATE item SET asked=1 WHERE id=?", one.ItemID); err != nil {
-				return err
+		after, _ := beyond(videos, show.Keep.Last)
+		for i, v := range videos {
+			if returned[v.ItemID] {
+				videos[i].outsideLimit = true
+				videos[i].mayGo = false
+			}
+		}
+		before, _ := beyond(videos, show.Keep.Last)
+		for i, v := range videos {
+			if after[i] && !before[i] {
+				if err := execOne(ctx, tx, "UPDATE item SET asked=1 WHERE id=?", v.ItemID); err != nil {
+					return err
+				}
 			}
 		}
 	}

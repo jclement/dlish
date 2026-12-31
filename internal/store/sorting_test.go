@@ -201,7 +201,7 @@ func TestSortingAgeAndArrival(t *testing.T) {
 	must(t, err)
 	old, err := s.GetItem(ctx, ids[4])
 	must(t, err)
-	old.Media.PublishedAt = s.now().AddDate(0, 0, -4)
+	old.Media.PublishedAt = s.now().Add(time.Hour)
 	old.SeriesKey = kettle
 	room, err := s.HasRoom(ctx, show, old)
 	must(t, err)

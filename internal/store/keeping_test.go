@@ -565,7 +565,7 @@ func TestImportReleasedLimits(t *testing.T) {
 		}
 		// Found media alone already protects these rows. Clear asked above so
 		// the reference always sees the full listing, even with the faulty filter.
-		all, err := listHeld(t.Context(), s.db, show, s.now(), nil)
+		all, err := listHeld(t.Context(), s.db, show, s.now(), nil, deletingVideos)
 		must(t, err)
 		before := releasedDeletions(all, show.Keep.Last)
 		change(t, s, "UPDATE item SET asked=1 WHERE id IN (SELECT item_id FROM file WHERE found=1)")

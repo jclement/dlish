@@ -335,9 +335,12 @@ function Choices({
               <span>
                 {video.title}
                 <span className="block text-[13px] text-mute">
+                  {video.archived && <b>Archived </b>}
                   {video.wanted_by.length > 0
                     ? `Also wanted by ${listed(video.wanted_by)}`
-                    : "Someone added it by its own link"}
+                    : video.is_asked
+                      ? "Someone added it by its own link"
+                      : null}
                 </span>
               </span>
             </label>

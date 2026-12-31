@@ -956,12 +956,13 @@ export class World {
           .filter((show) => !ending.includes(show) && show !== this.subscriptionAt(item))
           .filter((show) => this.subscription(show, Number.POSITIVE_INFINITY).latest.includes(item))
           .map((show) => show.title),
+        archived: this.watching.archived(item),
         is_asked: this.pasted.has(item.id) && !picked.includes(item.id),
       };
       const [file] = item.files;
       if (file && this.changed.has(file.path)) plan.stays.push({ ...video, why: "changed" });
       else if (file && this.moved.has(file.path)) plan.stays.push({ ...video, why: "missing" });
-      else if (video.wanted_by.length || video.is_asked) plan.choose.push(video);
+      else if (video.archived || video.wanted_by.length || video.is_asked) plan.choose.push(video);
       else plan.goes.push(video);
     }
     plan.size_bytes = plan.goes.reduce((sum, video) => sum + video.size_bytes, 0);

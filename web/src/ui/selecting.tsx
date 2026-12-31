@@ -177,7 +177,12 @@ export function SelectionBar<T>({
         <div className={actions && !more ? "contents compact-actions" : "contents"}>
           {actions}
           {move}
-          <button type="button" className="btn btn-go" disabled={!picked.length} onClick={remove}>
+          <button
+            type="button"
+            className="btn btn-go order-2 max-md:ml-auto"
+            disabled={!picked.length}
+            onClick={remove}
+          >
             Delete
           </button>
         </div>

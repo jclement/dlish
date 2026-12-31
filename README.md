@@ -28,7 +28,8 @@ that Jellyfin reads without a plugin.
   always shows which rule matched and why.
 - **Organize Watch.** Sort videos and whole shows into groups without changing any files.
   Filter by watched or unwatched. Archive hides things from Watch and protects them from
-  subscription limits. Search still finds them, and you can play them or bring them back.
+  automatic deletion. When deleting a show, archived videos stay unless you tick them.
+  Search still finds them, and you can play them or bring them back.
 - **Move videos.** Open a library or show, or select videos in Watch and choose Move.
   Review the old and new paths before applying current names, current rules or a different library.
   The preview lists sidecars and show artwork too. Between libraries, leave room for a copy of

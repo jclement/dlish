@@ -386,9 +386,12 @@ its current episodes. The reply saves the fields changed on each row, including 
 position, so undoing a group change leaves later playback alone. A missing target rolls back
 the selection. Group IDs are never reused. Deleting a group clears only its memberships.
 
-Archived videos count only as evidence of listing order in `listHeld`. A limit cannot delete
-them or count them among the newest. Before bringing videos back, the transaction marks what
-would now expire as personally requested. Moving a show copies its marks in `RecordMove` and
+For download decisions archived videos still hold their places among the newest. For expiry
+they count only as evidence of listing order. Bringing videos back compares the limit before
+and after, ignoring unwatched status and the viewing grace period. Returned or displaced
+videos that would expire are marked as personally requested. Archived videos need an explicit
+tick in a deletion plan. Deleting the last copy clears the show's group and archive marks.
+Moving a show copies its marks in `RecordMove` and
 keeps the old ones until the last episode leaves. When two places merge, the destination
 group wins and either archive mark keeps the merged show safe.
 

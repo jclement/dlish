@@ -422,3 +422,28 @@ func TestChecksOfOneDiskWaitForEachOther(t *testing.T) {
 		t.Error("it waited for a disk that is known not to answer")
 	}
 }
+
+func TestDeleteShowKeepsArchivedUnlessTicked(t *testing.T) {
+	w := showWorld(t)
+	show, _ := w.addShow(w.channel("a", "b"), Pick{What: PickAll}, true)
+	w.start()
+	w.untilHave(show, "a", "b")
+	scope := store.Scope{Shows: []int64{show.ID}}
+	before := w.plan(scope)
+	id := before.Goes[0].ItemID
+	yes := true
+	_, err := w.store.Sort(t.Context(), store.SortChange{ItemIDs: []int64{id}, Archived: &yes})
+	w.must(err)
+	plan := w.plan(scope)
+	if len(plan.Choose) != 1 || plan.Choose[0].ItemID != id || len(plan.Goes) != 1 {
+		t.Fatal(plan)
+	}
+	if err = w.queue.StartDeletion(t.Context(), scope, yesTo(before)); !errors.Is(err, ErrNotAgreed) {
+		t.Fatal(err)
+	}
+	w.must(w.queue.StartDeletion(t.Context(), scope, yesTo(plan)))
+	w.untilDeleted()
+	if w.state(id) != model.ItemHave {
+		t.Fatal("lost archived video")
+	}
+}

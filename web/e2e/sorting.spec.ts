@@ -10,6 +10,18 @@ for (const keys of [false, true]) {
     try {
       const page = await context.newPage();
       await page.goto("/watch?mock=one-group");
+      const picture = page
+        .getByRole("link", { name: /Go on watching/ })
+        .locator("span")
+        .first();
+      await expect(picture).toHaveCSS("width", "360px");
+      const menu = page
+        .getByRole("region", { name: "Continue watching" })
+        .getByRole("button", { name: /More actions/ })
+        .first();
+      await menu.press("Enter");
+      await page.getByRole("dialog").getByRole("button", { name: "Close" }).tap();
+      await expect(menu).toBeFocused();
       await page.getByRole("link", { name: /Sort \d+ videos/ }).tap();
       const left = page.getByText(/^\d+ of \d+ left$/);
       const n = Number((await left.innerText()).split(" ")[0]);
@@ -22,7 +34,7 @@ for (const keys of [false, true]) {
       }
       await page.getByRole("link", { name: "Back to Watch" }).first().tap();
       await page.getByRole("button", { name: /^Weekend/ }).tap();
-      await page.getByRole("button", { name: "Unwatched" }).tap();
+      await page.getByRole("button", { name: "Unwatched", exact: true }).tap();
       await expect(page).toHaveURL(/watched=no/);
       const cards = page.getByRole("region", { name: "Everything" });
       await cards
@@ -36,7 +48,7 @@ for (const keys of [false, true]) {
         .first()
         .tap();
       await page.getByRole("dialog").getByRole("button", { name: "Bring back" }).tap();
-      await expect(page.getByRole("button", { name: /^Archive 0/ })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Archive", exact: true })).toBeVisible();
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
     } finally {
       await context.close();

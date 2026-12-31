@@ -48,6 +48,14 @@ type held struct {
 	outsideLimit bool // still evidence of whether the listing agrees with the dates
 }
 
+type limitUse int
+
+const (
+	deletingVideos limitUse = iota
+	downloadingVideo
+	returningVideos
+)
+
 // listHeld reads the videos of a show. One may go if nothing else wants it: it came from this
 // subscription, nobody asked for it, no other show does, and dlish itself wrote its files and noted when.
 // Subtitles that are only waited for do not keep it, but it stays while they are being fetched or filed.
@@ -57,17 +65,19 @@ type held struct {
 // A video requested by a person and found on disk (including an import)
 // takes no place in a subscription’s limit, even if the site lists it later.
 // An arrival from before the subscription, or before the video itself, was noted by a wrong clock.
-func listHeld(ctx context.Context, q querier, show Show, now time.Time, away []int64) ([]held, error) {
-	args := []any{show.Keep.Unwatched, now.Add(-justWatched).UnixMilli()}
+func listHeld(ctx context.Context, q querier, show Show, now time.Time, away []int64, use limitUse) ([]held, error) {
+	// When bringing things back, judge them as if they had been watched
+	// and the grace period were over. Keep the real clock for age limits.
+	args := []any{show.Keep.Unwatched || use == returningVideos, use == returningVideos, now.Add(-justWatched).UnixMilli()}
 	for _, id := range away {
 		args = append(args, id)
 	}
-	args = append(args, show.Keep.Days, now.AddDate(0, 0, -show.Keep.Days).UnixMilli(), show.ID, show.ID)
+	args = append(args, show.Keep.Days, now.AddDate(0, 0, -show.Keep.Days).UnixMilli(), use != downloadingVideo, show.ID, show.ID)
 	rows, err := q.QueryContext(ctx, `SELECT item.id, item.title, (SELECT COALESCE(SUM(size), 0) FROM file WHERE item_id = item.id AND kind <> 'old'), item.published_at,
 			(SELECT MAX(place) FROM show_entry WHERE show_id = show.id AND item_id = item.id) AS place,
 			item.show_id IS show.id AND item.asked = 0 AND item.created_at >= show.subscribed_at
 				AND (? OR EXISTS (SELECT 1 FROM watch WHERE item_id = item.id AND watched_at IS NOT NULL))
-				AND NOT EXISTS (SELECT 1 FROM watch WHERE item_id = item.id AND updated_at > ?)
+				AND (? OR NOT EXISTS (SELECT 1 FROM watch WHERE item_id = item.id AND updated_at > ?))
 				AND NOT EXISTS (SELECT 1 FROM show_entry WHERE item_id = item.id AND show_id <> show.id AND wanted = 1)
                 AND NOT EXISTS (SELECT 1 FROM refile WHERE item_id=item.id AND started=1 AND outcome='')
 				AND NOT EXISTS (SELECT 1 FROM job WHERE item_id = item.id AND state IN ('queued', 'running', 'waiting', 'needs_user')
@@ -77,8 +87,8 @@ func listHeld(ctx context.Context, q querier, show Show, now time.Time, away []i
 			COALESCE(? > 0 AND item.arrived_at < ?
 				AND item.arrived_at >= MAX(show.subscribed_at, item.created_at, COALESCE(item.published_at, 0)), 0),
 			item.asked = 1 AND EXISTS (SELECT 1 FROM file WHERE item_id = item.id AND kind = 'media' AND found = 1)
-				OR EXISTS (SELECT 1 FROM shelf WHERE item_id=item.id AND archived_at IS NOT NULL)
-				OR EXISTS (SELECT 1 FROM show_shelf WHERE library_id=item.library_id AND series_key=item.series_key AND archived_at IS NOT NULL)
+				OR (? AND (EXISTS (SELECT 1 FROM shelf WHERE item_id=item.id AND archived_at IS NOT NULL)
+				OR EXISTS (SELECT 1 FROM show_shelf WHERE library_id=item.library_id AND series_key=item.series_key AND archived_at IS NOT NULL)))
 		FROM show JOIN item ON item.id IN (SELECT item_id FROM show_entry WHERE show_id = ? AND wanted = 1)
 		WHERE show.id = ? AND item.state = 'have'
 		ORDER BY item.published_at DESC, place DESC, item.id`, args...)
@@ -173,7 +183,7 @@ func findSpare(ctx context.Context, q querier, show Show, now time.Time, away []
 	if show.Keep.IsZero() {
 		return nil, 0, nil
 	}
-	videos, err := listHeld(ctx, q, show, now, away)
+	videos, err := listHeld(ctx, q, show, now, away, deletingVideos)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -229,24 +239,21 @@ func (s *Store) Expire(ctx context.Context, showID int64, among []int64, useDays
 	return ids, nil
 }
 
-// HasRoom reports whether a subscription would keep a video once it is downloaded. A download that would
-// be deleted at once is not worth starting. It is as careful as findSpare: what a limit would not delete
-// has room.
+// HasRoom counts archived videos just as before archiving. Hiding one
+// must never open a place for an older download.
 func (s *Store) HasRoom(ctx context.Context, show Show, item Item) (bool, error) {
 	if show.Keep.Last <= 0 || !show.Keep.Unwatched || show.Paused || item.ShowID != show.ID {
 		return true, nil
 	}
 	one := held{mayGo: true, published: sql.NullInt64{Int64: item.Media.PublishedAt.UnixMilli(), Valid: !item.Media.PublishedAt.IsZero()}}
-	var protected bool
-	err := s.db.QueryRowContext(ctx, `SELECT item.created_at < show.subscribed_at
-		OR EXISTS (SELECT 1 FROM shelf WHERE item_id=item.id AND archived_at IS NOT NULL)
-		OR EXISTS (SELECT 1 FROM show_shelf WHERE library_id=item.library_id AND series_key=COALESCE(item.series_key,?) AND archived_at IS NOT NULL),
+	var isEarlier bool
+	err := s.db.QueryRowContext(ctx, `SELECT item.created_at < show.subscribed_at,
 		(SELECT MAX(place) FROM show_entry WHERE show_id = show.id AND item_id = item.id)
-		FROM show JOIN item ON item.id = ? WHERE show.id = ?`, item.SeriesKey, item.ID, show.ID).Scan(&protected, &one.place)
+		FROM show JOIN item ON item.id = ? WHERE show.id = ?`, item.ID, show.ID).Scan(&isEarlier, &one.place)
 	if err != nil {
 		return false, fmt.Errorf("finding the place of item %d: %w", item.ID, err)
 	}
-	videos, err := listHeld(ctx, s.db, show, s.now(), nil)
+	videos, err := listHeld(ctx, s.db, show, s.now(), nil, downloadingVideo)
 	if err != nil {
 		return false, fmt.Errorf("counting newer videos of show %d: %w", show.ID, err)
 	}
@@ -255,7 +262,7 @@ func (s *Store) HasRoom(ctx context.Context, show Show, item Item) (bool, error)
 		videos[i].isOld = false // only the number counts here
 	}
 	goes, _ := beyond(videos, show.Keep.Last)
-	return protected || !goes[len(goes)-1], nil
+	return isEarlier || !goes[len(goes)-1], nil
 }
 
 // ShowsWanting returns the shows that want an item, rather than only list it.
@@ -295,8 +302,17 @@ func (s *Store) bury(ctx context.Context, tx *sql.Tx, id int64) error {
 	if _, err := tx.ExecContext(ctx, "DELETE FROM watch WHERE item_id = ?", id); err != nil {
 		return err
 	}
-	return execOne(ctx, tx, "UPDATE item SET state = 'deleted', updated_at = ? WHERE id = ? AND state <> 'deleted'",
-		s.now().UnixMilli(), id)
+	if err := execOne(ctx, tx, "UPDATE item SET state = 'deleted', updated_at = ? WHERE id = ? AND state <> 'deleted'",
+		s.now().UnixMilli(), id); err != nil {
+		return err
+	}
+	// Folder reservations survive deletion. A later show at that place
+	// must not inherit the old show's archive or group.
+	_, err := tx.ExecContext(ctx, `DELETE FROM show_shelf
+		WHERE (library_id,series_key)=(SELECT library_id,series_key FROM item WHERE id=?)
+		AND NOT EXISTS (SELECT 1 FROM item i WHERE i.library_id=show_shelf.library_id
+			AND i.series_key=show_shelf.series_key AND `+hasCopy+`)`, id)
+	return err
 }
 
 // BuriedItems returns the videos with files on record that are to be deleted: deleted ones, and those that still have

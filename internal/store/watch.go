@@ -89,11 +89,11 @@ const browseCards = `WITH on_disk AS (` + onDisk + ` AND (?1 = 0 OR i.library_id
 	card AS (
 		SELECT id, library_id, series_key, title, channel, season, episode, duration_ms, published_at, NULL AS folder,
 			updated_at AS arrived, position_ms, watched, 1 AS episodes, NOT watched AS unwatched, title AS sort_title,
-			video_group AS group_id, archived, show_archived
+			video_group AS group_id, archived, show_archived, folder IS NOT NULL AND video_group=show_group AND NOT archived AS counted_in_show
 		FROM on_disk WHERE folder IS NULL OR (archived AND NOT show_archived) OR (?2 AND video_group > 0 AND NOT archived)
 		UNION ALL
 		SELECT id, library_id, series_key, title, channel, season, episode, SUM(duration_ms), published_at, folder,
-			MAX(updated_at), 0, SUM(watched) = COUNT(*), COUNT(*), SUM(NOT watched), folder, show_group, archived, show_archived
+			MAX(updated_at), 0, SUM(watched) = COUNT(*), COUNT(*), SUM(NOT watched), folder, show_group, archived, show_archived, 0
 		FROM on_disk WHERE folder IS NOT NULL AND archived = show_archived GROUP BY library_id, series_key)
 	`
 

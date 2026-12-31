@@ -50,11 +50,12 @@ type Candidate struct {
 	// WantedBy names other shows that want it as well.
 	WantedBy []string
 	// IsAsked is set if it is in a show that goes as a whole, but a person had asked for this very video.
-	IsAsked bool
+	IsAsked  bool
+	Archived bool // includes an episode of an archived show
 }
 
 // NeedsChoice reports whether the video goes only if a person says so for it.
-func (c Candidate) NeedsChoice() bool { return len(c.WantedBy) > 0 || c.IsAsked }
+func (c Candidate) NeedsChoice() bool { return len(c.WantedBy) > 0 || c.IsAsked || c.Archived }
 
 // FindDoom says what a scope covers now.
 func (s *Store) FindDoom(ctx context.Context, scope Scope) (Doom, error) {
@@ -187,7 +188,9 @@ func candidates(ctx context.Context, q querier, items, shows []int64, places []S
 					AND (i.id NOT IN (SELECT id FROM picked) OR s.id IS NOT i.show_id AND (i.show_id IS NOT NULL OR s.source <> 'channel'))),
 			-- A show of nothing but pasted videos has no others to tell them from. All of a list downloaded once was asked for.
 			i.asked = 1 AND i.id NOT IN (SELECT id FROM picked) AND EXISTS (SELECT 1 FROM whole)
-				AND (i.show_id IS NULL OR EXISTS (SELECT 1 FROM show s WHERE s.id = i.show_id AND s.subscribed = 1))
+				AND (i.show_id IS NULL OR EXISTS (SELECT 1 FROM show s WHERE s.id = i.show_id AND s.subscribed = 1)),
+			EXISTS(SELECT 1 FROM shelf WHERE item_id=i.id AND archived_at IS NOT NULL)
+				OR EXISTS(SELECT 1 FROM show_shelf WHERE library_id=i.library_id AND series_key=i.series_key AND archived_at IS NOT NULL)
 		FROM covered JOIN item i ON i.id = covered.id
 		LEFT JOIN job ON job.item_id = i.id AND job.kind = '`+JobDownload+`' AND job.state IN `+openJobs+`
 		WHERE `+hasCopy+` OR job.id IS NOT NULL
@@ -199,7 +202,7 @@ func scanCandidate(row scanner) (one Candidate, err error) {
 	var published sql.NullInt64
 	var wantedBy string
 	if err := row.Scan(&one.ItemID, &one.Title, &one.Bytes, &published, &one.Key, &one.LibraryID, &one.State, &one.IsRecorded,
-		&one.IsQueued, &one.IsFiling, &wantedBy, &one.IsAsked); err != nil {
+		&one.IsQueued, &one.IsFiling, &wantedBy, &one.IsAsked, &one.Archived); err != nil {
 		return one, err
 	}
 	one.PublishedAt = fromMillis(published)

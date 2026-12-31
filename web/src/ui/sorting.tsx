@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { request } from "../api/client";
 import type { DeleteScope, SortRequest, VideoGroup, VideoGroups, WatchCard } from "../api/gen/api";
 import { type CardSearch, watchKey } from "../api/watch";
@@ -78,8 +78,11 @@ export function WatchSwitch({
 
 export function Sheet({ title, close, children }: { title: string; close: () => void; children: ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    if (!ref.current?.open) ref.current?.showModal();
+  useLayoutEffect(() => {
+    const dialog = ref.current;
+    dialog?.showModal();
+    // Close before React removes the dialog, so focus returns to its opener.
+    return () => dialog?.close();
   }, []);
   return (
     <dialog ref={ref} aria-label={title} className="sheet" onCancel={close}>
@@ -101,8 +104,12 @@ export function GroupSheet({
   close,
   create = false,
   selected,
+  title,
+  children,
 }: {
-  choose?: (id: number) => void;
+  title?: string;
+  children?: ReactNode;
+  choose?: (id: number, name: string) => void;
   close: () => void;
   create?: boolean;
   selected?: number;
@@ -111,6 +118,7 @@ export function GroupSheet({
   const client = useQueryClient();
   const [editing, edit] = useState<VideoGroup>();
   const [name, setName] = useState("");
+  const [deleting, setDeleting] = useState(false);
   const [adding, add] = useState(create);
   const save = useMutation({
     mutationFn: async ({
@@ -125,9 +133,10 @@ export function GroupSheet({
     onSettled: () => client.invalidateQueries({ queryKey: [...watchKey, "groups"] }),
     onSuccess: (group, { method }) => {
       if (method === "POST" && choose) {
-        choose(group.id);
+        choose(group.id, group.name);
         return;
       }
+      setDeleting(false);
       edit(undefined);
       setName("");
       add(false);
@@ -143,11 +152,40 @@ export function GroupSheet({
   };
   return (
     <Sheet
-      title={adding ? "New group" : editing ? "Rename group" : choose ? "Group" : "Groups"}
+      title={
+        adding
+          ? "New group"
+          : deleting
+            ? "Delete group?"
+            : editing
+              ? "Rename group"
+              : choose
+                ? (title ?? "Group")
+                : "Groups"
+      }
       close={close}
     >
       {(error || save.error) && <p role="alert">{(error ?? save.error)?.message}</p>}
-      {adding || editing ? (
+      {deleting && editing ? (
+        <>
+          <p>
+            Delete <bdi>{editing.name}</bdi>?{" "}
+            {editing.count === 1 ? "1 video or show" : `${editing.count} videos and shows`} on Watch will lose
+            this group. Archived members will lose it too. All files stay.
+          </p>
+          <button type="button" className="btn" disabled={save.isPending} onClick={() => setDeleting(false)}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={save.isPending}
+            onClick={() => save.mutate({ method: "DELETE", path: `/groups/${editing.id}` })}
+          >
+            Yes, delete group
+          </button>
+        </>
+      ) : adding || editing ? (
         <form
           className="grid gap-3"
           onSubmit={(e) => {
@@ -181,7 +219,7 @@ export function GroupSheet({
                 type="button"
                 className="btn"
                 disabled={save.isPending}
-                onClick={() => save.mutate({ method: "DELETE", path: `/groups/${editing.id}` })}
+                onClick={() => setDeleting(true)}
               >
                 Delete group
               </button>
@@ -199,7 +237,7 @@ export function GroupSheet({
                 className="btn min-w-0 flex-1 py-2 [overflow-wrap:anywhere] aria-pressed:bg-ink aria-pressed:text-bg"
                 aria-pressed={choose ? selected === g.id : undefined}
                 onClick={() => {
-                  if (choose) choose(g.id);
+                  if (choose) choose(g.id, g.name);
                   else {
                     edit(g);
                     setName(g.name);
@@ -224,13 +262,19 @@ export function GroupSheet({
             </div>
           ))}
           {choose && (
-            <button type="button" className="btn" onClick={() => choose(0)}>
+            <button
+              type="button"
+              className="btn aria-pressed:bg-ink aria-pressed:text-bg"
+              aria-pressed={selected === 0}
+              onClick={() => choose(0, "")}
+            >
               Not in a group
             </button>
           )}
           <button type="button" className="btn btn-go" onClick={() => add(true)}>
             New group
           </button>
+          {children}
         </>
       )}
     </Sheet>
@@ -249,6 +293,7 @@ export function SortActions({
   group,
   done,
   insideShow = false,
+  menuTitle,
 }: {
   scope: DeleteScope;
   archived?: boolean;
@@ -256,15 +301,13 @@ export function SortActions({
   group?: number;
   done?: () => void;
   insideShow?: boolean;
+  menuTitle?: string;
 }) {
   const [open, setOpen] = useState(false);
   const { apply, busy } = useSort(done);
   const disabled = busy || (!scope.item_ids?.length && !scope.shows?.length);
-  return (
+  const marks = (
     <>
-      <button type="button" className="btn group-action" disabled={disabled} onClick={() => setOpen(true)}>
-        Group
-      </button>
       {watched !== undefined && (
         <button
           type="button"
@@ -272,7 +315,7 @@ export function SortActions({
           disabled={disabled}
           onClick={() => apply({ scope, watched: !watched })}
         >
-          {watched ? "Not watched" : "Watched"}
+          {watched ? "Mark as not watched" : "Mark as watched"}
         </button>
       )}
       {insideShow ? (
@@ -287,6 +330,25 @@ export function SortActions({
           {archived ? "Bring back" : "Archive"}
         </button>
       )}
+    </>
+  );
+  if (menuTitle !== undefined && done)
+    return (
+      <GroupSheet
+        title={menuTitle}
+        selected={group ?? 0}
+        close={done}
+        choose={(group_id) => apply({ scope, group_id })}
+      >
+        {marks}
+      </GroupSheet>
+    );
+  return (
+    <>
+      <button type="button" className="btn group-action" disabled={disabled} onClick={() => setOpen(true)}>
+        Group
+      </button>
+      {marks}
       {open && (
         <GroupSheet
           selected={group}
@@ -315,16 +377,15 @@ export function CardMenu({ card }: { card: WatchCard }) {
         •••
       </button>
       {open && (
-        <Sheet title={card.title} close={() => setOpen(false)}>
-          <SortActions
-            scope={cardScope(card)}
-            archived={card.archived}
-            insideShow={card.show_archived && !card.episodes}
-            group={card.group_id}
-            watched={card.watched}
-            done={() => setOpen(false)}
-          />
-        </Sheet>
+        <SortActions
+          menuTitle={card.title}
+          scope={cardScope(card)}
+          archived={card.archived}
+          insideShow={card.show_archived && !card.episodes}
+          group={card.group_id}
+          watched={card.watched}
+          done={() => setOpen(false)}
+        />
       )}
     </>
   );

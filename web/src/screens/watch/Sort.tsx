@@ -46,11 +46,11 @@ export function SortPage({ library }: { library?: number }) {
   );
 }
 
-type Offer = { others: WatchCard[]; group_id: number; channel: string };
-type Step = { cards: WatchCard[]; undo?: SortRequest; message: string; offer?: Offer };
+type Offer = { key: string; group_id: number; name: string; channel: string };
+type Step = { previous?: Step; removed: WatchCard[]; undo?: SortRequest; message: string; offer?: Offer };
 function Deck({ initial, groups }: { initial: WatchCard[]; groups: VideoGroup[] }) {
   const client = useQueryClient();
-  const [total] = useState(initial.length);
+  const [order] = useState(initial);
   const [cards, setCards] = useState(initial);
   const [first] = cards;
   const [step, setStep] = useState<Step>();
@@ -58,41 +58,43 @@ function Deck({ initial, groups }: { initial: WatchCard[]; groups: VideoGroup[] 
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
   const offer = step?.offer;
-  async function act(body?: SortRequest, also = false, undo = false) {
+  const others = offer ? cards.filter((c) => !isShow(c) && c.channel_key === offer.key) : [];
+  async function act(
+    body?: SortRequest,
+    { also, undo, name }: { also?: boolean; undo?: boolean; name?: string } = {},
+  ) {
     if (busy) return;
     setBusy(true);
     setProblem("");
     try {
       const previous = body ? await request<SortRequest>("PUT", "/watch/sort", body) : undefined;
       if (undo && step) {
-        setCards(step.cards);
-        setStep(undefined);
+        // Keep only the cards removed at each step, in case a channel was scattered through the list.
+        const remaining = new Set([...cards, ...step.removed]);
+        setCards(order.filter((c) => remaining.has(c)));
+        setStep(step.previous);
         return;
       }
       if (!first) return;
-      const next = also ? cards.filter((c) => !offer?.others.includes(c)) : cards.slice(1);
-      const others =
-        body?.group_id && first.channel_key && first.channel && !isShow(first) && !also
-          ? next.filter((c) => !isShow(c) && c.channel_key === first.channel_key)
-          : [];
+      const removed = also ? others : [first];
+      const gone = new Set(removed);
       setStep({
-        cards,
+        previous: step,
+        removed,
         undo: previous,
-        message: also
-          ? "Grouped the other videos."
+        message: name
+          ? `In ${name}.`
           : !body
             ? "Skipped."
             : body.archived
               ? "Archived."
-              : body.watched
-                ? "Marked as watched."
-                : "Grouped.",
+              : "Marked as watched.",
         offer:
-          others.length && body?.group_id
-            ? { others, channel: first.channel, group_id: body.group_id }
+          !also && name && body?.group_id && first.channel_key && first.channel && !isShow(first)
+            ? { key: first.channel_key, name, channel: first.channel, group_id: body.group_id }
             : undefined,
       });
-      setCards(next);
+      setCards(cards.filter((c) => !gone.has(c)));
     } catch (e) {
       setProblem((e as Error).message);
     } finally {
@@ -100,9 +102,9 @@ function Deck({ initial, groups }: { initial: WatchCard[]; groups: VideoGroup[] 
       if (body) void client.invalidateQueries({ queryKey: watchKey });
     }
   }
-  function choose(group_id: number) {
+  function choose(group_id: number, name: string) {
     add(false);
-    if (first) void act({ scope: cardScope(first), group_id });
+    if (first) void act({ scope: cardScope(first), group_id }, { name });
   }
   function mark(part: SortRequest) {
     if (first) void act({ scope: cardScope(first), ...part });
@@ -122,9 +124,9 @@ function Deck({ initial, groups }: { initial: WatchCard[]; groups: VideoGroup[] 
         return;
       const key = e.key.toLowerCase();
       const group = groups[Number(key) - 1];
-      if (key === "u" && step) void act(step.undo, false, true);
+      if (key === "u" && step) void act(step.undo, { undo: true });
       else if (!first) return;
-      else if (group && /^[1-9]$/.test(key)) choose(group.id);
+      else if (group && /^[1-9]$/.test(key)) choose(group.id, group.name);
       else if (key === "n") add(true);
       else if (key === "a") mark({ archived: true });
       else if (key === "w") mark({ watched: true });
@@ -139,7 +141,7 @@ function Deck({ initial, groups }: { initial: WatchCard[]; groups: VideoGroup[] 
     <div className="grid min-w-0 gap-3">
       <div className="flex min-h-11 flex-wrap items-center justify-between gap-2" role="status">
         <strong>
-          {cards.length} of {total} left
+          {cards.length} of {order.length} left
         </strong>
         {step && (
           <span>
@@ -148,7 +150,7 @@ function Deck({ initial, groups }: { initial: WatchCard[]; groups: VideoGroup[] 
               type="button"
               className="btn btn-text"
               disabled={busy}
-              onClick={() => act(step.undo, false, true)}
+              onClick={() => act(step.undo, { undo: true })}
             >
               Undo
             </button>
@@ -156,18 +158,6 @@ function Deck({ initial, groups }: { initial: WatchCard[]; groups: VideoGroup[] 
         )}
       </div>
       {problem && <p role="alert">{problem}</p>}
-      {offer && (
-        <button
-          type="button"
-          className="btn py-2 [overflow-wrap:anywhere]"
-          disabled={busy}
-          onClick={() =>
-            act({ scope: { item_ids: offer.others.map((c) => c.item_id) }, group_id: offer.group_id }, true)
-          }
-        >
-          Also {offer.others.length} more from {offer.channel}
-        </button>
-      )}
       {first ? (
         <>
           <CardPicture card={first} sizes="640px" />
@@ -188,7 +178,7 @@ function Deck({ initial, groups }: { initial: WatchCard[]; groups: VideoGroup[] 
                 type="button"
                 className="btn min-w-0 py-2 [overflow-wrap:anywhere]"
                 key={g.id}
-                onClick={() => choose(g.id)}
+                onClick={() => choose(g.id, g.name)}
               >
                 {i < 9 && <kbd className="text-sm text-mute">{i + 1}</kbd>}
                 <bdi>{g.name}</bdi>
@@ -201,14 +191,30 @@ function Deck({ initial, groups }: { initial: WatchCard[]; groups: VideoGroup[] 
               Archive
             </button>
             <button className="btn" type="button" onClick={() => mark({ watched: true })}>
-              Watched
+              Mark as watched
             </button>
             <button className="btn" type="button" onClick={() => act()}>
               Skip
             </button>
           </fieldset>
+          {offer && others.length > 0 && (
+            <button
+              type="button"
+              className="btn py-2 [overflow-wrap:anywhere]"
+              disabled={busy}
+              onClick={() =>
+                act(
+                  { scope: { item_ids: others.map((c) => c.item_id) }, group_id: offer.group_id },
+                  { also: true, name: offer.name },
+                )
+              }
+            >
+              Also {others.length} more from {offer.channel}
+            </button>
+          )}
+
           <p className="hidden text-sm text-mute md:block">
-            1–9 Group · N New group · A Archive · W Watched · S or → Skip · U Undo
+            1–9 Group · N New group · A Archive · W Mark as watched · S or → Skip · U Undo
           </p>
           {adding && <GroupSheet create choose={choose} close={() => add(false)} />}
         </>
