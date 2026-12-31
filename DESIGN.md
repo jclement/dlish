@@ -372,6 +372,26 @@ video goes the way above.
 - **Checks of one disk take turns** (`checkLibrary`). A check that meets another waits for it, so that a busy
   disk is not taken for a dead one.
 
+## How Watch stays organized
+
+Migration 0010 keeps group and archive marks beside `watch`, in `shelf` for a video and
+`show_shelf` for a library and series key. A show mark covers future episodes. An episode
+can have a group of its own without leaving its show. Either archive mark hides a video.
+`onDisk` still uses the covering `item_browse` index. Only the quick sorter looks up channel
+IDs for its page of single videos, after browsing. Search and direct playback include archived
+videos. Continue, new arrivals and the choice of what plays next leave them out.
+
+`Store.Sort` applies one selection in one transaction. Only watched changes expand a show to
+its current episodes. The reply saves the fields changed on each row, including watch times and
+position, so undoing a group change leaves later playback alone. A missing target rolls back
+the selection. Group IDs are never reused. Deleting a group clears only its memberships.
+
+Archived videos count only as evidence of listing order in `listHeld`. A limit cannot delete
+them or count them among the newest. Before bringing videos back, the transaction marks what
+would now expire as personally requested. Moving a show copies its marks in `RecordMove` and
+keeps the old ones until the last episode leaves. When two places merge, the destination
+group wins and either archive mark keeps the merged show safe.
+
 ## How a video plays
 
 `GET /items/{id}/playback` lists up to three ways to play a video, cheapest first. The page asks its

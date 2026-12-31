@@ -612,7 +612,12 @@ func (q *Queue) reasonsAgainst(r *run, shows []store.Show) (map[int64]store.Left
 		if len(shows) > 1 {
 			continue
 		}
-		hasRoom, err := q.Store.HasRoom(r.ctx, show, r.item)
+		// The first check precedes allocation of an episode number.
+		item := r.item
+		if item.SeriesKey == "" {
+			item.SeriesKey = filing.Request{Media: item.Media, Playlist: &show.Listing}.SeriesKey()
+		}
+		hasRoom, err := q.Store.HasRoom(r.ctx, show, item)
 		if err != nil {
 			return nil, err
 		}

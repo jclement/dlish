@@ -401,8 +401,12 @@ func (s *Store) searchShows(ctx context.Context, words, match string) ([]Card, e
 	if err != nil {
 		return nil, err
 	}
+	archived, _, err := s.ListCards(ctx, CardQuery{Limit: -1, Archived: true})
+	if err != nil {
+		return nil, err
+	}
 	folded := strings.ToLower(strings.TrimSpace(words))
-	for _, card := range cards {
+	for _, card := range append(cards, archived...) {
 		if card.SeriesKey == "" {
 			continue
 		}

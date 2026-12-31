@@ -8,6 +8,7 @@ for (const colorScheme of ["dark", "light"] as const) {
     await page.goto("/watch?mock=normal");
     await page.getByRole("region", { name: "Everything" }).getByRole("button", { name: "Select" }).click();
     await page.getByRole("checkbox", { name: "Otter & Bean" }).check();
+    await page.getByRole("button", { name: "More", exact: true }).click();
     const open = page.getByRole("button", { name: "Move", exact: true });
     await open.focus();
     await page.keyboard.press("Enter");

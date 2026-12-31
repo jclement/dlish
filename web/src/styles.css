@@ -227,6 +227,15 @@
       padding-bottom: 76px;
     }
   }
+  @media (width < 48rem) {
+    .compact-actions > button:not(.group-action),
+    .compact-actions > span {
+      display: none;
+    }
+    body:has(.selection-bar [aria-expanded="true"]) {
+      padding-bottom: 176px;
+    }
+  }
   @media (width < 30rem) {
     body:has(.selection-bar) {
       padding-bottom: 60px;

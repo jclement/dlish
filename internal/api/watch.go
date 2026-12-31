@@ -28,7 +28,7 @@ const (
 )
 
 func showCard(card store.Card) WatchCard {
-	shown := WatchCard{
+	shown := WatchCard{GroupID: card.GroupID, Archived: card.Archived, ShowArchived: card.ShowArchived,
 		ItemID: card.ItemID, LibraryID: card.LibraryID, ShowKey: card.SeriesKey, Title: card.Title, Channel: card.Channel,
 		Season: card.Season, Episode: card.Episode, DurationSeconds: int64(card.Duration.Seconds()), ArrivedAt: card.ArrivedAt,
 		PositionSeconds: int64(card.Position.Seconds()), Watched: card.Watched,
@@ -68,6 +68,25 @@ func (s *Server) getWatchCards(_ http.ResponseWriter, r *http.Request) (any, err
 	if query.LibraryID, err = libraryNumber(asked); err != nil {
 		return nil, err
 	}
+	switch asked.Get("watched") {
+	case "yes":
+		query.Watched = true
+		query.Unwatched = false
+	case "no":
+		query.Unwatched = true
+	case "":
+	default:
+		return nil, invalid("Choose yes or no for watched.")
+	}
+	query.Archived = asked.Get("archived") == "true"
+	if group := asked.Get("group"); group == "none" {
+		query.Ungrouped = true
+	} else if group != "" {
+		query.GroupID, err = strconv.ParseInt(group, 10, 64)
+		if err != nil || query.GroupID <= 0 {
+			return nil, invalid("Choose a group.")
+		}
+	}
 	switch query.Order {
 	case "", store.NewestFirst, store.ByTitle, store.LongestFirst:
 	default:
@@ -78,6 +97,15 @@ func (s *Server) getWatchCards(_ http.ResponseWriter, r *http.Request) (any, err
 		return nil, err
 	}
 	shown := showCards(cards)
+	if query.Ungrouped && asked.Get("channels") == "true" {
+		keys, err := s.Store.SortChannels(r.Context(), cards)
+		if err != nil {
+			return nil, err
+		}
+		for i := range shown {
+			shown[i].ChannelKey = keys[shown[i].ItemID]
+		}
+	}
 	for i, card := range cards {
 		if card.SeriesKey != "" {
 			shown[i].Episodes, shown[i].Unwatched = card.Count, card.Unwatched
@@ -120,7 +148,7 @@ func (s *Server) getShow(_ http.ResponseWriter, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	shown := WatchShow{LibraryID: show.LibraryID, Key: show.SeriesKey, Title: show.Title, Episodes: showCards(show.Episodes), NextID: show.NextID}
+	shown := WatchShow{GroupID: show.GroupID, Archived: show.Archived, LibraryID: show.LibraryID, Key: show.SeriesKey, Title: show.Title, Episodes: showCards(show.Episodes), NextID: show.NextID}
 	library, err := s.Store.GetLibrary(r.Context(), show.LibraryID)
 	if err != nil {
 		return nil, err

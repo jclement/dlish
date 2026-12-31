@@ -26,20 +26,22 @@ const (
 
 // Card is one thing to choose on a page: a single video, or a show with its newest episode.
 type Card struct {
-	ItemID    int64 // the video, or a show's newest episode
-	LibraryID int64
-	SeriesKey string // empty for a single video
-	Title     string
-	Channel   string
-	Season    int // of an episode
-	Episode   int
-	Duration  time.Duration
-	Published time.Time
-	ArrivedAt time.Time
-	Position  time.Duration
-	Watched   bool
-	Count     int // episodes on disk; 1 for a single video
-	Unwatched int
+	GroupID                int64
+	Archived, ShowArchived bool
+	ItemID                 int64 // the video, or a show's newest episode
+	LibraryID              int64
+	SeriesKey              string // empty for a single video
+	Title                  string
+	Channel                string
+	Season                 int // of an episode
+	Episode                int
+	Duration               time.Duration
+	Published              time.Time
+	ArrivedAt              time.Time
+	Position               time.Duration
+	Watched                bool
+	Count                  int // episodes on disk; 1 for a single video
+	Unwatched              int
 }
 
 // CardOrder is how cards are sorted.
@@ -59,21 +61,41 @@ var cardOrders = map[CardOrder]string{
 
 // CardQuery selects cards. Zero values do not filter.
 type CardQuery struct {
-	LibraryID int64
-	Unwatched bool
-	Order     CardOrder // empty means NewestFirst
-	Offset    int
-	Limit     int
+	LibraryID                    int64
+	Unwatched                    bool
+	Watched, Archived, Ungrouped bool
+	GroupID                      int64
+	Order                        CardOrder // empty means NewestFirst
+	Offset                       int
+	Limit                        int
 }
 
 // onDisk is every video that can be watched. folder is set for an episode of a show.
 const onDisk = `SELECT i.id, i.library_id, i.series_key, i.title, i.channel, i.season, i.episode, i.duration_ms, i.published_at,
-	i.updated_at, COALESCE(w.position_ms, 0) AS position_ms, w.watched_at IS NOT NULL AS watched, w.updated_at AS seen_at, f.folder
+	i.updated_at, COALESCE(w.position_ms, 0) AS position_ms, w.watched_at IS NOT NULL AS watched, w.updated_at AS seen_at, f.folder,
+	COALESCE(v.group_id,0) AS video_group, COALESCE(g.group_id,0) AS show_group,
+	g.archived_at IS NOT NULL AS show_archived, v.archived_at IS NOT NULL OR g.archived_at IS NOT NULL AS archived
 	FROM item i LEFT JOIN watch w ON w.item_id = i.id
 	LEFT JOIN show_folder f ON f.library_id = i.library_id AND f.series_key = i.series_key
+	LEFT JOIN shelf v ON v.item_id=i.id
+	LEFT JOIN show_shelf g ON g.library_id=i.library_id AND g.series_key=i.series_key
 	WHERE i.state = 'have' AND i.library_id IS NOT NULL`
 
 const cardColumns = `id, library_id, IIF(folder IS NULL, NULL, series_key), title, channel, season, episode, duration_ms, published_at, folder`
+
+// A grouped episode gets a card of its own only inside its group. In the
+// archive, episodes hidden with a whole show stay together under that show.
+const browseCards = `WITH on_disk AS (` + onDisk + ` AND (?1 = 0 OR i.library_id = ?1)),
+	card AS (
+		SELECT id, library_id, series_key, title, channel, season, episode, duration_ms, published_at, NULL AS folder,
+			updated_at AS arrived, position_ms, watched, 1 AS episodes, NOT watched AS unwatched, title AS sort_title,
+			video_group AS group_id, archived, show_archived
+		FROM on_disk WHERE folder IS NULL OR (archived AND NOT show_archived) OR (?2 AND video_group > 0 AND NOT archived)
+		UNION ALL
+		SELECT id, library_id, series_key, title, channel, season, episode, SUM(duration_ms), published_at, folder,
+			MAX(updated_at), 0, SUM(watched) = COUNT(*), COUNT(*), SUM(NOT watched), folder, show_group, archived, show_archived
+		FROM on_disk WHERE folder IS NOT NULL AND archived = show_archived GROUP BY library_id, series_key)
+	`
 
 // ListCards returns one page of shows and single videos, and how many there are on all pages.
 func (s *Store) ListCards(ctx context.Context, query CardQuery) (cards []Card, total int, err error) {
@@ -82,18 +104,12 @@ func (s *Store) ListCards(ctx context.Context, query CardQuery) (cards []Card, t
 		return nil, 0, fmt.Errorf("listing cards: there is no order %q", query.Order)
 	}
 	// With one MAX and no MIN, SQLite takes the other columns from the row that has it: the newest episode.
-	rows, err := s.db.QueryContext(ctx, `WITH on_disk AS (`+onDisk+` AND (?1 = 0 OR i.library_id = ?1)),
-		card AS (
-			SELECT id, library_id, series_key, title, channel, season, episode, duration_ms, published_at, folder,
-				updated_at AS arrived, position_ms, watched, 1 AS episodes, NOT watched AS unwatched, title AS sort_title
-			FROM on_disk WHERE folder IS NULL
-			UNION ALL
-			SELECT id, library_id, series_key, title, channel, season, episode, SUM(duration_ms), published_at, folder,
-				MAX(updated_at), 0, SUM(watched) = COUNT(*), COUNT(*), SUM(NOT watched), folder
-			FROM on_disk WHERE folder IS NOT NULL GROUP BY library_id, series_key)
-		SELECT `+cardColumns+`, arrived, position_ms, watched, episodes, unwatched, COUNT(*) OVER ()
-		FROM card WHERE ?2 = 0 OR unwatched > 0 ORDER BY `+order+` LIMIT ?3 OFFSET ?4`,
-		query.LibraryID, query.Unwatched, cmp.Or(query.Limit, defaultPageSize), query.Offset)
+	rows, err := s.db.QueryContext(ctx, browseCards+`
+		SELECT `+cardColumns+`, arrived, position_ms, watched, episodes, unwatched, group_id, archived, show_archived, COUNT(*) OVER ()
+		FROM card WHERE archived = ?3 AND (?4 = 0 OR group_id = ?5)
+			AND (NOT ?6 OR unwatched > 0) AND (NOT ?7 OR watched)
+		ORDER BY `+order+` LIMIT ?8 OFFSET ?9`, query.LibraryID, query.GroupID > 0, query.Archived,
+		query.GroupID > 0 || query.Ungrouped, query.GroupID, query.Unwatched, query.Watched, cmp.Or(query.Limit, defaultPageSize), query.Offset)
 	cards, err = collect(rows, err, func(row scanner) (Card, error) { return scanCard(row, true, &total) })
 	if err != nil {
 		return nil, 0, fmt.Errorf("listing cards: %w", err)
@@ -108,7 +124,7 @@ func scanCard(row scanner, isShow bool, more ...any) (Card, error) {
 	var season, episode, duration, published, arrived sql.NullInt64
 	var position int64
 	err := row.Scan(append([]any{&card.ItemID, &card.LibraryID, &series, &card.Title, &card.Channel, &season, &episode, &duration,
-		&published, &folder, &arrived, &position, &card.Watched, &card.Count, &card.Unwatched}, more...)...)
+		&published, &folder, &arrived, &position, &card.Watched, &card.Count, &card.Unwatched, &card.GroupID, &card.Archived, &card.ShowArchived}, more...)...)
 	card.SeriesKey, card.Season, card.Episode = series.String, int(season.Int64), int(episode.Int64)
 	card.Duration, card.Position = time.Duration(duration.Int64)*time.Millisecond, time.Duration(position)*time.Millisecond
 	card.Published, card.ArrivedAt = fromMillis(published), fromMillis(arrived)
@@ -132,14 +148,14 @@ func showTitle(seriesKey, folder, channel string) string {
 
 // videoCards reads single videos and episodes, each as itself.
 func (s *Store) videoCards(ctx context.Context, more string, args ...any) ([]Card, error) {
-	rows, err := s.db.QueryContext(ctx, `WITH on_disk AS (`+onDisk+`) SELECT `+cardColumns+`, updated_at, position_ms, watched, 1, NOT watched
+	rows, err := s.db.QueryContext(ctx, `WITH on_disk AS (`+onDisk+`) SELECT `+cardColumns+`, updated_at, position_ms, watched, 1, NOT watched, video_group, archived, show_archived
 		FROM on_disk `+more, args...)
 	return collect(rows, err, func(row scanner) (Card, error) { return scanCard(row, false) })
 }
 
 // ListStarted returns videos that were begun and not finished, the last watched first.
 func (s *Store) ListStarted(ctx context.Context, limit int) ([]Card, error) {
-	cards, err := s.videoCards(ctx, "WHERE position_ms > 0 ORDER BY seen_at DESC, id DESC LIMIT ?", limit)
+	cards, err := s.videoCards(ctx, "WHERE NOT archived AND position_ms > 0 ORDER BY seen_at DESC, id DESC LIMIT ?", limit)
 	if err != nil {
 		return nil, fmt.Errorf("listing started videos: %w", err)
 	}
@@ -148,7 +164,7 @@ func (s *Store) ListStarted(ctx context.Context, limit int) ([]Card, error) {
 
 // ListNewest returns the videos that arrived last, episodes included.
 func (s *Store) ListNewest(ctx context.Context, limit int) ([]Card, error) {
-	cards, err := s.videoCards(ctx, "ORDER BY updated_at DESC, id DESC LIMIT ?", limit)
+	cards, err := s.videoCards(ctx, "WHERE NOT archived ORDER BY updated_at DESC, id DESC LIMIT ?", limit)
 	if err != nil {
 		return nil, fmt.Errorf("listing new videos: %w", err)
 	}
@@ -162,6 +178,8 @@ const specialSeason = 0
 
 // FiledShow is a series in a library, with the episodes on disk in order.
 type FiledShow struct {
+	Archived  bool
+	GroupID   int64
 	LibraryID int64
 	SeriesKey string
 	Folder    string
@@ -179,8 +197,8 @@ func (s *Store) GetFiledShow(ctx context.Context, libraryID int64, seriesKey str
 	fail := func(err error) (FiledShow, error) {
 		return show, fmt.Errorf("reading show %s: %w", seriesKey, translate(err))
 	}
-	if err := s.db.QueryRowContext(ctx, "SELECT folder FROM show_folder WHERE library_id = ? AND series_key = ?",
-		libraryID, seriesKey).Scan(&show.Folder); err != nil {
+	if err := s.db.QueryRowContext(ctx, "SELECT folder, COALESCE(group_id,0), archived_at IS NOT NULL FROM show_folder LEFT JOIN show_shelf USING(library_id,series_key) WHERE library_id = ? AND series_key = ?",
+		libraryID, seriesKey).Scan(&show.Folder, &show.GroupID, &show.Archived); err != nil {
 		return fail(err)
 	}
 	var err error
@@ -191,7 +209,11 @@ func (s *Store) GetFiledShow(ctx context.Context, libraryID int64, seriesKey str
 		return fail(ErrNotFound)
 	}
 	show.Title = showTitle(seriesKey, show.Folder, show.Episodes[len(show.Episodes)-1].Channel)
-	show.NextID, err = s.nextUp(ctx, show)
+	active := show
+	active.Episodes = slices.DeleteFunc(slices.Clone(show.Episodes), func(c Card) bool { return c.Archived })
+	if len(active.Episodes) > 0 {
+		show.NextID, err = s.nextUp(ctx, active)
+	}
 	if err != nil {
 		return fail(err)
 	}
@@ -313,7 +335,7 @@ func (s *Store) GetPlayable(ctx context.Context, id int64) (Playable, error) {
 		return fail(translate(err))
 	}
 	found.ShowName = showTitle(found.Card.SeriesKey, folder, found.Card.Channel)
-	next, err := s.videoCards(ctx, `WHERE library_id = ?1 AND series_key = ?2 AND (season, episode) > (?3, ?4) AND (season = 0) = (?3 = 0)
+	next, err := s.videoCards(ctx, `WHERE NOT archived AND library_id = ?1 AND series_key = ?2 AND (season, episode) > (?3, ?4) AND (season = 0) = (?3 = 0)
 		ORDER BY season, episode LIMIT 1`, found.Card.LibraryID, found.Card.SeriesKey, found.Card.Season, found.Card.Episode)
 	if err != nil {
 		return fail(err)

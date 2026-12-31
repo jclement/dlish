@@ -50,7 +50,19 @@ Navigation becomes Home, **Watch**, Subscriptions, Libraries, Settings. Home sta
 things and see what needs you. Watch is for what has arrived:
 
 - **Continue watching**, newest arrivals, then shows and single videos as pictures. Filter by library
-  and unwatched; sort by newest, title or length.
+  and watched status. Sort by newest, title or length. The address remembers the filters.
+- **Groups** are for arranging Watch. Move changes files on disk. A show belongs to one group,
+  including later episodes. An episode may also appear as a single video in a group of its own.
+  Only ungrouped shows and single videos count under **Not in a group**.
+- **Sort videos** takes those cards newest first. Press a group or its number, N for a new group,
+  A to archive, W to mark watched, S or right arrow to skip and U to undo. Putting the rest of
+  a channel in that group takes a separate press.
+- **Archive** keeps a video or show out of the way, including future episodes of an archived
+  show. Subscriptions keep fetching. Limits skip archived videos, including when counting the
+  newest. Bringing them back protects what would otherwise be deleted at once. Search labels
+  archived results, and they still play. On a show, reveal archived episodes with a button.
+- Select several cards or use one card’s menu to group, archive, bring back or mark watched.
+  Undo restores the earlier marks and playback position.
 - A show's page: artwork, description, seasons, episodes with watched marks, and one Play button that
   picks the next unwatched episode.
 - Audio is listed and played too.

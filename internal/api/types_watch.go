@@ -7,6 +7,10 @@ import "time"
 
 // WatchCard is one picture to choose: a video, or a show when ShowKey is set and Episodes is above zero.
 type WatchCard struct {
+	ChannelKey      string     `json:"channel_key,omitempty"` // for the same-channel offer while sorting
+	GroupID         int64      `json:"group_id,omitempty"`
+	Archived        bool       `json:"archived,omitempty"`
+	ShowArchived    bool       `json:"show_archived,omitempty"`
 	ItemID          int64      `json:"item_id"` // the video, or a show's newest episode
 	LibraryID       int64      `json:"library_id"`
 	ShowKey         string     `json:"show_key,omitempty"` // with LibraryID, names the show it belongs to
@@ -61,6 +65,9 @@ type TextPart struct {
 
 // WatchShow is a show's page.
 type WatchShow struct {
+	GroupID  int64 `json:"group_id,omitempty"`
+	Archived bool  `json:"archived,omitempty"`
+
 	LibraryID   int64       `json:"library_id"`
 	Key         string      `json:"key"`
 	Title       string      `json:"title"`
@@ -125,4 +132,36 @@ type ProgressSaved struct {
 type WatchedMark struct {
 	ItemIDs []int64 `json:"item_ids"`
 	Watched bool    `json:"watched"`
+}
+
+type VideoGroup struct {
+	ID        int64  `json:"id"`
+	Name      string `json:"name"`
+	Count     int    `json:"count"`
+	Unwatched int    `json:"unwatched"`
+}
+type VideoGroups struct {
+	Groups    []VideoGroup `json:"groups"`
+	Ungrouped VideoGroup   `json:"ungrouped"`
+	Archive   VideoGroup   `json:"archive"`
+}
+
+type SortRequest struct {
+	Scope    *DeleteScope `json:"scope,omitempty"`
+	GroupID  *int64       `json:"group_id,omitempty"`
+	Archived *bool        `json:"archived,omitempty"`
+	Watched  *bool        `json:"watched,omitempty"`
+	Restore  []SortState  `json:"restore,omitempty"`
+}
+
+// Times in milliseconds preserve the exact order in Continue watching.
+type SortState struct {
+	ItemID     int64  `json:"item_id,omitempty"`
+	LibraryID  int64  `json:"library_id,omitempty"`
+	Key        string `json:"key,omitempty"`
+	GroupID    *int64 `json:"group_id,omitempty"`
+	ArchivedAt *int64 `json:"archived_at,omitempty"`
+	UpdatedAt  *int64 `json:"updated_at,omitempty"`
+	PositionMS int64  `json:"position_ms,omitempty"`
+	WatchedAt  int64  `json:"watched_at,omitempty"`
 }

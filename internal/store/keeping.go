@@ -76,12 +76,16 @@ func listHeld(ctx context.Context, q querier, show Show, now time.Time, away []i
 					AND (found IN (1, 2) AND kind = 'media' OR modified_at IS NULL OR library_id IN (`+placeholders(len(away))+`))),
 			COALESCE(? > 0 AND item.arrived_at < ?
 				AND item.arrived_at >= MAX(show.subscribed_at, item.created_at, COALESCE(item.published_at, 0)), 0),
-            item.asked = 1 AND EXISTS (SELECT 1 FROM file WHERE item_id = item.id AND kind = 'media' AND found = 1)
+			item.asked = 1 AND EXISTS (SELECT 1 FROM file WHERE item_id = item.id AND kind = 'media' AND found = 1)
+				OR EXISTS (SELECT 1 FROM shelf WHERE item_id=item.id AND archived_at IS NOT NULL)
+				OR EXISTS (SELECT 1 FROM show_shelf WHERE library_id=item.library_id AND series_key=item.series_key AND archived_at IS NOT NULL)
 		FROM show JOIN item ON item.id IN (SELECT item_id FROM show_entry WHERE show_id = ? AND wanted = 1)
 		WHERE show.id = ? AND item.state = 'have'
 		ORDER BY item.published_at DESC, place DESC, item.id`, args...)
 	return collect(rows, err, func(row scanner) (one held, err error) {
 		err = row.Scan(&one.ItemID, &one.Title, &one.Bytes, &one.published, &one.place, &one.mayGo, &one.isOld, &one.outsideLimit)
+		// Keep archived dates as evidence when the listing contradicts itself.
+		one.mayGo = one.mayGo && !one.outsideLimit
 		one.PublishedAt = fromMillis(one.published)
 		return one, err
 	})
@@ -233,9 +237,12 @@ func (s *Store) HasRoom(ctx context.Context, show Show, item Item) (bool, error)
 		return true, nil
 	}
 	one := held{mayGo: true, published: sql.NullInt64{Int64: item.Media.PublishedAt.UnixMilli(), Valid: !item.Media.PublishedAt.IsZero()}}
-	var isEarlier bool
-	err := s.db.QueryRowContext(ctx, `SELECT item.created_at < show.subscribed_at, (SELECT MAX(place) FROM show_entry WHERE show_id = show.id AND item_id = item.id)
-		FROM show JOIN item ON item.id = ? WHERE show.id = ?`, item.ID, show.ID).Scan(&isEarlier, &one.place)
+	var protected bool
+	err := s.db.QueryRowContext(ctx, `SELECT item.created_at < show.subscribed_at
+		OR EXISTS (SELECT 1 FROM shelf WHERE item_id=item.id AND archived_at IS NOT NULL)
+		OR EXISTS (SELECT 1 FROM show_shelf WHERE library_id=item.library_id AND series_key=COALESCE(item.series_key,?) AND archived_at IS NOT NULL),
+		(SELECT MAX(place) FROM show_entry WHERE show_id = show.id AND item_id = item.id)
+		FROM show JOIN item ON item.id = ? WHERE show.id = ?`, item.SeriesKey, item.ID, show.ID).Scan(&protected, &one.place)
 	if err != nil {
 		return false, fmt.Errorf("finding the place of item %d: %w", item.ID, err)
 	}
@@ -248,7 +255,7 @@ func (s *Store) HasRoom(ctx context.Context, show Show, item Item) (bool, error)
 		videos[i].isOld = false // only the number counts here
 	}
 	goes, _ := beyond(videos, show.Keep.Last)
-	return isEarlier || !goes[len(goes)-1], nil
+	return protected || !goes[len(goes)-1], nil
 }
 
 // ShowsWanting returns the shows that want an item, rather than only list it.
@@ -281,6 +288,9 @@ func (s *Store) bury(ctx context.Context, tx *sql.Tx, id int64) error {
 	}
 	if pending {
 		return ErrJobOpen
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM shelf WHERE item_id=?", id); err != nil {
+		return err
 	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM watch WHERE item_id = ?", id); err != nil {
 		return err

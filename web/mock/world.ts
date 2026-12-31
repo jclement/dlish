@@ -66,6 +66,8 @@ import { decide, destinationOf, type Subject } from "./routing.ts";
 import { Watching } from "./watch.ts";
 
 export const SCENARIOS = {
+  "one-group": "One video group",
+  "many-groups": "Twenty groups including long and right-to-left names",
   normal: "Two downloads, two videos that need someone",
   "first-run": "No account yet",
   "signed-out": "An account, but no session. The password is “password”",
@@ -184,7 +186,14 @@ export class World {
     if (scenario === "first-run") this.username = undefined;
     if (scenario === "first-run" || scenario === "signed-out") this.signedIn = false;
     if (!isNew) this.fill();
+    this.watching.singles = scenario === "one-group";
     this.watching.begin();
+    if (scenario === "one-group" || scenario === "many-groups") this.watching.saveGroup("Weekend");
+    if (scenario === "many-groups") {
+      this.watching.saveGroup("مشاهدة لاحقًا");
+      this.watching.saveGroup(`${"Mountain walks ".repeat(4).trimEnd()}!`);
+      for (let i = 4; i <= 20; i++) this.watching.saveGroup(`Group ${i}`);
+    }
     this.refreshHealth();
   }
 
@@ -761,7 +770,7 @@ export class World {
 
   /** Its videos beyond the newest few. Ages do not matter here. */
   private beyond(show: Show, { keep_last: last, delete_unwatched: all }: KeepRequest): Item[] {
-    const have = this.have(show);
+    const have = this.have(show).filter((i) => !this.watching.archived(i));
     return last && !this.isUnordered
       ? have.slice(last).filter((item) => all || this.watching.isWatched(item))
       : [];
@@ -1149,6 +1158,19 @@ export class World {
           },
         };
       }
+      case "GET /groups":
+        return { data: this.watching.counts(query.get("library")) };
+      case "POST /groups":
+      case "PUT /groups/#":
+        return { data: this.watching.saveGroup((await body<{ name: string }>()).name, id) };
+      case "PUT /groups/order":
+        this.watching.order((await body<{ ids: number[] }>()).ids);
+        return { data: this.watching.counts(null) };
+      case "DELETE /groups/#":
+        this.watching.remove(id);
+        return { data: {} };
+      case "PUT /watch/sort":
+        return { data: this.watching.sort(await body()) ?? fail(notFound("video, show or group")) };
       case "GET /watch":
         return { data: this.watching.front() };
       case "GET /watch/search":

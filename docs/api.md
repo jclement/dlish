@@ -58,7 +58,13 @@ same-origin and carry `Content-Type: application/json`, also when they have no b
 | `POST /queue/pause`, `POST /queue/resume` | → `Status` | Running downloads stop and resume |
 | `GET /thumbnails/{id}?width=` | image | Lookup or item; fetched through the egress proxy. `width` may be 320, 640 or 1280 |
 | `GET /watch` | → `WatchFront` | What was begun, and what is new |
-| `GET /watch/cards?library=&unwatched=true&sort=&page=` | → `[WatchCard]` with `meta`: `Meta` | Shows and single videos on disk. `sort` is `newest`, `title` or `longest` |
+| `GET /groups?library=` | → `VideoGroups` | In display order, with separate counts for ungrouped and archive. A show counts once, its unwatched episodes individually |
+| `POST /groups` | `{"name":"Later"}` → `VideoGroup` | Up to 60 characters, unique without case |
+| `PUT /groups/{id}` | `{"name":"Later"}` → `VideoGroup` | Rename |
+| `PUT /groups/order` | `{"ids":[2,1]}` → `VideoGroups` | Every group once |
+| `DELETE /groups/{id}` | | Keeps the videos, shows, archive and watched marks |
+| `PUT /watch/sort` | `SortRequest` → `SortRequest` | Send the answer back to undo |
+| `GET /watch/cards?library=&group=&archived=true&watched=&sort=&page=` | → `[WatchCard]` with `meta`: `Meta` | Shows and single videos on disk. `sort` is `newest`, `title` or `longest` |
 | `GET /watch/search?q=` | → `WatchFound` | Videos with all the words, and the lines that have them. The last word may be unfinished. `more`: other videos match as well |
 | `PUT /watch/watched` | `WatchedMark` | |
 | `GET /shows?library=&key=` | → `WatchShow` | |
@@ -84,6 +90,20 @@ same-origin and carry `Content-Type: application/json`, also when they have no b
 | `POST /ytdlp/update`, `POST /ytdlp/rollback` | → `Status` | |
 
 Re-filing files belongs to a later step and has no route yet.
+
+## Organizing Watch
+
+Omit `group` for all, use a group ID or `none` for ungrouped shows and single videos.
+`archived=true` selects the archive. `watched=yes` selects finished videos and fully watched
+shows. `watched=no` (also `unwatched=true`) selects the rest. With `group=none&channels=true`,
+single videos include a `channel_key` when the site supplied a channel ID.
+
+For example, send `{"scope":{"item_ids":[7,9],"shows":[{"library_id":1,"key":"example:channel:4"}]},"group_id":2,"archived":false}`
+to `PUT /watch/sort`. Supply any combination of `group_id` (zero clears it), `archived` and
+`watched`. A show mark follows future episodes except for watched, which covers present episodes.
+The reply contains `restore` entries for the fields changed. Times and positions are milliseconds,
+with zero for an absent mark. Up to 8 MiB is accepted here for a large undo. A missing group,
+show or video fails the whole change with `NOT_FOUND`.
 
 ## Outgoing webhook
 

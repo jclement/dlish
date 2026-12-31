@@ -4,6 +4,7 @@ import type { CSSProperties, ReactNode } from "react";
 import type { WatchCard } from "../api/gen/api";
 import { clock, count } from "../lib/format";
 import { Thumb } from "./parts";
+import { CardMenu } from "./sorting";
 
 /** A show stands for its episodes; anything else plays. */
 export const isShow = (card: WatchCard) => Boolean(card.show_key && card.episodes);
@@ -49,6 +50,7 @@ export function CardPicture({
       {isShow(card) && (
         <span className="picture-note right-0 bottom-0">{count(card.episodes ?? 0, "episode")}</span>
       )}
+      {card.archived && <span className="picture-note bottom-0 left-0">Archived</span>}
       {card.watched && <span className="picture-note top-0 left-0">Watched</span>}
       {position > 0 && length > 0 && (
         <span
@@ -78,15 +80,20 @@ function detail(card: WatchCard): string {
 export function Card({ card, sizes }: { card: WatchCard; sizes: string }) {
   const text = detail(card);
   return (
-    <CardLink card={card} className="card block">
-      <CardPicture card={card} sizes={sizes} />
-      <h3 className="mt-2 line-clamp-2">{card.title}</h3>
-      {text && <p className="mt-0.5 truncate text-[13px] text-mute">{text}</p>}
-      <span className="sr-only">
-        {isShow(card) && `, ${count(card.episodes ?? 0, "episode")}`}
-        {!isShow(card) && card.duration_seconds > 0 && `, ${clock(card.duration_seconds)}`}
-        {card.watched && ", watched"}
-      </span>
-    </CardLink>
+    <div className="relative">
+      <CardLink card={card} className="card block">
+        <CardPicture card={card} sizes={sizes} />
+        <h3 className="mt-2 line-clamp-2 pr-11">{card.title}</h3>
+        {text && <p className="mt-0.5 truncate pr-11 text-[13px] text-mute">{text}</p>}
+        <span className="sr-only">
+          {isShow(card) && `, ${count(card.episodes ?? 0, "episode")}`}
+          {!isShow(card) && card.duration_seconds > 0 && `, ${clock(card.duration_seconds)}`}
+          {card.watched && ", watched"}
+        </span>
+      </CardLink>
+      <div className="absolute right-0 top-0 mt-[56.25%]">
+        <CardMenu card={card} />
+      </div>
+    </div>
   );
 }

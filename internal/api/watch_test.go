@@ -202,3 +202,38 @@ func TestPlayingWithoutTheFile(t *testing.T) {
 		t.Errorf("trying to play changed the video: %+v, %v", item, err)
 	}
 }
+
+func TestSortingAPI(t *testing.T) {
+	w := newWatchable(t)
+	w.browser().want(http.StatusUnauthorized, "GET", "/groups", nil, nil)
+	w.browser().want(http.StatusUnauthorized, "PUT", "/watch/sort", SortRequest{}, nil)
+	var g VideoGroup
+	b := w.b
+	b.want(200, "POST", "/groups", VideoGroup{Name: "Later"}, &g)
+	path := "/groups/" + strconv.FormatInt(g.ID, 10)
+	b.want(200, "PUT", path, VideoGroup{Name: "Soon"}, &g)
+	b.want(200, "PUT", "/groups/order", RuleOrder{IDs: []int64{g.ID}}, nil)
+	yes := true
+	b.want(400, "PUT", "/watch/sort", SortRequest{Scope: &DeleteScope{SubscriptionIDs: []int64{1}}, Archived: &yes}, nil)
+	b.want(400, "PUT", "/watch/sort", SortRequest{Scope: &DeleteScope{}, GroupID: &g.ID}, nil)
+	req := SortRequest{Scope: &DeleteScope{ItemIDs: []int64{w.id}}, GroupID: &g.ID, Watched: &yes}
+	var undo SortRequest
+	b.want(200, "PUT", "/watch/sort", req, &undo)
+	var groups VideoGroups
+	b.want(200, "GET", "/groups", nil, &groups)
+	if len(groups.Groups) != 1 || groups.Groups[0].Name != "Soon" || groups.Groups[0].Unwatched != 0 || groups.Groups[0].Count != 1 {
+		t.Fatal(groups)
+	}
+	var cards []WatchCard
+	b.want(200, "GET", "/watch/cards?watched=yes&group="+strconv.FormatInt(g.ID, 10), nil, &cards)
+	if len(cards) != 1 || cards[0].GroupID != g.ID {
+		t.Fatal(cards)
+	}
+	b.want(200, "PUT", "/watch/sort", undo, nil)
+	b.want(200, "DELETE", path, nil, nil)
+	b.want(404, "PUT", "/watch/sort", req, nil)
+	b.want(200, "GET", "/watch/cards?group=none&watched=no", nil, &cards)
+	if len(cards) != 1 || cards[0].Watched {
+		t.Fatal(cards)
+	}
+}
